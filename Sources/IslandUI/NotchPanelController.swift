@@ -175,7 +175,8 @@ public final class NotchPanelController {
         let layout = IslandGeometryCalculator.layoutFrame(
             for: store.presentationMode,
             runningCompanyCount: store.collapsedRunningCompanies.count,
-            screen: displayContext.screenMetrics
+            screen: displayContext.screenMetrics,
+            hasWorkingAgent: store.hasWorkingAgent
         )
         let earRadius = IslandRootView.earRadius(for: layout.attachmentStyle)
         let topMargin = IslandRootView.topMargin(for: layout.attachmentStyle)

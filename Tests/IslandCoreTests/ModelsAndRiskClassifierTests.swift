@@ -46,6 +46,22 @@ final class ModelsAndRiskClassifierTests: XCTestCase {
         XCTAssertFalse(AgentRunStatus.completed.isLiveRunning)
         XCTAssertFalse(AgentRunStatus.error.isLiveRunning)
 
+        XCTAssertTrue(AgentRunStatus.running.isWorking)
+        XCTAssertTrue(AgentRunStatus.thinking.isWorking)
+        XCTAssertFalse(AgentRunStatus.waitingApproval.isWorking)
+        XCTAssertFalse(AgentRunStatus.active.isWorking)
+        XCTAssertFalse(AgentRunStatus.idle.isWorking)
+        XCTAssertFalse(AgentRunStatus.completed.isWorking)
+        XCTAssertFalse(AgentRunStatus.error.isWorking)
+
+        XCTAssertEqual(AgentRunStatus.running.badgeLabel, "working")
+        XCTAssertEqual(AgentRunStatus.thinking.badgeLabel, "working")
+        XCTAssertEqual(AgentRunStatus.waitingApproval.badgeLabel, "等待审批")
+        XCTAssertEqual(AgentRunStatus.active.badgeLabel, "活跃")
+        XCTAssertEqual(AgentRunStatus.idle.badgeLabel, "空闲")
+        XCTAssertEqual(AgentRunStatus.completed.badgeLabel, "已完成")
+        XCTAssertEqual(AgentRunStatus.error.badgeLabel, "异常")
+
         XCTAssertEqual(AgentRunStatus.running.localizedLabel, "运行中")
         XCTAssertEqual(AgentRunStatus.thinking.localizedLabel, "思考中")
         XCTAssertEqual(AgentRunStatus.waitingApproval.localizedLabel, "等待审批")
@@ -144,5 +160,48 @@ final class ModelsAndRiskClassifierTests: XCTestCase {
         XCTAssertEqual(DockTab.running.localizedTitle, "运行中")
         XCTAssertEqual(DockTab.approvals.localizedTitle, "审批")
         XCTAssertEqual(DockTab.extensions.localizedTitle, "扩展")
+    }
+
+    func testExtensionNoticeStyleDefaultsToInfoForLegacyJSON() throws {
+        let legacyJSON = #"""
+        {
+          "id": "legacy-1",
+          "source": "legacy-plugin",
+          "title": "Old Notice",
+          "body": "Sent without style field",
+          "company": { "google": {} },
+          "priority": "high",
+          "autoExpand": true,
+          "createdAt": 1700000000
+        }
+        """#
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        let decodedLegacy = try decoder.decode(ExtensionNotice.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decodedLegacy.style, .info)
+        XCTAssertEqual(decodedLegacy.priority, .high)
+        XCTAssertNil(decodedLegacy.badgeText)
+        XCTAssertNil(decodedLegacy.actionLabel)
+
+        let completionNotice = ExtensionNotice(
+            id: "comp-1",
+            source: "agy CLI",
+            title: "agy CLI 已完成任务",
+            body: "repo · Run tests",
+            badgeText: "任务完成",
+            company: .google,
+            priority: .high,
+            style: .completion,
+            autoExpand: true,
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+            actionLabel: "聚焦终端",
+            actionPayload: "focus-agent:agy:1"
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .secondsSince1970
+        let encoded = try encoder.encode(completionNotice)
+        let decoded = try decoder.decode(ExtensionNotice.self, from: encoded)
+        XCTAssertEqual(decoded, completionNotice)
+        XCTAssertEqual(decoded.style, .completion)
     }
 }

@@ -170,6 +170,21 @@ public enum AgyHookTranslator {
         return toolCall.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
+    public static func requiresInteractiveApproval(input: AgyHookInput) -> Bool {
+        guard let toolCall = input.toolCall else {
+            return false
+        }
+        if toolCall.args?["BypassSandbox"] == .bool(true) {
+            return true
+        }
+        guard let toolName = nonEmpty(toolCall.name) else {
+            return false
+        }
+        let preview = extractCommandPreview(toolCall: toolCall)
+        let risk = ApprovalRiskClassifier.classify(toolName: toolName, commandPreview: preview)
+        return risk == .externalPush || risk == .destructive
+    }
+
     public static func makeAgentInstance(
         from input: AgyHookInput,
         event: AgyHookEvent,
@@ -180,17 +195,17 @@ public enum AgyHookTranslator {
         let status: AgentRunStatus
         switch event {
         case .SessionStart:
-            status = .running
+            status = .active
         case .PreInvocation:
             status = .thinking
         case .PreToolUse:
-            status = .waitingApproval
+            status = requiresInteractiveApproval(input: input) ? .waitingApproval : .running
         case .PostToolUse:
             status = .running
         case .PostInvocation:
             status = .running
         case .Stop:
-            status = .completed
+            status = isStopError(input) ? .error : .completed
         }
 
         let subtitle = makeSubtitle(from: input, event: event, workspacePath: workspacePath)
@@ -238,6 +253,58 @@ public enum AgyHookTranslator {
             riskLevel: nil,
             createdAt: now,
             timeoutSeconds: timeoutSeconds
+        )
+    }
+
+    public static func makeCompletionNotice(
+        from input: AgyHookInput,
+        now: Date = Date()
+    ) -> ExtensionNotice? {
+        if normalizedTerminationReason(input) == "USER_CANCELED" {
+            return nil
+        }
+        if input.fullyIdle == false && normalizedTerminationReason(input) != "ERROR" {
+            return nil
+        }
+
+        let conversationID = nonEmpty(input.conversationId) ?? "default"
+        let agentID = "agy:\(conversationID)"
+        let noticeID = "completion:\(agentID)"
+        let isError = isStopError(input)
+        let workspacePath = nonEmpty(input.cwd) ?? firstNonEmpty(input.workspacePaths)
+        let folder: String? = workspacePath.flatMap { path in
+            let last = URL(fileURLWithPath: path).lastPathComponent
+            return (last.isEmpty || last == "/") ? nil : last
+        }
+
+        let rawDetail = isError ? nonEmpty(input.error) : nonEmpty(input.lastUserInput)
+        let detail = rawDetail.map { collapseWhitespaceAndTruncate($0, limit: 80) }
+
+        let body: String
+        switch (folder, detail) {
+        case let (folder?, detail?):
+            body = "\(folder) · \(detail)"
+        case let (folder?, nil):
+            body = isError ? "\(folder) 执行异常" : "\(folder) 已完成本轮任务"
+        case let (nil, detail?):
+            body = detail
+        case (nil, nil):
+            body = isError ? "执行异常" : "已完成本轮任务"
+        }
+
+        return ExtensionNotice(
+            id: noticeID,
+            source: "agy CLI",
+            title: isError ? "agy CLI 执行异常" : "agy CLI 已完成任务",
+            body: body,
+            badgeText: isError ? "执行异常" : "任务完成",
+            company: .google,
+            priority: isError ? .urgent : .high,
+            style: isError ? .error : .completion,
+            autoExpand: true,
+            createdAt: now,
+            actionLabel: "聚焦终端",
+            actionPayload: "focus-agent:\(agentID)"
         )
     }
 
@@ -325,6 +392,14 @@ public enum AgyHookTranslator {
         }
     }
 
+    private static func normalizedTerminationReason(_ input: AgyHookInput) -> String? {
+        nonEmpty(input.terminationReason)?.uppercased()
+    }
+
+    private static func isStopError(_ input: AgyHookInput) -> Bool {
+        normalizedTerminationReason(input) == "ERROR" || nonEmpty(input.error) != nil
+    }
+
     private static func nonEmpty(_ raw: String?) -> String? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty else {
@@ -341,6 +416,13 @@ public enum AgyHookTranslator {
             }
         }
         return nil
+    }
+
+    private static func collapseWhitespaceAndTruncate(_ text: String, limit: Int) -> String {
+        let collapsed = text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        guard collapsed.count > limit else { return collapsed }
+        let index = collapsed.index(collapsed.startIndex, offsetBy: limit)
+        return String(collapsed[..<index]) + "..."
     }
 
     private static func truncate(_ text: String, limit: Int) -> String {

@@ -155,6 +155,63 @@ final class ScreenGeometryAndIPCTests: XCTestCase {
         XCTAssertEqual(extensionAlert.windowFrame.maxY, external.frame.maxY, accuracy: 0.001)
     }
 
+    func testCollapsedGeometryWidensWhenWorkingAgentIsPresent() {
+        let external = ScreenMetrics(
+            frame: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1920, height: 1055),
+            backingScaleFactor: 2.0
+        )
+        XCTAssertEqual(
+            IslandGeometryCalculator.contentSize(for: .collapsed, runningCompanyCount: 1, hasPhysicalNotch: false, hasWorkingAgent: false),
+            CGSize(width: 236, height: 34)
+        )
+        XCTAssertEqual(
+            IslandGeometryCalculator.contentSize(for: .collapsed, runningCompanyCount: 1, hasPhysicalNotch: false, hasWorkingAgent: true),
+            CGSize(width: 308, height: 34)
+        )
+        XCTAssertEqual(
+            IslandGeometryCalculator.contentSize(for: .collapsed, runningCompanyCount: 2, hasPhysicalNotch: false, hasWorkingAgent: true),
+            CGSize(width: 320, height: 34)
+        )
+        XCTAssertEqual(
+            IslandGeometryCalculator.contentSize(for: .collapsed, runningCompanyCount: 5, hasPhysicalNotch: false, hasWorkingAgent: true),
+            CGSize(width: 340, height: 34)
+        )
+
+        let workingExternal = IslandGeometryCalculator.layoutFrame(
+            for: .collapsed,
+            runningCompanyCount: 1,
+            screen: external,
+            hasWorkingAgent: true
+        )
+        XCTAssertEqual(workingExternal.contentSize.width, 308)
+
+        let notchScreen = ScreenMetrics(
+            frame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            visibleFrame: CGRect(x: 0, y: 60, width: 1512, height: 888),
+            safeAreaTop: 32,
+            auxiliaryTopLeftWidth: 650,
+            auxiliaryTopRightWidth: 650,
+            backingScaleFactor: 2.0
+        )
+        // Physical notch is 212pt wide: +68 idle = 280pt, +124 working = 336pt
+        let idleNotch = IslandGeometryCalculator.layoutFrame(
+            for: .collapsed,
+            runningCompanyCount: 2,
+            screen: notchScreen,
+            hasWorkingAgent: false
+        )
+        XCTAssertEqual(idleNotch.contentSize.width, 280)
+
+        let workingNotch = IslandGeometryCalculator.layoutFrame(
+            for: .collapsed,
+            runningCompanyCount: 2,
+            screen: notchScreen,
+            hasWorkingAgent: true
+        )
+        XCTAssertEqual(workingNotch.contentSize.width, 336)
+    }
+
     func testIPCJSONCodecRoundTripForAllPayloadCases() throws {
         let timestamp = Date(timeIntervalSince1970: 1_700_000_000.125)
         let sampleAgent = AgentInstance(

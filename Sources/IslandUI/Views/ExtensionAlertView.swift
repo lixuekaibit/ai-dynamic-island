@@ -7,24 +7,41 @@ struct ExtensionAlertView: View {
     let callbacks: IslandActionCallbacks
 
     var body: some View {
+        let badgeStyle = IslandPalette.noticeBadgeStyle(for: notice.style, priority: notice.priority)
+
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
                 CompanyLogoBadgeView(
                     size: 28,
                     company: notice.company,
-                    amberAlert: notice.priority == .urgent
+                    amberAlert: isAmberAlert
                 )
+                .overlay(alignment: .bottomTrailing) {
+                    if let overlay = statusBadgeOverlay {
+                        ZStack {
+                            Circle()
+                                .fill(Color(red: 0.06, green: 0.07, blue: 0.11))
+                                .frame(width: 13.5, height: 13.5)
+                            Image(systemName: overlay.symbol)
+                                .symbolRenderingMode(.monochrome)
+                                .font(.system(size: 11.5, weight: .bold))
+                                .foregroundStyle(overlay.color)
+                        }
+                        .offset(x: 3, y: 3)
+                    }
+                }
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(notice.badgeText ?? notice.source)
                             .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(badgeForeground)
+                            .foregroundStyle(badgeStyle.foreground)
                             .padding(.horizontal, 6.5)
                             .padding(.vertical, 2)
-                            .background(Capsule().fill(badgeBackground))
+                            .background(Capsule().fill(badgeStyle.background))
+                            .overlay(Capsule().strokeBorder(badgeStyle.border, lineWidth: 0.65))
 
-                        if notice.priority == .urgent || notice.priority == .high {
+                        if notice.style == .info && (notice.priority == .urgent || notice.priority == .high) {
                             Text(notice.priority == .urgent ? "紧急" : "重要")
                                 .font(.system(size: 9.5, weight: .semibold))
                                 .foregroundStyle(
@@ -67,13 +84,11 @@ struct ExtensionAlertView: View {
                             .frame(height: 30)
                             .background(
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(
-                                        LinearGradient(
-                                            colors: [IslandPalette.systemBlue, IslandPalette.systemBlueDeep],
-                                            startPoint: .top,
-                                            endPoint: .bottom
-                                        )
-                                    )
+                                    .fill(primaryButtonGradient)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(primaryButtonBorder, lineWidth: 0.75)
                             )
                     }
                     .buttonStyle(IslandPressButtonStyle(cornerRadius: 10))
@@ -104,27 +119,52 @@ struct ExtensionAlertView: View {
         .padding(.top, 14)
         .padding(.bottom, 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-    }
-
-    private var badgeForeground: Color {
-        switch notice.priority {
-        case .urgent:
-            return IslandPalette.amber
-        case .high:
-            return IslandPalette.geminiBlue
-        case .normal:
-            return Color.white.opacity(0.80)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            store.setExtensionAlertHovered(hovering)
+        }
+        .onDisappear {
+            store.setExtensionAlertHovered(false)
         }
     }
 
-    private var badgeBackground: Color {
-        switch notice.priority {
-        case .urgent:
-            return IslandPalette.amber.opacity(0.16)
-        case .high:
-            return IslandPalette.geminiBlue.opacity(0.18)
-        case .normal:
-            return Color.white.opacity(0.11)
+    private var isAmberAlert: Bool {
+        notice.style == .warning || (notice.style == .info && notice.priority == .urgent)
+    }
+
+    private var statusBadgeOverlay: (symbol: String, color: Color)? {
+        switch notice.style {
+        case .completion:
+            return (symbol: "checkmark.circle.fill", color: IslandPalette.emerald)
+        case .error:
+            return (symbol: "exclamationmark.circle.fill", color: IslandPalette.coralRed)
+        case .warning, .info:
+            return nil
         }
+    }
+
+    private var primaryButtonGradient: LinearGradient {
+        if notice.style == .completion {
+            return LinearGradient(
+                colors: [
+                    Color(red: 0.06, green: 0.54, blue: 0.39),
+                    Color(red: 0.04, green: 0.44, blue: 0.31)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        }
+        return LinearGradient(
+            colors: [IslandPalette.systemBlue, IslandPalette.systemBlueDeep],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+
+    private var primaryButtonBorder: Color {
+        if notice.style == .completion {
+            return IslandPalette.emerald.opacity(0.38)
+        }
+        return Color.white.opacity(0.12)
     }
 }

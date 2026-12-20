@@ -164,7 +164,7 @@ public struct AgyHookConfigManager: Sendable {
             ],
             "PreToolUse": [
                 [
-                    "matcher": "run_command|write_file|edit_file",
+                    "matcher": "run_command",
                     "hooks": [
                         [
                             "type": "command",

@@ -321,4 +321,442 @@ final class IslandStateEngineTests: XCTestCase {
         let recorded = await recorder.all()
         XCTAssertEqual(recorded.map(\.requestID), ["store-1", "store-2"])
     }
+
+    func testWorkingToCompletedAndErrorTransitionsSynthesizeCompletionAlerts() {
+        let transitions: [(AgentRunStatus, AgentRunStatus, NoticeStyle, NoticePriority, String)] = [
+            (.running, .completed, .completion, .high, "任务完成"),
+            (.thinking, .completed, .completion, .high, "任务完成"),
+            (.waitingApproval, .error, .error, .urgent, "执行异常")
+        ]
+
+        for (index, item) in transitions.enumerated() {
+            var state = IslandState()
+            let id = "agy:t-\(index)"
+            state.upsertAgent(
+                AgentInstance(
+                    id: id,
+                    name: "agy CLI",
+                    company: .google,
+                    source: .agyCLI,
+                    status: item.0,
+                    subtitle: "Working",
+                    workspacePath: "/Users/dev/demo-repo",
+                    lastUpdated: fixedDate,
+                    isDeepIntegrated: true,
+                    quickActionLabel: "聚焦终端"
+                ),
+                now: fixedDate
+            )
+            XCTAssertEqual(state.presentationMode, .collapsed)
+
+            state.upsertAgent(
+                AgentInstance(
+                    id: id,
+                    name: "agy CLI",
+                    company: .google,
+                    source: .agyCLI,
+                    status: item.1,
+                    subtitle: item.1 == .error ? "Build failed" : "All tests passed",
+                    workspacePath: "/Users/dev/demo-repo",
+                    lastUpdated: fixedDate,
+                    isDeepIntegrated: true,
+                    quickActionLabel: "聚焦终端"
+                ),
+                now: fixedDate
+            )
+
+            guard case .extensionAlert(let notice) = state.presentationMode else {
+                XCTFail("Expected extensionAlert for \(item.0) -> \(item.1)")
+                continue
+            }
+            XCTAssertEqual(notice.id, "completion:\(id)")
+            XCTAssertEqual(notice.source, "agy CLI")
+            XCTAssertEqual(notice.style, item.2)
+            XCTAssertEqual(notice.priority, item.3)
+            XCTAssertEqual(notice.badgeText, item.4)
+            XCTAssertEqual(notice.title, item.1 == .error ? "agy CLI 执行异常" : "agy CLI 已完成任务")
+            XCTAssertEqual(notice.body, item.1 == .error ? "Build failed" : "All tests passed")
+            XCTAssertEqual(notice.actionLabel, "聚焦终端")
+            XCTAssertEqual(notice.actionPayload, "focus-agent:\(id)")
+            XCTAssertTrue(notice.autoExpand)
+            XCTAssertEqual(state.extensionNotices.first, notice)
+        }
+    }
+
+    func testCompletionAlertBodyFallbacksAndOptOutFlag() {
+        var state = IslandState()
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:ws",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "Running",
+                workspacePath: "/Users/dev/my-app"
+            ),
+            now: fixedDate
+        )
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:ws",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .completed,
+                subtitle: "   ",
+                workspacePath: "/Users/dev/my-app"
+            ),
+            now: fixedDate
+        )
+        if case .extensionAlert(let notice) = state.presentationMode {
+            XCTAssertEqual(notice.body, "my-app 已完成本轮任务")
+        } else {
+            XCTFail("Expected extensionAlert with workspace fallback body")
+        }
+
+        state.collapseExtensionAlert(id: "completion:agy:ws")
+        XCTAssertEqual(state.presentationMode, .collapsed)
+        XCTAssertEqual(state.extensionNotices.first?.id, "completion:agy:ws")
+
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:no-ws",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "Working"
+            ),
+            now: fixedDate
+        )
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:no-ws",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .completed,
+                subtitle: ""
+            ),
+            now: fixedDate
+        )
+        if case .extensionAlert(let notice) = state.presentationMode {
+            XCTAssertEqual(notice.body, "已完成本轮任务")
+        } else {
+            XCTFail("Expected extensionAlert with generic fallback body")
+        }
+
+        state.collapseExtensionAlert()
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:suppressed",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "Working"
+            ),
+            now: fixedDate
+        )
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:suppressed",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .completed,
+                subtitle: "Done"
+            ),
+            now: fixedDate,
+            emitCompletionAlert: false
+        )
+        XCTAssertEqual(state.presentationMode, .collapsed)
+        XCTAssertNil(state.extensionNotices.first(where: { $0.id == "completion:agy:suppressed" }))
+    }
+
+    func testIdleOrCompletedToCompletedDoesNotTriggerAlert() {
+        var state = IslandState()
+        state.upsertAgent(makeAgent(id: "idle-bot", name: "Idle", company: .google, source: .agyCLI, status: .idle), now: fixedDate)
+        state.upsertAgent(makeAgent(id: "idle-bot", name: "Idle", company: .google, source: .agyCLI, status: .completed), now: fixedDate)
+        XCTAssertEqual(state.presentationMode, .collapsed)
+        XCTAssertTrue(state.extensionNotices.isEmpty)
+
+        state.upsertAgent(makeAgent(id: "active-app", name: "Active App", company: .openai, source: .macApp, status: .active), now: fixedDate)
+        state.upsertAgent(makeAgent(id: "active-app", name: "Active App", company: .openai, source: .macApp, status: .completed), now: fixedDate)
+        XCTAssertEqual(state.presentationMode, .collapsed)
+        XCTAssertTrue(state.extensionNotices.isEmpty)
+
+        state.upsertAgent(makeAgent(id: "active-err", name: "Active Err", company: .anthropic, source: .cliProcess, status: .active), now: fixedDate)
+        state.upsertAgent(makeAgent(id: "active-err", name: "Active Err", company: .anthropic, source: .cliProcess, status: .error), now: fixedDate)
+        XCTAssertEqual(state.presentationMode, .collapsed)
+        XCTAssertTrue(state.extensionNotices.isEmpty)
+
+        state.upsertAgent(makeAgent(id: "active-idle", name: "Active Idle", company: .ollama, source: .cliProcess, status: .active), now: fixedDate)
+        state.upsertAgent(makeAgent(id: "active-idle", name: "Active Idle", company: .ollama, source: .cliProcess, status: .idle), now: fixedDate)
+        XCTAssertEqual(state.presentationMode, .collapsed)
+        XCTAssertTrue(state.extensionNotices.isEmpty)
+
+        state.upsertAgent(makeAgent(id: "idle-bot", name: "Idle", company: .google, source: .agyCLI, status: .completed), now: fixedDate)
+        XCTAssertEqual(state.presentationMode, .collapsed)
+        XCTAssertTrue(state.extensionNotices.isEmpty)
+
+        state.upsertAgent(makeAgent(id: "new-done", name: "New Done", company: .google, source: .agyCLI, status: .completed), now: fixedDate)
+        XCTAssertEqual(state.presentationMode, .collapsed)
+        XCTAssertTrue(state.extensionNotices.isEmpty)
+    }
+
+    @MainActor
+    func testHasWorkingAgentTracksOnlyRunningAndThinking() {
+        let store = IslandStore()
+        XCTAssertFalse(store.state.hasWorkingAgent)
+        XCTAssertFalse(store.hasWorkingAgent)
+
+        store.upsertAgent(makeAgent(id: "app-1", name: "ChatGPT", company: .openai, source: .macApp, status: .active), now: fixedDate)
+        store.upsertAgent(makeAgent(id: "wait-1", name: "agy", company: .google, source: .agyCLI, status: .waitingApproval), now: fixedDate)
+        store.upsertAgent(makeAgent(id: "idle-1", name: "Idle", company: .ollama, source: .cliProcess, status: .idle), now: fixedDate)
+        XCTAssertFalse(store.state.hasWorkingAgent)
+        XCTAssertFalse(store.hasWorkingAgent)
+
+        store.upsertAgent(makeAgent(id: "think-1", name: "agy CLI", company: .google, source: .agyCLI, status: .thinking), now: fixedDate)
+        XCTAssertTrue(store.state.hasWorkingAgent)
+        XCTAssertTrue(store.hasWorkingAgent)
+
+        store.upsertAgent(makeAgent(id: "think-1", name: "agy CLI", company: .google, source: .agyCLI, status: .running), now: fixedDate)
+        XCTAssertTrue(store.hasWorkingAgent)
+
+        store.upsertAgent(makeAgent(id: "think-1", name: "agy CLI", company: .google, source: .agyCLI, status: .completed), now: fixedDate, emitCompletionAlert: false)
+        XCTAssertFalse(store.hasWorkingAgent)
+    }
+
+    @MainActor
+    func testInPlaceUpgradeDoesNotRefirePresentedCallback() {
+        var presented: [ExtensionNotice] = []
+        let store = IslandStore(
+            extensionAutoDismissDuration: .seconds(10),
+            onExtensionAlertPresented: { notice in
+                presented.append(notice)
+            }
+        )
+
+        store.upsertAgent(
+            makeAgent(id: "agy:u1", name: "agy CLI", company: .google, source: .agyCLI, status: .running, isDeepIntegrated: true),
+            now: fixedDate
+        )
+        store.upsertAgent(
+            makeAgent(id: "agy:u1", name: "agy CLI", company: .google, source: .agyCLI, status: .completed, isDeepIntegrated: true),
+            now: fixedDate
+        )
+        XCTAssertEqual(presented.count, 1)
+        XCTAssertEqual(presented.first?.id, "completion:agy:u1")
+
+        let richerNotice = ExtensionNotice(
+            id: "completion:agy:u1",
+            source: "agy CLI",
+            title: "agy CLI 已完成任务",
+            body: "ai-dynamic-island · Implement completion alert",
+            badgeText: "任务完成",
+            company: .google,
+            priority: .high,
+            style: .completion,
+            autoExpand: true,
+            createdAt: fixedDate,
+            actionLabel: "聚焦终端",
+            actionPayload: "focus-agent:agy:u1"
+        )
+        var directState = IslandState()
+        XCTAssertTrue(directState.pushExtensionNotice(richerNotice))
+        XCTAssertFalse(directState.pushExtensionNotice(richerNotice))
+
+        store.pushExtensionNotice(richerNotice)
+        XCTAssertEqual(presented.count, 1)
+        XCTAssertEqual(store.presentationMode, .extensionAlert(richerNotice))
+        XCTAssertEqual(store.extensionNotices.count, 1)
+        XCTAssertEqual(store.extensionNotices.first, richerNotice)
+        store.cancelPendingTransitions()
+    }
+
+    @MainActor
+    func testCompletionAlertDoesNotPreemptActiveApproval() {
+        var presented: [ExtensionNotice] = []
+        let store = IslandStore(
+            extensionAutoDismissDuration: .seconds(10),
+            onExtensionAlertPresented: { notice in
+                presented.append(notice)
+            }
+        )
+
+        store.upsertAgent(
+            makeAgent(id: "agy:busy", name: "agy CLI", company: .google, source: .agyCLI, status: .running, isDeepIntegrated: true),
+            now: fixedDate
+        )
+        let req = makeApproval(id: "req-lock")
+        store.enqueueApproval(req, now: fixedDate)
+        store.advanceAlertPeekToApproval(requestID: req.id)
+        XCTAssertEqual(store.presentationMode, .approval(req))
+
+        store.upsertAgent(
+            makeAgent(id: "agy:busy", name: "agy CLI", company: .google, source: .agyCLI, status: .completed, isDeepIntegrated: true),
+            now: fixedDate
+        )
+        XCTAssertEqual(store.presentationMode, .approval(req))
+        XCTAssertTrue(presented.isEmpty)
+        XCTAssertEqual(store.extensionNotices.first?.id, "completion:agy:busy")
+        XCTAssertEqual(store.extensionNotices.first?.style, .completion)
+
+        var blockedState = IslandState()
+        blockedState.enqueueApproval(req, now: fixedDate)
+        blockedState.advanceAlertPeekToApproval(requestID: req.id)
+        let blockedNotice = ExtensionNotice(
+            id: "completion:agy:blocked",
+            source: "agy CLI",
+            title: "agy CLI 已完成任务",
+            body: "repo · Done",
+            badgeText: "任务完成",
+            company: .google,
+            priority: .high,
+            style: .completion,
+            autoExpand: true,
+            createdAt: fixedDate
+        )
+        XCTAssertFalse(blockedState.pushExtensionNotice(blockedNotice))
+        XCTAssertEqual(blockedState.presentationMode, .approval(req))
+        XCTAssertEqual(blockedState.extensionNotices.first, blockedNotice)
+    }
+
+    @MainActor
+    func testExtensionAlertAutoDismissHoverPauseAndHistoryRetention() async {
+        let store = IslandStore(extensionAutoDismissDuration: .milliseconds(80))
+        let notice = ExtensionNotice(
+            id: "completion:agy:timer",
+            source: "agy CLI",
+            title: "agy CLI 已完成任务",
+            body: "repo · Run tests",
+            badgeText: "任务完成",
+            company: .google,
+            priority: .high,
+            style: .completion,
+            autoExpand: true,
+            createdAt: fixedDate
+        )
+
+        store.pushExtensionNotice(notice)
+        XCTAssertEqual(store.presentationMode, .extensionAlert(notice))
+
+        // Hover pauses auto-collapse
+        store.setExtensionAlertHovered(true)
+        XCTAssertTrue(store.isExtensionAlertHovered)
+        try? await Task.sleep(for: .milliseconds(160))
+        XCTAssertEqual(store.presentationMode, .extensionAlert(notice))
+
+        // Unhover resumes auto-collapse while keeping notice in history
+        store.setExtensionAlertHovered(false)
+        XCTAssertFalse(store.isExtensionAlertHovered)
+        try? await Task.sleep(for: .milliseconds(180))
+        XCTAssertEqual(store.presentationMode, .collapsed)
+        XCTAssertEqual(store.extensionNotices.first, notice)
+    }
+
+    @MainActor
+    func testLeavingExtensionAlertCancelsTimerAndResetsHover() async {
+        let store = IslandStore(extensionAutoDismissDuration: .milliseconds(60))
+        let notice = ExtensionNotice(
+            id: "completion:agy:hover-reset",
+            source: "agy CLI",
+            title: "agy CLI 已完成任务",
+            body: "repo · Done",
+            badgeText: "任务完成",
+            company: .google,
+            priority: .high,
+            style: .completion,
+            autoExpand: true,
+            createdAt: fixedDate
+        )
+
+        store.pushExtensionNotice(notice)
+        store.setExtensionAlertHovered(true)
+        store.toggleExpanded()
+        XCTAssertEqual(store.presentationMode, .expanded(.running))
+        XCTAssertFalse(store.isExtensionAlertHovered)
+
+        // Next alert should auto-dismiss normally because hover was reset
+        let nextNotice = ExtensionNotice(
+            id: "completion:agy:hover-reset-2",
+            source: "agy CLI",
+            title: "agy CLI 已完成任务",
+            body: "repo · Done 2",
+            badgeText: "任务完成",
+            company: .google,
+            priority: .high,
+            style: .completion,
+            autoExpand: true,
+            createdAt: fixedDate
+        )
+        store.pushExtensionNotice(nextNotice)
+        XCTAssertEqual(store.presentationMode, .extensionAlert(nextNotice))
+        try? await Task.sleep(for: .milliseconds(160))
+        XCTAssertEqual(store.presentationMode, .collapsed)
+        XCTAssertEqual(store.extensionNotices.first, nextNotice)
+    }
+
+    func testVisibleRunningAgentsDeduplicatesFallbackAgyAgainstDeepSocketSessionByWorkspace() {
+        var state = IslandState()
+        let workspace = "/tmp/python-exe"
+
+        let fallbackA = AgentInstance(
+            id: "cli:agy:84605",
+            name: "agy CLI",
+            company: .google,
+            source: .agyCLI,
+            status: .active,
+            subtitle: "python-exe · 终端会话",
+            workspacePath: workspace,
+            processIdentifier: 84605,
+            isDeepIntegrated: false,
+            quickActionLabel: "聚焦终端"
+        )
+        state.upsertAgent(fallbackA, now: fixedDate)
+        XCTAssertEqual(state.visibleRunningAgents.map(\.id), ["cli:agy:84605"])
+        XCTAssertFalse(state.hasWorkingAgent)
+
+        // Deep socket session in the same workspace supersedes the fallback row immediately.
+        let deepWorking = AgentInstance(
+            id: "agy:conv-python",
+            name: "agy CLI",
+            company: .google,
+            source: .agyCLI,
+            status: .thinking,
+            subtitle: "python-exe · 正在思考",
+            workspacePath: workspace + "/",
+            isDeepIntegrated: true,
+            quickActionLabel: "聚焦终端"
+        )
+        state.upsertAgent(deepWorking, now: fixedDate)
+        XCTAssertEqual(state.visibleRunningAgents.map(\.id), ["agy:conv-python"])
+        XCTAssertTrue(state.hasWorkingAgent)
+
+        // A second terminal in the same workspace still remains visible alongside the working one.
+        let fallbackB = AgentInstance(
+            id: "cli:agy:99999",
+            name: "agy CLI",
+            company: .google,
+            source: .agyCLI,
+            status: .active,
+            subtitle: "python-exe · 终端会话",
+            workspacePath: workspace,
+            processIdentifier: 99999,
+            isDeepIntegrated: false,
+            quickActionLabel: "聚焦终端"
+        )
+        state.upsertAgent(fallbackB, now: fixedDate)
+        XCTAssertEqual(state.visibleRunningAgents.count, 2)
+        XCTAssertEqual(state.visibleRunningAgents.first?.id, "agy:conv-python")
+
+        // When the deep socket session finishes (Stop -> completed), both open terminals remain visible as active.
+        var deepDone = deepWorking
+        deepDone.status = .completed
+        state.upsertAgent(deepDone, now: fixedDate)
+        XCTAssertFalse(state.hasWorkingAgent)
+        XCTAssertEqual(Set(state.visibleRunningAgents.map(\.id)), ["cli:agy:84605", "cli:agy:99999"])
+    }
 }

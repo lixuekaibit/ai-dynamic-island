@@ -60,13 +60,19 @@ public enum IslandGeometryCalculator {
     public static func contentSize(
         for mode: IslandPresentationMode,
         runningCompanyCount: Int,
-        hasPhysicalNotch: Bool
+        hasPhysicalNotch: Bool,
+        hasWorkingAgent: Bool = false
     ) -> CGSize {
         switch mode {
         case .collapsed:
             if runningCompanyCount >= 1 {
                 let extraCompanies = CGFloat(min(max(0, runningCompanyCount - 1), 3))
-                let width = min(260, 236 + extraCompanies * 8)
+                let width: CGFloat
+                if hasWorkingAgent {
+                    width = min(340, 308 + extraCompanies * 12)
+                } else {
+                    width = min(260, 236 + extraCompanies * 8)
+                }
                 return CGSize(width: width, height: 34)
             }
             return CGSize(width: 148, height: 34)
@@ -86,12 +92,14 @@ public enum IslandGeometryCalculator {
     public static func layoutFrame(
         for mode: IslandPresentationMode,
         runningCompanyCount: Int,
-        screen: ScreenMetrics
+        screen: ScreenMetrics,
+        hasWorkingAgent: Bool = false
     ) -> IslandLayoutFrame {
         var size = contentSize(
             for: mode,
             runningCompanyCount: runningCompanyCount,
-            hasPhysicalNotch: screen.hasPhysicalNotch
+            hasPhysicalNotch: screen.hasPhysicalNotch,
+            hasWorkingAgent: hasWorkingAgent
         )
 
         let earRadius: CGFloat
@@ -130,7 +138,8 @@ public enum IslandGeometryCalculator {
                 screen.frame.width - screen.auxiliaryTopLeftWidth - screen.auxiliaryTopRightWidth
             )
             if notchWidth > 0 {
-                size.width = max(size.width, notchWidth + 68)
+                let padding: CGFloat = hasWorkingAgent ? 124 : 68
+                size.width = max(size.width, notchWidth + padding)
             }
         }
 

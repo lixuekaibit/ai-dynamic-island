@@ -24,6 +24,10 @@ struct HookBridgeMain {
             runDemoApproval(arguments: rest)
         case "demo-notice":
             runDemoNotice(arguments: rest)
+        case "demo-complete":
+            runDemoComplete(arguments: rest)
+        case "demo-working":
+            runDemoWorking(arguments: rest)
         default:
             writeStderr("Unknown command: \(command)\n\n\(usageText)")
             exit(2)
@@ -36,11 +40,13 @@ struct HookBridgeMain {
 
         Commands:
           agy-hook       [--event <SessionStart|PreInvocation|PreToolUse|PostToolUse|PostInvocation|Stop>]
-                         [--socket <path>] [--timeout <seconds>]
+                         [--socket <path>] [--timeout <seconds>] [--always-ask]
           ping           [--socket <path>]
           demo-approval  [--command "..."] [--tool run_command] [--workspace "..."]
                          [--socket <path>] [--timeout <seconds>]
           demo-notice    [--title "..."] [--body "..."] [--auto-expand] [--socket <path>]
+          demo-complete  [--workspace "..."] [--task "..."] [--error] [--socket <path>]
+          demo-working   [--workspace "..."] [--duration <seconds>] [--socket <path>]
           --help         Show this help message
         
         """
@@ -52,7 +58,7 @@ struct HookBridgeMain {
             parsed = try parseFlags(
                 arguments,
                 valueFlags: ["--event", "--socket", "--timeout"],
-                boolFlags: []
+                boolFlags: ["--always-ask"]
             )
         } catch {
             writeStderr("[aidi-hook-bridge] \(error.localizedDescription)\n")
@@ -102,8 +108,22 @@ struct HookBridgeMain {
         if event != .PreToolUse {
             do {
                 try client.sendOneWay(.agentUpsert(agent), connectTimeout: 0.5)
+                if event == .Stop, let notice = AgyHookTranslator.makeCompletionNotice(from: input) {
+                    try client.sendOneWay(.extensionNotice(notice), connectTimeout: 0.5)
+                }
             } catch {
                 writeStderr("[aidi-hook-bridge] Island IPC unavailable (\(event.rawValue)): \(error.localizedDescription)\n")
+            }
+            writeStdout(AgyHookTranslator.encodePassThroughOutput())
+            return
+        }
+
+        let forceAsk = parsed.flags.contains("--always-ask")
+        if !forceAsk && !AgyHookTranslator.requiresInteractiveApproval(input: input) {
+            do {
+                try client.sendOneWay(.agentUpsert(agent), connectTimeout: 0.5)
+            } catch {
+                writeStderr("[aidi-hook-bridge] Island IPC unavailable (PreToolUse): \(error.localizedDescription)\n")
             }
             writeStdout(AgyHookTranslator.encodePassThroughOutput())
             return
@@ -118,11 +138,13 @@ struct HookBridgeMain {
             return
         }
 
-        try? client.sendOneWay(.agentUpsert(agent), connectTimeout: 0.5)
+        var waitingAgent = agent
+        waitingAgent.status = .waitingApproval
+        try? client.sendOneWay(.agentUpsert(waitingAgent), connectTimeout: 0.5)
 
         do {
             let response = try client.requestApproval(request, timeout: TimeInterval(timeout))
-            var resumedAgent = agent
+            var resumedAgent = waitingAgent
             resumedAgent.status = .running
             resumedAgent.lastUpdated = Date()
             try? client.sendOneWay(.agentUpsert(resumedAgent), connectTimeout: 0.5)
@@ -260,6 +282,132 @@ struct HookBridgeMain {
             writeStdout(Data("sent notice \(notice.id)\n".utf8))
         } catch {
             writeStderr("[aidi-hook-bridge] demo-notice failed: \(error.localizedDescription)\n")
+            exit(1)
+        }
+    }
+
+    private static func runDemoComplete(arguments: [String]) {
+        let parsed: ParsedFlags
+        do {
+            parsed = try parseFlags(
+                arguments,
+                valueFlags: ["--workspace", "--task", "--socket"],
+                boolFlags: ["--error"]
+            )
+        } catch {
+            writeStderr("[aidi-hook-bridge] \(error.localizedDescription)\n")
+            exit(2)
+        }
+
+        let socketPath = parsed.values["--socket"] ?? IslandPaths.defaultSocketPath
+        let workspace = parsed.values["--workspace"] ?? FileManager.default.currentDirectoryPath
+        let isError = parsed.flags.contains("--error")
+        let task = parsed.values["--task"] ?? (isError ? "构建失败: 请检查编译日志" : "已完成代码修改并通过测试")
+
+        let input = AgyHookInput(
+            conversationId: "demo",
+            lastUserInput: isError ? nil : task,
+            hookEventName: AgyHookEvent.Stop.rawValue,
+            cwd: workspace,
+            error: isError ? task : nil,
+            terminationReason: isError ? "ERROR" : "NO_TOOL_CALL"
+        )
+        guard let notice = AgyHookTranslator.makeCompletionNotice(from: input) else {
+            writeStderr("[aidi-hook-bridge] demo-complete failed to construct notice\n")
+            exit(1)
+        }
+
+        let client = IslandSocketClient(socketPath: socketPath)
+        do {
+            try client.sendOneWay(.extensionNotice(notice), connectTimeout: 1.0)
+            writeStdout(Data("sent completion notice \(notice.id)\n".utf8))
+        } catch {
+            writeStderr("[aidi-hook-bridge] demo-complete failed: \(error.localizedDescription)\n")
+            exit(1)
+        }
+    }
+
+    private static func runDemoWorking(arguments: [String]) {
+        let parsed: ParsedFlags
+        do {
+            parsed = try parseFlags(
+                arguments,
+                valueFlags: ["--workspace", "--duration", "--socket"],
+                boolFlags: []
+            )
+        } catch {
+            writeStderr("[aidi-hook-bridge] \(error.localizedDescription)\n")
+            exit(2)
+        }
+
+        let socketPath = parsed.values["--socket"] ?? IslandPaths.defaultSocketPath
+        let workspace = parsed.values["--workspace"] ?? FileManager.default.currentDirectoryPath
+        let duration: TimeInterval
+        if let rawDuration = parsed.values["--duration"] {
+            guard let parsedDuration = TimeInterval(rawDuration),
+                  parsedDuration.isFinite,
+                  parsedDuration >= 0 else {
+                writeStderr("[aidi-hook-bridge] Invalid --duration value: \(rawDuration)\n")
+                exit(2)
+            }
+            duration = parsedDuration
+        } else {
+            duration = 4
+        }
+
+        let folderName = URL(fileURLWithPath: workspace).lastPathComponent
+        let workingSubtitle = (folderName.isEmpty || folderName == "/")
+            ? "正在分析代码并执行任务"
+            : "\(folderName) · 正在分析代码并执行任务"
+
+        let workingAgent = AgentInstance(
+            id: "agy:demo",
+            name: "agy CLI",
+            company: .google,
+            source: .agyCLI,
+            status: .thinking,
+            subtitle: workingSubtitle,
+            workspacePath: workspace,
+            lastUpdated: Date(),
+            isDeepIntegrated: true,
+            quickActionLabel: "聚焦终端"
+        )
+
+        let client = IslandSocketClient(socketPath: socketPath)
+        do {
+            try client.sendOneWay(.agentUpsert(workingAgent), connectTimeout: 1.0)
+        } catch {
+            writeStderr("[aidi-hook-bridge] demo-working failed: \(error.localizedDescription)\n")
+            exit(1)
+        }
+
+        guard duration > 0 else {
+            writeStdout(Data("sent working agent \(workingAgent.id)\n".utf8))
+            return
+        }
+
+        Thread.sleep(forTimeInterval: duration)
+
+        let taskSummary = "已完成代码修改并通过测试"
+        let completedInput = AgyHookInput(
+            conversationId: "demo",
+            lastUserInput: taskSummary,
+            hookEventName: AgyHookEvent.Stop.rawValue,
+            cwd: workspace,
+            terminationReason: "NO_TOOL_CALL",
+            fullyIdle: true
+        )
+        var completedAgent = AgyHookTranslator.makeAgentInstance(from: completedInput, event: .Stop)
+        completedAgent.subtitle = taskSummary
+
+        do {
+            try client.sendOneWay(.agentUpsert(completedAgent), connectTimeout: 1.0)
+            if let notice = AgyHookTranslator.makeCompletionNotice(from: completedInput) {
+                try client.sendOneWay(.extensionNotice(notice), connectTimeout: 1.0)
+            }
+            writeStdout(Data("completed demo-working \(completedAgent.id)\n".utf8))
+        } catch {
+            writeStderr("[aidi-hook-bridge] demo-working completion failed: \(error.localizedDescription)\n")
             exit(1)
         }
     }

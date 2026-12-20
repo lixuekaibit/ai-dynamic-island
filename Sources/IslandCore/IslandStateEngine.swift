@@ -34,21 +34,56 @@ public struct IslandState: Equatable, Sendable {
     }
 
     public var visibleRunningAgents: [AgentInstance] {
-        allAgents.values
-            .filter { $0.status.isLiveRunning }
-            .sorted { lhs, rhs in
-                if lhs.isDeepIntegrated != rhs.isDeepIntegrated {
-                    return lhs.isDeepIntegrated
-                }
-                if lhs.company.sortPriority != rhs.company.sortPriority {
-                    return lhs.company.sortPriority < rhs.company.sortPriority
-                }
-                let nameOrder = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
-                if nameOrder != .orderedSame {
-                    return nameOrder == .orderedAscending
-                }
-                return lhs.id < rhs.id
+        let liveAgents = allAgents.values.filter { $0.status.isLiveRunning }
+
+        // Count active deep-integrated agy socket sessions per standardized workspace path
+        // so matching process-scanned fallback agy rows are superseded in real time without
+        // losing idle terminals after Stop or extra terminals in the same directory.
+        var deepAgyCountsByWorkspace: [String: Int] = [:]
+        for agent in liveAgents where agent.source == .agyCLI && agent.isDeepIntegrated {
+            if let key = Self.normalizedWorkspacePath(agent.workspacePath) {
+                deepAgyCountsByWorkspace[key, default: 0] += 1
             }
+        }
+
+        let sortedLive = liveAgents.sorted { lhs, rhs in
+            if lhs.isDeepIntegrated != rhs.isDeepIntegrated {
+                return lhs.isDeepIntegrated
+            }
+            if lhs.company.sortPriority != rhs.company.sortPriority {
+                return lhs.company.sortPriority < rhs.company.sortPriority
+            }
+            let nameOrder = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+            if nameOrder != .orderedSame {
+                return nameOrder == .orderedAscending
+            }
+            return lhs.id < rhs.id
+        }
+
+        var result: [AgentInstance] = []
+        result.reserveCapacity(sortedLive.count)
+        for agent in sortedLive {
+            if agent.source == .agyCLI && !agent.isDeepIntegrated,
+               let key = Self.normalizedWorkspacePath(agent.workspacePath),
+               let remaining = deepAgyCountsByWorkspace[key],
+               remaining > 0 {
+                deepAgyCountsByWorkspace[key] = remaining - 1
+                continue
+            }
+            result.append(agent)
+        }
+        return result
+    }
+
+    private static func normalizedWorkspacePath(_ rawPath: String?) -> String? {
+        guard let trimmed = rawPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return URL(fileURLWithPath: trimmed)
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+            .path
     }
 
     public var collapsedRunningCompanies: [AICompany] {
@@ -67,6 +102,10 @@ public struct IslandState: Equatable, Sendable {
         }
     }
 
+    public var hasWorkingAgent: Bool {
+        visibleRunningAgents.contains { $0.status.isWorking }
+    }
+
     public var pendingApprovalCount: Int {
         approvalQueue.count
     }
@@ -80,8 +119,50 @@ public struct IslandState: Equatable, Sendable {
         }
     }
 
-    public mutating func upsertAgent(_ agent: AgentInstance) {
+    public mutating func upsertAgent(
+        _ agent: AgentInstance,
+        now: Date = Date(),
+        emitCompletionAlert: Bool = true
+    ) {
+        let previous = allAgents[agent.id]
         allAgents[agent.id] = agent
+
+        guard emitCompletionAlert,
+              let previous,
+              previous.status.isWorking || previous.status == .waitingApproval,
+              agent.status == .completed || agent.status == .error else {
+            return
+        }
+
+        let isError = (agent.status == .error)
+        let trimmedSubtitle = agent.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body: String
+        if !trimmedSubtitle.isEmpty {
+            body = trimmedSubtitle
+        } else if let workspacePath = agent.workspacePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !workspacePath.isEmpty {
+            let folder = URL(fileURLWithPath: workspacePath).lastPathComponent
+            let suffix = isError ? "执行异常" : "已完成本轮任务"
+            body = (folder.isEmpty || folder == "/") ? suffix : "\(folder) \(suffix)"
+        } else {
+            body = isError ? "执行异常" : "已完成本轮任务"
+        }
+
+        let notice = ExtensionNotice(
+            id: "completion:\(agent.id)",
+            source: agent.name,
+            title: isError ? "\(agent.name) 执行异常" : "\(agent.name) 已完成任务",
+            body: body,
+            badgeText: isError ? "执行异常" : "任务完成",
+            company: agent.company,
+            priority: isError ? .urgent : .high,
+            style: isError ? .error : .completion,
+            autoExpand: true,
+            createdAt: now,
+            actionLabel: agent.quickActionLabel,
+            actionPayload: "focus-agent:\(agent.id)"
+        )
+        pushExtensionNotice(notice)
     }
 
     public mutating func removeAgent(id: String) {
@@ -220,15 +301,38 @@ public struct IslandState: Equatable, Sendable {
         }
     }
 
-    public mutating func pushExtensionNotice(_ notice: ExtensionNotice) {
+    @discardableResult
+    public mutating func pushExtensionNotice(_ notice: ExtensionNotice) -> Bool {
         extensionNotices.removeAll { $0.id == notice.id }
         extensionNotices.insert(notice, at: 0)
         if extensionNotices.count > Self.maxStoredNotices {
             extensionNotices = Array(extensionNotices.prefix(Self.maxStoredNotices))
         }
 
+        if case .extensionAlert(let active) = presentationMode, active.id == notice.id {
+            presentationMode = .extensionAlert(notice)
+            return false
+        }
+
         if notice.autoExpand && !isApprovalPresentationActive && approvalQueue.isEmpty {
             presentationMode = .extensionAlert(notice)
+            return true
+        }
+
+        return false
+    }
+
+    public mutating func collapseExtensionAlert(id: String? = nil) {
+        guard case .extensionAlert(let active) = presentationMode else {
+            return
+        }
+        if let id, active.id != id {
+            return
+        }
+        if let next = approvalQueue.first {
+            presentationMode = .approval(next)
+        } else {
+            presentationMode = .collapsed
         }
     }
 
@@ -272,23 +376,31 @@ public struct IslandState: Equatable, Sendable {
 @Observable
 public final class IslandStore {
     public private(set) var state: IslandState
+    public private(set) var isExtensionAlertHovered: Bool = false
     public var onApprovalDecision: (@Sendable (ApprovalResponse) async -> Void)?
+    public var onExtensionAlertPresented: (@MainActor (ExtensionNotice) -> Void)?
 
     private let alertPeekDuration: Duration
     private let confirmationDuration: Duration
+    private let extensionAutoDismissDuration: Duration
     private var alertPeekTask: Task<Void, Never>?
     private var confirmationTask: Task<Void, Never>?
+    private var extensionAlertTask: Task<Void, Never>?
 
     public init(
         initialState: IslandState = IslandState(),
         alertPeekDuration: Duration = .milliseconds(280),
         confirmationDuration: Duration = .milliseconds(950),
-        onApprovalDecision: (@Sendable (ApprovalResponse) async -> Void)? = nil
+        extensionAutoDismissDuration: Duration = .seconds(5),
+        onApprovalDecision: (@Sendable (ApprovalResponse) async -> Void)? = nil,
+        onExtensionAlertPresented: (@MainActor (ExtensionNotice) -> Void)? = nil
     ) {
         self.state = initialState
         self.alertPeekDuration = alertPeekDuration
         self.confirmationDuration = confirmationDuration
+        self.extensionAutoDismissDuration = extensionAutoDismissDuration
         self.onApprovalDecision = onApprovalDecision
+        self.onExtensionAlertPresented = onExtensionAlertPresented
     }
 
     public var allAgents: [String: AgentInstance] { state.allAgents }
@@ -299,6 +411,7 @@ public final class IslandStore {
     public var selectedTab: DockTab { state.selectedTab }
     public var visibleRunningAgents: [AgentInstance] { state.visibleRunningAgents }
     public var collapsedRunningCompanies: [AICompany] { state.collapsedRunningCompanies }
+    public var hasWorkingAgent: Bool { state.hasWorkingAgent }
     public var pendingApprovalCount: Int { state.pendingApprovalCount }
 
     public var isAgySocketConnected: Bool {
@@ -311,8 +424,24 @@ public final class IslandStore {
         set { state.isAgyHookInstalled = newValue }
     }
 
-    public func upsertAgent(_ agent: AgentInstance) {
-        state.upsertAgent(agent)
+    public func upsertAgent(
+        _ agent: AgentInstance,
+        now: Date = Date(),
+        emitCompletionAlert: Bool = true
+    ) {
+        let previousAlertID: String?
+        if case .extensionAlert(let active) = state.presentationMode {
+            previousAlertID = active.id
+        } else {
+            previousAlertID = nil
+        }
+
+        state.upsertAgent(agent, now: now, emitCompletionAlert: emitCompletionAlert)
+
+        if case .extensionAlert(let presented) = state.presentationMode,
+           presented.id != previousAlertID {
+            handleNewExtensionAlertPresented(presented)
+        }
     }
 
     public func removeAgent(id: String) {
@@ -337,6 +466,8 @@ public final class IslandStore {
         }
 
         if case .alertPeek(let active) = state.presentationMode, active.id == request.id {
+            cancelExtensionAlertTask()
+            isExtensionAlertHovered = false
             scheduleAlertPeekExpansion(for: active.id)
         }
         return nil
@@ -378,17 +509,58 @@ public final class IslandStore {
     }
 
     public func pushExtensionNotice(_ notice: ExtensionNotice) {
-        state.pushExtensionNotice(notice)
+        let didPresent = state.pushExtensionNotice(notice)
+        if didPresent {
+            handleNewExtensionAlertPresented(notice)
+        }
+    }
+
+    public func setExtensionAlertHovered(_ hovered: Bool) {
+        isExtensionAlertHovered = hovered
+        if hovered {
+            cancelExtensionAlertTask()
+        } else if case .extensionAlert(let active) = state.presentationMode {
+            scheduleExtensionAlertAutoDismiss(for: active.id)
+        }
+    }
+
+    public func collapseExtensionAlert(id: String? = nil) {
+        let wasShowingTarget: Bool
+        if case .extensionAlert(let active) = state.presentationMode {
+            wasShowingTarget = (id == nil || active.id == id)
+        } else {
+            wasShowingTarget = false
+        }
+        if wasShowingTarget || id == nil {
+            cancelExtensionAlertTask()
+        }
+        state.collapseExtensionAlert(id: id)
+        if wasShowingTarget {
+            isExtensionAlertHovered = false
+        }
     }
 
     public func dismissExtensionNotice(id: String) {
+        let wasShowingTarget: Bool
+        if case .extensionAlert(let active) = state.presentationMode, active.id == id {
+            wasShowingTarget = true
+            cancelExtensionAlertTask()
+        } else {
+            wasShowingTarget = false
+        }
         state.dismissExtensionNotice(id: id)
+        if wasShowingTarget {
+            isExtensionAlertHovered = false
+        }
     }
 
     public func toggleExpanded() {
         if case .alertPeek = state.presentationMode {
             alertPeekTask?.cancel()
             alertPeekTask = nil
+        } else if case .extensionAlert = state.presentationMode {
+            cancelExtensionAlertTask()
+            isExtensionAlertHovered = false
         }
         state.toggleExpanded()
     }
@@ -398,7 +570,16 @@ public final class IslandStore {
     }
 
     public func collapse() {
+        let wasExtensionAlert: Bool
+        if case .extensionAlert = state.presentationMode {
+            wasExtensionAlert = true
+        } else {
+            wasExtensionAlert = false
+        }
         cancelPendingTransitions()
+        if wasExtensionAlert {
+            isExtensionAlertHovered = false
+        }
         state.collapse()
     }
 
@@ -407,6 +588,30 @@ public final class IslandStore {
         alertPeekTask = nil
         confirmationTask?.cancel()
         confirmationTask = nil
+        cancelExtensionAlertTask()
+    }
+
+    private func handleNewExtensionAlertPresented(_ notice: ExtensionNotice) {
+        scheduleExtensionAlertAutoDismiss(for: notice.id)
+        onExtensionAlertPresented?(notice)
+    }
+
+    private func cancelExtensionAlertTask() {
+        extensionAlertTask?.cancel()
+        extensionAlertTask = nil
+    }
+
+    private func scheduleExtensionAlertAutoDismiss(for noticeID: String) {
+        cancelExtensionAlertTask()
+        guard !isExtensionAlertHovered else {
+            return
+        }
+        let duration = extensionAutoDismissDuration
+        extensionAlertTask = Task { [weak self] in
+            try? await Task.sleep(for: duration)
+            guard !Task.isCancelled else { return }
+            self?.collapseExtensionAlert(id: noticeID)
+        }
     }
 
     private func scheduleAlertPeekExpansion(for requestID: String) {

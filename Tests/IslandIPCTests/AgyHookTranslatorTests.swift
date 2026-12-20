@@ -9,7 +9,7 @@ final class AgyHookTranslatorTests: XCTestCase {
             (
                 .SessionStart,
                 #"{"conversationId":"c-1","workspacePaths":["/repo/app"],"modelName":"gemini-2.5","hookEventName":"SessionStart"}"#,
-                .running
+                .active
             ),
             (
                 .PreInvocation,
@@ -19,7 +19,7 @@ final class AgyHookTranslatorTests: XCTestCase {
             (
                 .PreToolUse,
                 #"{"conversationId":"c-1","cwd":"/repo/app","toolCall":{"id":"tc-9","name":"run_command","args":{"CommandLine":"swift test","WaitMsBeforeAsync":5000,"BypassSandbox":false,"Extra":{"nested":[1,true,null]}}},"stepIdx":4,"hookEventName":"PreToolUse"}"#,
-                .waitingApproval
+                .running
             ),
             (
                 .PostToolUse,
@@ -170,5 +170,162 @@ final class AgyHookTranslatorTests: XCTestCase {
         XCTAssertEqual(allowSimilarEmptyObject["decision"] as? String, "allow")
 
         XCTAssertEqual(String(data: AgyHookTranslator.encodePassThroughOutput(), encoding: .utf8), "{}\n")
+    }
+
+    func testStopStatusAndCompletionNoticeVariants() {
+        let fixedDate = Date(timeIntervalSince1970: 1_735_000_000)
+
+        let longTask = "  Implement   working\n\tagent completion alert   with   lots   of   extra   spacing   and   details   exceeding   eighty   characters  "
+        let successInput = AgyHookInput(
+            conversationId: "conv-ok",
+            workspacePaths: ["/Users/dev/fallback-ws"],
+            lastUserInput: longTask,
+            hookEventName: "Stop",
+            cwd: "/Users/dev/ai-dynamic-island",
+            error: "   ",
+            terminationReason: "NO_TOOL_CALL"
+        )
+        let successAgent = AgyHookTranslator.makeAgentInstance(from: successInput, event: .Stop, now: fixedDate)
+        XCTAssertEqual(successAgent.status, .completed)
+
+        let successNotice = AgyHookTranslator.makeCompletionNotice(from: successInput, now: fixedDate)
+        XCTAssertEqual(successNotice?.id, "completion:agy:conv-ok")
+        XCTAssertEqual(successNotice?.source, "agy CLI")
+        XCTAssertEqual(successNotice?.title, "agy CLI 已完成任务")
+        XCTAssertEqual(successNotice?.badgeText, "任务完成")
+        XCTAssertEqual(successNotice?.company, .google)
+        XCTAssertEqual(successNotice?.priority, .high)
+        XCTAssertEqual(successNotice?.style, .completion)
+        XCTAssertEqual(successNotice?.autoExpand, true)
+        XCTAssertEqual(successNotice?.createdAt, fixedDate)
+        XCTAssertEqual(successNotice?.actionLabel, "聚焦终端")
+        XCTAssertEqual(successNotice?.actionPayload, "focus-agent:agy:conv-ok")
+        XCTAssertTrue(successNotice?.body.hasPrefix("ai-dynamic-island · Implement working agent completion alert") == true)
+        XCTAssertTrue(successNotice?.body.hasSuffix("...") == true)
+        XCTAssertFalse(successNotice?.body.contains("\n") == true)
+
+        let workspaceFallbackInput = AgyHookInput(
+            workspacePaths: ["/Users/dev/my-project"],
+            terminationReason: "NO_TOOL_CALL"
+        )
+        let workspaceNotice = AgyHookTranslator.makeCompletionNotice(from: workspaceFallbackInput, now: fixedDate)
+        XCTAssertEqual(workspaceNotice?.id, "completion:agy:default")
+        XCTAssertEqual(workspaceNotice?.body, "my-project 已完成本轮任务")
+
+        let emptyInput = AgyHookInput(terminationReason: "NO_TOOL_CALL")
+        XCTAssertEqual(AgyHookTranslator.makeCompletionNotice(from: emptyInput, now: fixedDate)?.body, "已完成本轮任务")
+
+        let errorReasonInput = AgyHookInput(
+            conversationId: "conv-err",
+            cwd: "/Users/dev/ai-dynamic-island",
+            error: "swift build\nfailed",
+            terminationReason: "ERROR"
+        )
+        let errorAgent = AgyHookTranslator.makeAgentInstance(from: errorReasonInput, event: .Stop, now: fixedDate)
+        XCTAssertEqual(errorAgent.status, .error)
+
+        let errorNotice = AgyHookTranslator.makeCompletionNotice(from: errorReasonInput, now: fixedDate)
+        XCTAssertEqual(errorNotice?.id, "completion:agy:conv-err")
+        XCTAssertEqual(errorNotice?.title, "agy CLI 执行异常")
+        XCTAssertEqual(errorNotice?.badgeText, "执行异常")
+        XCTAssertEqual(errorNotice?.priority, .urgent)
+        XCTAssertEqual(errorNotice?.style, .error)
+        XCTAssertEqual(errorNotice?.body, "ai-dynamic-island · swift build failed")
+
+        let errorMessageOnlyInput = AgyHookInput(
+            conversationId: "conv-err-2",
+            error: "Socket error",
+            terminationReason: "NO_TOOL_CALL"
+        )
+        XCTAssertEqual(AgyHookTranslator.makeAgentInstance(from: errorMessageOnlyInput, event: .Stop).status, .error)
+        XCTAssertEqual(AgyHookTranslator.makeCompletionNotice(from: errorMessageOnlyInput)?.style, .error)
+
+        let canceledInput = AgyHookInput(
+            conversationId: "conv-cancel",
+            lastUserInput: "Never mind",
+            terminationReason: "USER_CANCELED"
+        )
+        XCTAssertNil(AgyHookTranslator.makeCompletionNotice(from: canceledInput, now: fixedDate))
+        let canceledLowerInput = AgyHookInput(terminationReason: "  user_canceled ")
+        XCTAssertNil(AgyHookTranslator.makeCompletionNotice(from: canceledLowerInput, now: fixedDate))
+
+        let nonIdleStopInput = AgyHookInput(
+            conversationId: "conv-mid-turn",
+            lastUserInput: "Working",
+            terminationReason: "NO_TOOL_CALL",
+            fullyIdle: false
+        )
+        XCTAssertNil(AgyHookTranslator.makeCompletionNotice(from: nonIdleStopInput, now: fixedDate))
+
+        let nonIdleErrorStopInput = AgyHookInput(
+            conversationId: "conv-mid-err",
+            error: "Fatal error",
+            terminationReason: "error",
+            fullyIdle: false
+        )
+        XCTAssertEqual(AgyHookTranslator.makeCompletionNotice(from: nonIdleErrorStopInput, now: fixedDate)?.style, .error)
+    }
+
+    func testRequiresInteractiveApprovalAndPreToolUseStatus() {
+        let fixedDate = Date(timeIntervalSince1970: 1_735_000_000)
+
+        let safeCommand = AgyHookInput(
+            conversationId: "c-safe",
+            toolCall: AgyToolCall(
+                id: "t1",
+                name: "run_command",
+                args: ["CommandLine": .string("swift test"), "BypassSandbox": .bool(false)]
+            )
+        )
+        XCTAssertFalse(AgyHookTranslator.requiresInteractiveApproval(input: safeCommand))
+        XCTAssertEqual(AgyHookTranslator.makeAgentInstance(from: safeCommand, event: .PreToolUse, now: fixedDate).status, .running)
+
+        let writeFile = AgyHookInput(
+            conversationId: "c-write",
+            toolCall: AgyToolCall(id: "t2", name: "write_file", args: ["Path": .string("/repo/a.swift")])
+        )
+        XCTAssertFalse(AgyHookTranslator.requiresInteractiveApproval(input: writeFile))
+        XCTAssertEqual(AgyHookTranslator.makeAgentInstance(from: writeFile, event: .PreToolUse, now: fixedDate).status, .running)
+
+        let editFile = AgyHookInput(
+            conversationId: "c-edit",
+            toolCall: AgyToolCall(id: "t3", name: "edit_file", args: ["Path": .string("/repo/a.swift")])
+        )
+        XCTAssertFalse(AgyHookTranslator.requiresInteractiveApproval(input: editFile))
+
+        let readFile = AgyHookInput(
+            conversationId: "c-read",
+            toolCall: AgyToolCall(id: "t4", name: "read_file", args: ["Path": .string("/repo/a.swift")])
+        )
+        XCTAssertFalse(AgyHookTranslator.requiresInteractiveApproval(input: readFile))
+
+        let bypassSandbox = AgyHookInput(
+            conversationId: "c-bypass",
+            toolCall: AgyToolCall(
+                id: "t5",
+                name: "run_command",
+                args: ["CommandLine": .string("swift test"), "BypassSandbox": .bool(true)]
+            )
+        )
+        XCTAssertTrue(AgyHookTranslator.requiresInteractiveApproval(input: bypassSandbox))
+        XCTAssertEqual(AgyHookTranslator.makeAgentInstance(from: bypassSandbox, event: .PreToolUse, now: fixedDate).status, .waitingApproval)
+
+        let gitPush = AgyHookInput(
+            conversationId: "c-push",
+            toolCall: AgyToolCall(id: "t6", name: "run_command", args: ["CommandLine": .string("git push origin main")])
+        )
+        XCTAssertTrue(AgyHookTranslator.requiresInteractiveApproval(input: gitPush))
+        XCTAssertEqual(AgyHookTranslator.makeAgentInstance(from: gitPush, event: .PreToolUse, now: fixedDate).status, .waitingApproval)
+
+        let rmRf = AgyHookInput(
+            conversationId: "c-rm",
+            toolCall: AgyToolCall(id: "t7", name: "run_command", args: ["CommandLine": .string("rm -rf /tmp/build")])
+        )
+        XCTAssertTrue(AgyHookTranslator.requiresInteractiveApproval(input: rmRf))
+        XCTAssertEqual(AgyHookTranslator.makeAgentInstance(from: rmRf, event: .PreToolUse, now: fixedDate).status, .waitingApproval)
+
+        let emptyTool = AgyHookInput(conversationId: "c-empty")
+        XCTAssertFalse(AgyHookTranslator.requiresInteractiveApproval(input: emptyTool))
+        XCTAssertEqual(AgyHookTranslator.makeAgentInstance(from: emptyTool, event: .PreToolUse, now: fixedDate).status, .running)
     }
 }

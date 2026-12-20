@@ -76,18 +76,65 @@ enum IslandPalette {
         }
     }
 
+    static func noticeBadgeStyle(
+        for style: NoticeStyle,
+        priority: NoticePriority
+    ) -> (foreground: Color, background: Color, border: Color) {
+        switch style {
+        case .completion:
+            return (
+                foreground: emerald,
+                background: emerald.opacity(0.18),
+                border: emerald.opacity(0.36)
+            )
+        case .error:
+            return (
+                foreground: coralRed,
+                background: softRed.opacity(0.20),
+                border: softRed.opacity(0.38)
+            )
+        case .warning:
+            return (
+                foreground: amber,
+                background: amber.opacity(0.16),
+                border: amber.opacity(0.34)
+            )
+        case .info:
+            switch priority {
+            case .urgent:
+                return (
+                    foreground: amber,
+                    background: amber.opacity(0.16),
+                    border: amber.opacity(0.34)
+                )
+            case .high:
+                return (
+                    foreground: geminiBlue,
+                    background: geminiBlue.opacity(0.18),
+                    border: geminiBlue.opacity(0.32)
+                )
+            case .normal:
+                return (
+                    foreground: Color.white.opacity(0.80),
+                    background: Color.white.opacity(0.11),
+                    border: Color.white.opacity(0.14)
+                )
+            }
+        }
+    }
+
     static func statusDotColor(for status: AgentRunStatus) -> Color {
         switch status {
-        case .running, .active:
+        case .running, .thinking:
+            return geminiCyan
+        case .active:
             return emeraldDot
-        case .thinking:
-            return geminiBlue
         case .waitingApproval:
             return amber
         case .error:
             return softRed
         case .idle, .completed:
-            return Color.white.opacity(0.35)
+            return Color.white.opacity(0.36)
         }
     }
 

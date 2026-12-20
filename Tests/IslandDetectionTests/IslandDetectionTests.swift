@@ -163,8 +163,9 @@ final class IslandDetectionTests: XCTestCase {
         let antigravity = byID["desktop:antigravity"]
         XCTAssertEqual(antigravity?.company, .google)
         XCTAssertEqual(antigravity?.source, .macApp)
-        XCTAssertEqual(antigravity?.status, .running)
+        XCTAssertEqual(antigravity?.status, .active)
         XCTAssertTrue(antigravity?.status.isLiveRunning == true)
+        XCTAssertFalse(antigravity?.status.isWorking ?? true)
         XCTAssertEqual(antigravity?.quickActionLabel, "切换窗口")
         XCTAssertEqual(antigravity?.lastUpdated, fixedDate)
 
@@ -172,7 +173,7 @@ final class IslandDetectionTests: XCTestCase {
         XCTAssertEqual(chatGPT?.company, .openai)
         XCTAssertEqual(chatGPT?.processIdentifier, 300)
         XCTAssertEqual(chatGPT?.bundleIdentifier, "com.openai.chat")
-        XCTAssertEqual(chatGPT?.status, .running)
+        XCTAssertEqual(chatGPT?.status, .active)
 
         XCTAssertEqual(byID["desktop:gemini"]?.company, .google)
         XCTAssertEqual(byID["desktop:claude"]?.company, .anthropic)
@@ -246,7 +247,8 @@ final class IslandDetectionTests: XCTestCase {
         let agy = byID["cli:agy:402"]
         XCTAssertEqual(agy?.company, .google)
         XCTAssertEqual(agy?.source, .agyCLI)
-        XCTAssertEqual(agy?.status, .running)
+        XCTAssertEqual(agy?.status, .active)
+        XCTAssertFalse(agy?.status.isWorking ?? true)
         XCTAssertFalse(agy?.isDeepIntegrated ?? true)
         XCTAssertEqual(agy?.workspacePath, "/Users/dev/workspace/ai-dynamic-island")
         XCTAssertTrue(agy?.subtitle.contains("ai-dynamic-island") == true)
@@ -256,6 +258,7 @@ final class IslandDetectionTests: XCTestCase {
         let codexB = byID["cli:codex:404"]
         XCTAssertEqual(codexA?.company, .openai)
         XCTAssertEqual(codexA?.source, .cliProcess)
+        XCTAssertEqual(codexA?.status, .active)
         XCTAssertEqual(codexA?.processIdentifier, 403)
         XCTAssertTrue(codexA?.subtitle.contains("repo-a") == true)
         XCTAssertEqual(codexB?.processIdentifier, 404)
@@ -264,7 +267,8 @@ final class IslandDetectionTests: XCTestCase {
         let ollama = byID["cli:ollama"]
         XCTAssertEqual(ollama?.company, .ollama)
         XCTAssertEqual(ollama?.source, .cliProcess)
-        XCTAssertEqual(ollama?.status, .running)
+        XCTAssertEqual(ollama?.status, .active)
+        XCTAssertFalse(ollama?.status.isWorking ?? true)
         XCTAssertEqual(ollama?.quickActionLabel, "查看")
         XCTAssertTrue(ollama?.subtitle.contains("2 个进程") == true)
 
@@ -421,7 +425,7 @@ final class IslandDetectionTests: XCTestCase {
 
         let preToolUse = try XCTUnwrap(entry["PreToolUse"] as? [[String: Any]])
         XCTAssertEqual(preToolUse.count, 1)
-        XCTAssertEqual(preToolUse[0]["matcher"] as? String, "run_command|write_file|edit_file")
+        XCTAssertEqual(preToolUse[0]["matcher"] as? String, "run_command")
         let preHooks = try XCTUnwrap(preToolUse[0]["hooks"] as? [[String: Any]])
         XCTAssertEqual(preHooks[0]["type"] as? String, "command")
         XCTAssertEqual(preHooks[0]["command"] as? String, "\(expectedQuoted) agy-hook --event PreToolUse --timeout 115")
