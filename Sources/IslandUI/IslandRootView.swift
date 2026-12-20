@@ -54,7 +54,8 @@ public struct IslandRootView: View {
         let layout = IslandGeometryCalculator.layoutFrame(
             for: mode,
             runningCompanyCount: companyCount,
-            screen: displayContext.screenMetrics
+            screen: displayContext.screenMetrics,
+            hasWorkingAgent: store.hasWorkingAgent
         )
         let earRadius = Self.earRadius(for: layout.attachmentStyle)
         let topMargin = Self.topMargin(for: layout.attachmentStyle)
@@ -248,9 +249,18 @@ public struct IslandRootView: View {
             return IslandPalette.amber.opacity(0.07)
         case .confirmation(let banner):
             return (banner.isApproved ? IslandPalette.emerald : IslandPalette.softRed).opacity(0.08)
-        case .extensionAlert(let notice) where notice.priority == .urgent:
-            return IslandPalette.amber.opacity(0.07)
-        case .collapsed, .expanded, .extensionAlert:
+        case .extensionAlert(let notice):
+            switch notice.style {
+            case .completion:
+                return IslandPalette.emerald.opacity(0.08)
+            case .error:
+                return IslandPalette.softRed.opacity(0.09)
+            case .warning:
+                return IslandPalette.amber.opacity(0.07)
+            case .info:
+                return notice.priority == .urgent ? IslandPalette.amber.opacity(0.07) : nil
+            }
+        case .collapsed, .expanded:
             return nil
         }
     }
@@ -259,9 +269,9 @@ public struct IslandRootView: View {
         switch mode {
         case .collapsed, .expanded:
             return true
-        case .extensionAlert(let notice) where notice.priority == .normal:
-            return true
-        case .alertPeek, .approval, .confirmation, .extensionAlert:
+        case .extensionAlert(let notice):
+            return notice.style == .info && notice.priority == .normal
+        case .alertPeek, .approval, .confirmation:
             return false
         }
     }
@@ -297,13 +307,22 @@ public struct IslandRootView: View {
         case .confirmation(let banner):
             return (banner.isApproved ? IslandPalette.emerald : IslandPalette.softRed).opacity(0.20)
         case .extensionAlert(let notice):
-            if notice.priority == .urgent {
+            switch notice.style {
+            case .completion:
+                return IslandPalette.emerald.opacity(0.22)
+            case .error:
+                return IslandPalette.softRed.opacity(0.20)
+            case .warning:
                 return IslandPalette.amber.opacity(0.18)
+            case .info:
+                if notice.priority == .urgent {
+                    return IslandPalette.amber.opacity(0.18)
+                }
+                if notice.priority == .high {
+                    return IslandPalette.geminiBlue.opacity(0.18)
+                }
+                return .clear
             }
-            if notice.priority == .high {
-                return IslandPalette.geminiBlue.opacity(0.18)
-            }
-            return .clear
         case .collapsed, .expanded:
             return .clear
         }
@@ -322,9 +341,14 @@ public struct IslandRootView: View {
         switch mode {
         case .alertPeek, .approval, .confirmation:
             return 1.15
-        case .extensionAlert(let notice) where notice.priority != .normal:
-            return 1.05
-        case .collapsed, .expanded, .extensionAlert:
+        case .extensionAlert(let notice):
+            switch notice.style {
+            case .completion, .error, .warning:
+                return 1.1
+            case .info:
+                return notice.priority != .normal ? 1.05 : 0.95
+            }
+        case .collapsed, .expanded:
             return 0.95
         }
     }
@@ -338,13 +362,22 @@ public struct IslandRootView: View {
         case .confirmation(let banner):
             return banner.isApproved ? IslandPalette.approvedBorder : IslandPalette.deniedBorder
         case .extensionAlert(let notice):
-            switch notice.priority {
-            case .urgent:
+            switch notice.style {
+            case .completion:
+                return IslandPalette.emerald.opacity(0.72)
+            case .error:
+                return IslandPalette.softRed.opacity(0.72)
+            case .warning:
                 return IslandPalette.amberBorder
-            case .high:
-                return IslandPalette.highNoticeBorder
-            case .normal:
-                return IslandPalette.normalBorder
+            case .info:
+                switch notice.priority {
+                case .urgent:
+                    return IslandPalette.amberBorder
+                case .high:
+                    return IslandPalette.highNoticeBorder
+                case .normal:
+                    return IslandPalette.normalBorder
+                }
             }
         }
     }

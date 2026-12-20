@@ -77,6 +77,32 @@ public enum AgentRunStatus: String, Hashable, Codable, Sendable {
         }
     }
 
+    public var isWorking: Bool {
+        switch self {
+        case .running, .thinking:
+            return true
+        case .waitingApproval, .active, .idle, .completed, .error:
+            return false
+        }
+    }
+
+    public var badgeLabel: String {
+        switch self {
+        case .running, .thinking:
+            return "working"
+        case .waitingApproval:
+            return "等待审批"
+        case .active:
+            return "活跃"
+        case .idle:
+            return "空闲"
+        case .completed:
+            return "已完成"
+        case .error:
+            return "异常"
+        }
+    }
+
     public var localizedLabel: String {
         switch self {
         case .running:
@@ -370,6 +396,13 @@ public enum NoticePriority: String, Hashable, Codable, Sendable {
     case urgent
 }
 
+public enum NoticeStyle: String, Hashable, Codable, Sendable {
+    case info
+    case completion
+    case warning
+    case error
+}
+
 public struct ExtensionNotice: Identifiable, Hashable, Codable, Sendable {
     public var id: String
     public var source: String
@@ -378,10 +411,26 @@ public struct ExtensionNotice: Identifiable, Hashable, Codable, Sendable {
     public var badgeText: String?
     public var company: AICompany
     public var priority: NoticePriority
+    public var style: NoticeStyle
     public var autoExpand: Bool
     public var createdAt: Date
     public var actionLabel: String?
     public var actionPayload: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case source
+        case title
+        case body
+        case badgeText
+        case company
+        case priority
+        case style
+        case autoExpand
+        case createdAt
+        case actionLabel
+        case actionPayload
+    }
 
     public init(
         id: String,
@@ -391,6 +440,7 @@ public struct ExtensionNotice: Identifiable, Hashable, Codable, Sendable {
         badgeText: String? = nil,
         company: AICompany,
         priority: NoticePriority = .normal,
+        style: NoticeStyle = .info,
         autoExpand: Bool = false,
         createdAt: Date = Date(),
         actionLabel: String? = nil,
@@ -403,10 +453,27 @@ public struct ExtensionNotice: Identifiable, Hashable, Codable, Sendable {
         self.badgeText = badgeText
         self.company = company
         self.priority = priority
+        self.style = style
         self.autoExpand = autoExpand
         self.createdAt = createdAt
         self.actionLabel = actionLabel
         self.actionPayload = actionPayload
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.source = try container.decode(String.self, forKey: .source)
+        self.title = try container.decode(String.self, forKey: .title)
+        self.body = try container.decode(String.self, forKey: .body)
+        self.badgeText = try container.decodeIfPresent(String.self, forKey: .badgeText)
+        self.company = try container.decode(AICompany.self, forKey: .company)
+        self.priority = try container.decode(NoticePriority.self, forKey: .priority)
+        self.style = try container.decodeIfPresent(NoticeStyle.self, forKey: .style) ?? .info
+        self.autoExpand = try container.decode(Bool.self, forKey: .autoExpand)
+        self.createdAt = try container.decode(Date.self, forKey: .createdAt)
+        self.actionLabel = try container.decodeIfPresent(String.self, forKey: .actionLabel)
+        self.actionPayload = try container.decodeIfPresent(String.self, forKey: .actionPayload)
     }
 }
 

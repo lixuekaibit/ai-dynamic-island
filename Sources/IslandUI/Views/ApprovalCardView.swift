@@ -125,8 +125,8 @@ struct ApprovalCardView: View {
                 Text("拒绝")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(IslandPalette.coralRed)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 36)
+                    .lineLimit(1)
+                    .frame(width: 96, height: 36)
                     .background(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .fill(Color(red: 0.250, green: 0.080, blue: 0.075).opacity(0.75))
@@ -144,6 +144,7 @@ struct ApprovalCardView: View {
                 Text("仅本次允许")
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(Color.white)
+                    .lineLimit(1)
                     .frame(maxWidth: .infinity)
                     .frame(height: 36)
                     .background(
@@ -162,7 +163,6 @@ struct ApprovalCardView: View {
                     )
             }
             .buttonStyle(IslandPressButtonStyle(cornerRadius: 12))
-            .layoutPriority(1)
 
             Button {
                 _ = store.resolveCurrentApproval(decision: .allowSimilar)
@@ -170,8 +170,8 @@ struct ApprovalCardView: View {
                 Text("同类放行")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Color.white.opacity(0.92))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 36)
+                    .lineLimit(1)
+                    .frame(width: 112, height: 36)
                     .background(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .fill(Color.white.opacity(0.11))

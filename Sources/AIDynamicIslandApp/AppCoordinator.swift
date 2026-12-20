@@ -17,6 +17,9 @@ public final class AppCoordinator: NSObject {
     private var statusItem: NSStatusItem?
     private var demoAgentsLoaded = false
     private var demoAgentIDs: [String] = []
+    private var demoWorkingTask: Task<Void, Never>?
+    private var completionSoundEnabled: Bool = true
+    private var activeSounds: [ObjectIdentifier: NSSound] = [:]
     private let launchInDemoMode: Bool
 
     public init(
@@ -70,9 +73,30 @@ public final class AppCoordinator: NSObject {
             },
             onExtensionAction: { notice in
                 storeRef.dismissExtensionNotice(id: notice.id)
-                if let payload = notice.actionPayload,
-                   let url = URL(string: payload),
-                   url.scheme != nil {
+                guard let payload = notice.actionPayload, !payload.isEmpty else {
+                    return
+                }
+                let focusPrefix = "focus-agent:"
+                if payload.hasPrefix(focusPrefix) {
+                    let agentID = String(payload.dropFirst(focusPrefix.count))
+                    if let agent = storeRef.allAgents[agentID] {
+                        _ = activator.focus(agent: agent)
+                    } else {
+                        let fallbackAgent = AgentInstance(
+                            id: agentID.isEmpty ? "agy:fallback" : agentID,
+                            name: notice.source,
+                            company: notice.company,
+                            source: .agyCLI,
+                            status: .completed,
+                            subtitle: notice.body,
+                            isDeepIntegrated: true,
+                            quickActionLabel: notice.actionLabel ?? "聚焦终端"
+                        )
+                        _ = activator.focus(agent: fallbackAgent)
+                    }
+                    return
+                }
+                if let url = URL(string: payload), url.scheme != nil {
                     NSWorkspace.shared.open(url)
                 }
             },
@@ -91,6 +115,9 @@ public final class AppCoordinator: NSObject {
 
         self.store.onApprovalDecision = { response in
             _ = await server.sendApprovalResponse(response)
+        }
+        self.store.onExtensionAlertPresented = { [weak self] notice in
+            self?.playNotificationSound(for: notice)
         }
     }
 
@@ -126,6 +153,8 @@ public final class AppCoordinator: NSObject {
     }
 
     public func stop() {
+        demoWorkingTask?.cancel()
+        demoWorkingTask = nil
         monitor.stop()
         socketServer.stop()
         panelController.hide()
@@ -147,27 +176,10 @@ public final class AppCoordinator: NSObject {
             store.removeAgent(id: staleID)
         }
 
-        // Only skip a fallback agy process when a live deep-integrated socket session already covers that workspace.
-        let activeDeepAgyWorkspaces: Set<String> = Set(
-            store.allAgents.values.compactMap { agent in
-                guard agent.source == .agyCLI,
-                      agent.isDeepIntegrated,
-                      agent.status.isLiveRunning,
-                      let path = agent.workspacePath,
-                      !path.isEmpty else {
-                    return nil
-                }
-                return URL(fileURLWithPath: path).standardizedFileURL.path
-            }
-        )
-
+        // Keep live fallback agy entries in store.allAgents so IslandState.visibleRunningAgents
+        // supersedes matching workspaces during active socket turns and seamlessly restores
+        // idle terminals once a turn stops.
         for agent in fallbackAgyAgents {
-            if let path = agent.workspacePath,
-               !path.isEmpty,
-               activeDeepAgyWorkspaces.contains(URL(fileURLWithPath: path).standardizedFileURL.path) {
-                store.removeAgent(id: agent.id)
-                continue
-            }
             store.upsertAgent(agent)
         }
     }
@@ -240,6 +252,22 @@ public final class AppCoordinator: NSObject {
         demoApprovalItem.target = self
         menu.addItem(demoApprovalItem)
 
+        let demoCompletionItem = NSMenuItem(
+            title: "演示：触发 Agent 完成提醒",
+            action: #selector(handleTriggerDemoCompletion),
+            keyEquivalent: "c"
+        )
+        demoCompletionItem.target = self
+        menu.addItem(demoCompletionItem)
+
+        let demoWorkingItem = NSMenuItem(
+            title: "演示：模拟 working 音波 → 完成提醒",
+            action: #selector(handleTriggerDemoWorkingLifecycle),
+            keyEquivalent: "w"
+        )
+        demoWorkingItem.target = self
+        menu.addItem(demoWorkingItem)
+
         let demoNoticeItem = NSMenuItem(
             title: "演示：推送扩展提醒卡片",
             action: #selector(handleTriggerDemoNotice),
@@ -281,6 +309,15 @@ public final class AppCoordinator: NSObject {
         displaySubmenuItem.submenu = displayMenu
         menu.addItem(displaySubmenuItem)
 
+        let soundToggleItem = NSMenuItem(
+            title: "完成提醒提示音",
+            action: #selector(handleToggleCompletionSound),
+            keyEquivalent: ""
+        )
+        soundToggleItem.target = self
+        soundToggleItem.state = completionSoundEnabled ? .on : .off
+        menu.addItem(soundToggleItem)
+
         // agy CLI Hooks management
         store.isAgyHookInstalled = hookConfigManager.isInstalled()
         let hookTitle = store.isAgyHookInstalled
@@ -317,6 +354,18 @@ public final class AppCoordinator: NSObject {
 
     @objc private func handleTriggerDemoApproval() {
         triggerDemoApproval()
+    }
+
+    @objc private func handleTriggerDemoCompletion() {
+        triggerDemoCompletion()
+    }
+
+    @objc private func handleTriggerDemoWorkingLifecycle() {
+        triggerDemoWorkingLifecycle()
+    }
+
+    @objc private func handleToggleCompletionSound() {
+        completionSoundEnabled.toggle()
     }
 
     @objc private func handleTriggerDemoNotice() {
@@ -412,6 +461,101 @@ public final class AppCoordinator: NSObject {
         _ = store.enqueueApproval(request)
     }
 
+    public func triggerDemoCompletion() {
+        let notice = ExtensionNotice(
+            id: "demo-completion-\(UUID().uuidString.prefix(8))",
+            source: "agy CLI",
+            title: "agy CLI 已完成任务",
+            body: "ai-dynamic-island · 已完成本轮代码修改与 54 项测试验证",
+            badgeText: "任务完成",
+            company: .google,
+            priority: .high,
+            style: .completion,
+            autoExpand: true,
+            actionLabel: "聚焦终端",
+            actionPayload: "focus-agent:agy:demo-session"
+        )
+        store.pushExtensionNotice(notice)
+    }
+
+    public func triggerDemoWorkingLifecycle() {
+        demoWorkingTask?.cancel()
+        demoWorkingTask = nil
+
+        let sessionID = "agy:demo-session"
+        let workspacePath = FileManager.default.currentDirectoryPath
+
+        store.upsertAgent(
+            AgentInstance(
+                id: sessionID,
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .thinking,
+                subtitle: "ai-dynamic-island · 正在思考并执行任务",
+                workspacePath: workspacePath,
+                isDeepIntegrated: true,
+                quickActionLabel: "聚焦终端"
+            )
+        )
+        store.collapse()
+
+        demoWorkingTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled, let self else { return }
+            self.store.upsertAgent(
+                AgentInstance(
+                    id: sessionID,
+                    name: "agy CLI",
+                    company: .google,
+                    source: .agyCLI,
+                    status: .completed,
+                    subtitle: "ai-dynamic-island · 已完成本轮代码修改与测试验证",
+                    workspacePath: workspacePath,
+                    isDeepIntegrated: true,
+                    quickActionLabel: "聚焦终端"
+                )
+            )
+            self.demoWorkingTask = nil
+        }
+    }
+
+    private func playNotificationSound(for notice: ExtensionNotice) {
+        guard completionSoundEnabled else { return }
+
+        let soundName: NSSound.Name
+        let volume: Float
+        switch notice.style {
+        case .completion:
+            soundName = NSSound.Name("Glass")
+            volume = 0.45
+        case .error:
+            soundName = NSSound.Name("Basso")
+            volume = 0.45
+        case .warning:
+            soundName = NSSound.Name("Ping")
+            volume = 0.40
+        case .info:
+            soundName = NSSound.Name("Pop")
+            volume = 0.38
+        }
+
+        guard let template = NSSound(named: soundName) else { return }
+        let sound: NSSound
+        if let copy = template.copy() as? NSSound {
+            sound = copy
+        } else {
+            template.stop()
+            sound = template
+        }
+        sound.volume = volume
+        sound.delegate = self
+        activeSounds[ObjectIdentifier(sound)] = sound
+        if !sound.play() {
+            activeSounds.removeValue(forKey: ObjectIdentifier(sound))
+        }
+    }
+
     public func loadDemoRunningAgents() {
         let demoAgents: [AgentInstance] = [
             AgentInstance(
@@ -455,6 +599,8 @@ public final class AppCoordinator: NSObject {
     }
 
     public func clearDemoRunningAgents() {
+        demoWorkingTask?.cancel()
+        demoWorkingTask = nil
         for id in demoAgentIDs {
             store.removeAgent(id: id)
         }
@@ -487,5 +633,11 @@ public final class AppCoordinator: NSObject {
 extension AppCoordinator: NSMenuDelegate {
     public func menuNeedsUpdate(_ menu: NSMenu) {
         rebuildMenu(menu)
+    }
+}
+
+extension AppCoordinator: NSSoundDelegate {
+    public func sound(_ sound: NSSound, didFinishPlaying flag: Bool) {
+        activeSounds.removeValue(forKey: ObjectIdentifier(sound))
     }
 }

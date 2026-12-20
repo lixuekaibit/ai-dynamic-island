@@ -170,7 +170,10 @@ final class IslandSocketIPCTests: XCTestCase {
             badgeText: "CI",
             company: .google,
             priority: .high,
-            autoExpand: true
+            style: .completion,
+            autoExpand: true,
+            actionLabel: "聚焦终端",
+            actionPayload: "focus-agent:agy:1"
         )
 
         let client = IslandSocketClient(socketPath: socketPath)
@@ -181,6 +184,9 @@ final class IslandSocketIPCTests: XCTestCase {
         XCTAssertEqual(received.first?.title, "Build Finished")
         XCTAssertEqual(received.first?.autoExpand, true)
         XCTAssertEqual(received.first?.priority, .high)
+        XCTAssertEqual(received.first?.style, .completion)
+        XCTAssertEqual(received.first?.actionLabel, "聚焦终端")
+        XCTAssertEqual(received.first?.actionPayload, "focus-agent:agy:1")
     }
 
     func testBlockingApprovalDecisionsRoundTrip() async throws {

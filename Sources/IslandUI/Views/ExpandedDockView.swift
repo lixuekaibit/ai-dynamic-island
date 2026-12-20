@@ -241,9 +241,7 @@ private struct AgentRowTile: View {
                         .foregroundStyle(Color.white.opacity(0.95))
                         .lineLimit(1)
 
-                    Circle()
-                        .fill(IslandPalette.statusDotColor(for: agent.status))
-                        .frame(width: 5.5, height: 5.5)
+                    statusDot(for: agent.status)
                 }
 
                 Text(agent.subtitle)
@@ -277,11 +275,39 @@ private struct AgentRowTile: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(Color.white.opacity(isHovered ? 0.22 : 0.15), lineWidth: 0.75)
+                .strokeBorder(rowBorderColor, lineWidth: 0.75)
         )
         .onHover { hovering in
             isHovered = hovering
         }
+    }
+
+    private var rowBorderColor: Color {
+        if agent.status.isWorking {
+            return IslandPalette.geminiBlue.opacity(isHovered ? 0.46 : 0.32)
+        }
+        return Color.white.opacity(isHovered ? 0.22 : 0.15)
+    }
+
+    @ViewBuilder
+    private func statusDot(for status: AgentRunStatus) -> some View {
+        let color = IslandPalette.statusDotColor(for: status)
+        let hasHalo = status.isWorking || status == .waitingApproval
+
+        ZStack {
+            if hasHalo {
+                Circle()
+                    .fill(color.opacity(0.28))
+                    .frame(width: 11, height: 11)
+            }
+            Circle()
+                .fill(color)
+                .frame(width: 6.5, height: 6.5)
+                .shadow(color: hasHalo ? color.opacity(0.55) : .clear, radius: 3)
+        }
+        .frame(width: 11, height: 11)
+        .help(status.badgeLabel)
+        .accessibilityLabel(status.badgeLabel)
     }
 }
 
@@ -352,22 +378,25 @@ private struct ExtensionNoticeRowTile: View {
     let onDismiss: () -> Void
 
     var body: some View {
+        let badgeStyle = IslandPalette.noticeBadgeStyle(for: notice.style, priority: notice.priority)
+
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 CompanyLogoBadgeView(
                     size: 24,
                     company: notice.company,
-                    amberAlert: notice.priority == .urgent
+                    amberAlert: notice.style == .warning || (notice.style == .info && notice.priority == .urgent)
                 )
 
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 5) {
                         Text(notice.badgeText ?? notice.source)
                             .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(Color.white.opacity(0.75))
+                            .foregroundStyle(badgeStyle.foreground)
                             .padding(.horizontal, 5.5)
                             .padding(.vertical, 1.5)
-                            .background(Capsule().fill(Color.white.opacity(0.11)))
+                            .background(Capsule().fill(badgeStyle.background))
+                            .overlay(Capsule().strokeBorder(badgeStyle.border, lineWidth: 0.6))
 
                         Text(notice.title)
                             .font(.system(size: 11.5, weight: .semibold))
@@ -411,11 +440,37 @@ private struct ExtensionNoticeRowTile: View {
         .padding(.vertical, 8)
         .background(
             RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .fill(Color.white.opacity(0.058))
+                .fill(rowBackgroundColor)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.09), lineWidth: 0.75)
+                .strokeBorder(rowBorderColor, lineWidth: 0.75)
         )
+    }
+
+    private var rowBackgroundColor: Color {
+        switch notice.style {
+        case .completion:
+            return IslandPalette.emerald.opacity(0.06)
+        case .error:
+            return IslandPalette.softRed.opacity(0.07)
+        case .warning:
+            return IslandPalette.amber.opacity(0.06)
+        case .info:
+            return Color.white.opacity(0.058)
+        }
+    }
+
+    private var rowBorderColor: Color {
+        switch notice.style {
+        case .completion:
+            return IslandPalette.emerald.opacity(0.22)
+        case .error:
+            return IslandPalette.softRed.opacity(0.24)
+        case .warning:
+            return IslandPalette.amber.opacity(0.22)
+        case .info:
+            return Color.white.opacity(0.09)
+        }
     }
 }
