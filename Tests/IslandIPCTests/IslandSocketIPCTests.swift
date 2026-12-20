@@ -1,0 +1,403 @@
+import Darwin
+import Foundation
+import IslandCore
+import XCTest
+@testable import IslandIPC
+
+private actor AsyncRecorder<Value: Sendable> {
+    private(set) var items: [Value] = []
+    private var waiters: [UUID: (Int, CheckedContinuation<[Value], Error>)] = [:]
+
+    func append(_ value: Value) {
+        items.append(value)
+        resolveWaiters()
+    }
+
+    func waitForCount(_ count: Int, timeout: TimeInterval = 3.0) async throws -> [Value] {
+        if items.count >= count {
+            return items
+        }
+        let id = UUID()
+        let timeoutTask = Task {
+            try? await Task.sleep(nanoseconds: UInt64(max(0.05, timeout) * 1_000_000_000))
+            self.timeoutWaiter(id: id)
+        }
+        defer { timeoutTask.cancel() }
+
+        return try await withCheckedThrowingContinuation { continuation in
+            if items.count >= count {
+                continuation.resume(returning: items)
+                return
+            }
+            waiters[id] = (count, continuation)
+        }
+    }
+
+    private func resolveWaiters() {
+        var remaining: [UUID: (Int, CheckedContinuation<[Value], Error>)] = [:]
+        for (id, waiter) in waiters {
+            if items.count >= waiter.0 {
+                waiter.1.resume(returning: items)
+            } else {
+                remaining[id] = waiter
+            }
+        }
+        waiters = remaining
+    }
+
+    private func timeoutWaiter(id: UUID) {
+        if let waiter = waiters.removeValue(forKey: id) {
+            waiter.1.resume(throwing: IslandSocketError.timedOut)
+        }
+    }
+}
+
+final class IslandSocketIPCTests: XCTestCase {
+    private func makeSocketPath() -> String {
+        let shortID = UUID().uuidString.prefix(12)
+        return "/tmp/aidi-test-\(shortID).sock"
+    }
+
+    func testPingPongRoundTripAndSocketPermissions() throws {
+        let socketPath = makeSocketPath()
+        let server = IslandSocketServer(socketPath: socketPath)
+        try server.start()
+        defer { server.stop() }
+
+        var info = stat()
+        XCTAssertEqual(Darwin.lstat(socketPath, &info), 0)
+        XCTAssertEqual(info.st_mode & 0o777, 0o600)
+
+        let client = IslandSocketClient(socketPath: socketPath)
+        let version = try client.ping(timeout: 2.0)
+        XCTAssertEqual(version, IslandCoreModule.version)
+
+        server.stop()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: socketPath))
+    }
+
+    func testStaleSocketFileIsUnlinkedOnStart() throws {
+        let socketPath = makeSocketPath()
+        defer { _ = Darwin.unlink(socketPath) }
+
+        FileManager.default.createFile(atPath: socketPath, contents: Data("stale".utf8))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: socketPath))
+
+        let server = IslandSocketServer(socketPath: socketPath)
+        try server.start()
+        defer { server.stop() }
+
+        let client = IslandSocketClient(socketPath: socketPath)
+        XCTAssertEqual(try client.ping(timeout: 2.0), IslandCoreModule.version)
+    }
+
+    func testSocketPathTooLongThrows() {
+        let longPath = "/tmp/" + String(repeating: "a", count: 120) + ".sock"
+        let server = IslandSocketServer(socketPath: longPath)
+        XCTAssertThrowsError(try server.start()) { error in
+            XCTAssertEqual(error as? IslandSocketError, .socketPathTooLong)
+        }
+
+        let client = IslandSocketClient(socketPath: longPath)
+        XCTAssertThrowsError(try client.ping(timeout: 0.5)) { error in
+            XCTAssertEqual(error as? IslandSocketError, .socketPathTooLong)
+        }
+    }
+
+    func testAgentUpsertRemoveAndClientActivity() async throws {
+        let socketPath = makeSocketPath()
+        let upserts = AsyncRecorder<AgentInstance>()
+        let removals = AsyncRecorder<String>()
+        let activity = AsyncRecorder<Bool>()
+
+        let server = IslandSocketServer(
+            socketPath: socketPath,
+            handlers: .init(
+                onAgentUpsert: { await upserts.append($0) },
+                onAgentRemove: { await removals.append($0) },
+                onClientActivity: { await activity.append($0) }
+            )
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let expectedAgent = AgentInstance(
+            id: "agy:conv-42",
+            name: "agy CLI",
+            company: .google,
+            source: .agyCLI,
+            status: .thinking,
+            subtitle: "Planning edits",
+            workspacePath: "/tmp/workspace",
+            isDeepIntegrated: true,
+            quickActionLabel: "聚焦终端"
+        )
+
+        let client = IslandSocketClient(socketPath: socketPath)
+        try client.sendOneWay(.agentUpsert(expectedAgent))
+        try client.sendOneWay(.agentRemove(agentID: expectedAgent.id))
+
+        let receivedUpserts = try await upserts.waitForCount(1)
+        let receivedRemovals = try await removals.waitForCount(1)
+        let receivedActivity = try await activity.waitForCount(2)
+
+        XCTAssertEqual(receivedUpserts.first?.id, expectedAgent.id)
+        XCTAssertEqual(receivedUpserts.first?.status, .thinking)
+        XCTAssertEqual(receivedUpserts.first?.workspacePath, "/tmp/workspace")
+        XCTAssertEqual(receivedRemovals, [expectedAgent.id])
+        XCTAssertEqual(receivedActivity.first, true)
+        XCTAssertEqual(receivedActivity.last, false)
+    }
+
+    func testExtensionNoticeDelivery() async throws {
+        let socketPath = makeSocketPath()
+        let notices = AsyncRecorder<ExtensionNotice>()
+
+        let server = IslandSocketServer(
+            socketPath: socketPath,
+            handlers: .init(
+                onExtensionNotice: { await notices.append($0) }
+            )
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let notice = ExtensionNotice(
+            id: "notice-1",
+            source: "ci-bot",
+            title: "Build Finished",
+            body: "All checks passed",
+            badgeText: "CI",
+            company: .google,
+            priority: .high,
+            autoExpand: true
+        )
+
+        let client = IslandSocketClient(socketPath: socketPath)
+        try client.sendOneWay(.extensionNotice(notice))
+
+        let received = try await notices.waitForCount(1)
+        XCTAssertEqual(received.first?.id, "notice-1")
+        XCTAssertEqual(received.first?.title, "Build Finished")
+        XCTAssertEqual(received.first?.autoExpand, true)
+        XCTAssertEqual(received.first?.priority, .high)
+    }
+
+    func testBlockingApprovalDecisionsRoundTrip() async throws {
+        let decisions: [(ApprovalDecisionKind, String?, [String])] = [
+            (.allowOnce, nil, []),
+            (.allowSimilar, nil, ["command(git status)"]),
+            (.deny, "Blocked by reviewer", [])
+        ]
+
+        for (index, item) in decisions.enumerated() {
+            let socketPath = makeSocketPath()
+            let requestRecorder = AsyncRecorder<ApprovalRequest>()
+            let server = IslandSocketServer(
+                socketPath: socketPath,
+                handlers: .init(
+                    onApprovalRequest: { request in
+                        await requestRecorder.append(request)
+                        return nil
+                    }
+                )
+            )
+            try server.start()
+            defer { server.stop() }
+
+            let request = ApprovalRequest(
+                id: "req-\(index)",
+                agentID: "agy:conv-\(index)",
+                agentName: "agy CLI",
+                company: .google,
+                conversationID: "conv-\(index)",
+                toolName: "run_command",
+                commandPreview: "git status",
+                workingDirectory: "/tmp",
+                timeoutSeconds: 10
+            )
+
+            let expectedResponse = ApprovalResponse(
+                requestID: request.id,
+                decision: item.0,
+                reason: item.1,
+                permissionOverrides: item.2
+            )
+
+            let clientTask = Task.detached(priority: .userInitiated) {
+                let client = IslandSocketClient(socketPath: socketPath)
+                return try client.requestApproval(request, timeout: 5.0)
+            }
+
+            let receivedRequests = try await requestRecorder.waitForCount(1)
+            XCTAssertEqual(receivedRequests.first?.id, request.id)
+
+            let delivered = await server.sendApprovalResponse(expectedResponse)
+            XCTAssertTrue(delivered)
+
+            let secondAttempt = await server.sendApprovalResponse(expectedResponse)
+            XCTAssertFalse(secondAttempt)
+
+            let clientResponse = try await clientTask.value
+            XCTAssertEqual(clientResponse.requestID, expectedResponse.requestID)
+            XCTAssertEqual(clientResponse.decision, expectedResponse.decision)
+            XCTAssertEqual(clientResponse.reason, expectedResponse.reason)
+            XCTAssertEqual(clientResponse.permissionOverrides, expectedResponse.permissionOverrides)
+        }
+    }
+
+    func testImmediateAutoApproveResponse() async throws {
+        let socketPath = makeSocketPath()
+        let server = IslandSocketServer(
+            socketPath: socketPath,
+            handlers: .init(
+                onApprovalRequest: { request in
+                    ApprovalResponse(
+                        requestID: request.id,
+                        decision: .allowOnce,
+                        reason: "Auto-approved by rule"
+                    )
+                }
+            )
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let request = ApprovalRequest(
+            id: "auto-1",
+            agentID: "agy:auto",
+            agentName: "agy CLI",
+            company: .google,
+            conversationID: "auto",
+            toolName: "run_command",
+            commandPreview: "swift --version",
+            timeoutSeconds: 5
+        )
+
+        let clientTask = Task.detached {
+            try IslandSocketClient(socketPath: socketPath).requestApproval(request, timeout: 5.0)
+        }
+
+        let response = try await clientTask.value
+        XCTAssertEqual(response.requestID, "auto-1")
+        XCTAssertEqual(response.decision, .allowOnce)
+        XCTAssertEqual(response.reason, "Auto-approved by rule")
+    }
+
+    func testConcurrentApprovalsAndDisconnectedClientCleanup() async throws {
+        let socketPath = makeSocketPath()
+        let received = AsyncRecorder<ApprovalRequest>()
+        let server = IslandSocketServer(
+            socketPath: socketPath,
+            handlers: .init(
+                onApprovalRequest: { request in
+                    await received.append(request)
+                    return nil
+                }
+            )
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let requestA = ApprovalRequest(
+            id: "concurrent-a",
+            agentID: "agy:a",
+            agentName: "agy CLI",
+            company: .google,
+            conversationID: "a",
+            toolName: "run_command",
+            commandPreview: "echo a",
+            timeoutSeconds: 5
+        )
+        let requestB = ApprovalRequest(
+            id: "concurrent-b",
+            agentID: "agy:b",
+            agentName: "agy CLI",
+            company: .google,
+            conversationID: "b",
+            toolName: "run_command",
+            commandPreview: "echo b",
+            timeoutSeconds: 5
+        )
+        let requestShort = ApprovalRequest(
+            id: "disconnect-early",
+            agentID: "agy:short",
+            agentName: "agy CLI",
+            company: .google,
+            conversationID: "short",
+            toolName: "run_command",
+            commandPreview: "sleep 1",
+            timeoutSeconds: 1
+        )
+
+        let taskA = Task.detached {
+            try IslandSocketClient(socketPath: socketPath).requestApproval(requestA, timeout: 5.0)
+        }
+        let taskB = Task.detached {
+            try IslandSocketClient(socketPath: socketPath).requestApproval(requestB, timeout: 5.0)
+        }
+        let taskShort = Task.detached {
+            try IslandSocketClient(socketPath: socketPath).requestApproval(requestShort, timeout: 0.25)
+        }
+
+        _ = try await received.waitForCount(3)
+
+        do {
+            _ = try await taskShort.value
+            XCTFail("Expected timeout error for short client")
+        } catch {
+            XCTAssertEqual(error as? IslandSocketError, .timedOut)
+        }
+
+        // Wait briefly for server read loop to observe EOF and unregister pending approval.
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        let deliveredToGone = await server.sendApprovalResponse(
+            ApprovalResponse(requestID: requestShort.id, decision: .allowOnce)
+        )
+        XCTAssertFalse(deliveredToGone)
+
+        let deliveredB = await server.sendApprovalResponse(
+            ApprovalResponse(requestID: requestB.id, decision: .deny, reason: "nope")
+        )
+        let deliveredA = await server.sendApprovalResponse(
+            ApprovalResponse(requestID: requestA.id, decision: .allowOnce)
+        )
+        XCTAssertTrue(deliveredA)
+        XCTAssertTrue(deliveredB)
+
+        let responseA = try await taskA.value
+        let responseB = try await taskB.value
+        XCTAssertEqual(responseA.decision, .allowOnce)
+        XCTAssertEqual(responseB.decision, .deny)
+        XCTAssertEqual(responseB.reason, "nope")
+    }
+
+    func testConnectionFailureWhenServerOffline() {
+        let missingPath = makeSocketPath()
+        let client = IslandSocketClient(socketPath: missingPath)
+
+        XCTAssertThrowsError(try client.ping(timeout: 0.5)) { error in
+            guard case IslandSocketError.connectionFailed(let code) = error else {
+                XCTFail("Expected connectionFailed, got \(error)")
+                return
+            }
+            XCTAssertEqual(code, ENOENT)
+        }
+
+        let agent = AgentInstance(
+            id: "agy:offline",
+            name: "agy CLI",
+            company: .google,
+            source: .agyCLI,
+            status: .running,
+            subtitle: "offline"
+        )
+        XCTAssertThrowsError(try client.sendOneWay(.agentUpsert(agent), connectTimeout: 0.5)) { error in
+            guard case IslandSocketError.connectionFailed = error else {
+                XCTFail("Expected connectionFailed, got \(error)")
+                return
+            }
+        }
+    }
+}

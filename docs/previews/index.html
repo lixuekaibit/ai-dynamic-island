@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AI Dynamic Island — 三版交互效果预览</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+      background: #0b0d12;
+      color: #f5f7fa;
+      padding: 24px 20px 48px;
+      line-height: 1.5;
+    }
+    header {
+      max-width: 960px;
+      margin: 0 auto 24px;
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    h1 { font-size: 20px; font-weight: 600; letter-spacing: -0.02em; }
+    .subtitle { font-size: 13px; color: #94a3b8; }
+    .grid {
+      max-width: 960px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+    }
+    .card {
+      background: #131720;
+      border: 1px solid rgba(255,255,255,0.09);
+      border-radius: 16px;
+      overflow: hidden;
+      box-shadow: 0 12px 32px rgba(0,0,0,0.45);
+    }
+    .card-head {
+      padding: 14px 18px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid rgba(255,255,255,0.07);
+    }
+    .card-title { font-size: 15px; font-weight: 600; }
+    .card-tag {
+      font-size: 12px;
+      color: #7dd3fc;
+      background: rgba(56, 189, 248, 0.14);
+      padding: 3px 10px;
+      border-radius: 999px;
+    }
+    .card-desc {
+      padding: 10px 18px 14px;
+      font-size: 13px;
+      color: #cbd5e1;
+    }
+    .card img {
+      display: block;
+      width: 100%;
+      height: auto;
+      background: #000;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>AI Dynamic Island · 三版交互效果 GIF 验收</h1>
+    <span class="subtitle">顶部纯黑胶囊 · 运行中公司标 · agy CLI 深度审批闭环</span>
+  </header>
+  <main class="grid">
+    <section class="card">
+      <div class="card-head">
+        <div class="card-title">V1 · 原生刘海极简融合</div>
+        <span class="card-tag">克制原生态</span>
+      </div>
+      <img src="./v1-notch-minimal.gif" alt="V1 原生刘海极简融合" />
+      <div class="card-desc">贴合苹果原生灵动岛与 Alcove 极简风格：收起态紧凑呈现运行中公司标与呼吸状态灯，展开态为干净单列列表，审批卡片两键直达。</div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div class="card-title">V2 · 双翼实时遥测仪表</div>
+        <span class="card-tag">双翼遥测</span>
+      </div>
+      <img src="./v2-split-wing-telemetry.gif" alt="V2 双翼实时遥测仪表" />
+      <div class="card-desc">收起态左翼排列公司标、居中避让摄像头刘海、右翼呈现动态波形与计数；展开态突出 agy 主任务卡片；审批带快捷键提示与超时进度条。</div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div class="card-title">V3 · 液态玻璃指挥坞</div>
+        <span class="card-tag">扩展能力强</span>
+      </div>
+      <img src="./v3-liquid-command-dock.gif" alt="V3 液态玻璃指挥坞" />
+      <div class="card-desc">微光状态环公司标胶囊，审批到来先两段式横向预警再展开；展开态顶部含运行中、审批与提醒扩展标签页；支持拒绝、仅本次允许与同类放行三态决策。</div>
+    </section>
+  </main>
+</body>
+</html>

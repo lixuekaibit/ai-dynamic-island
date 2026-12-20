@@ -1,0 +1,577 @@
+import AppKit
+import Foundation
+import IslandCore
+import XCTest
+@testable import IslandDetection
+
+private final class StubProcessQuery: SystemProcessQuerying, @unchecked Sendable {
+    private let lock = NSLock()
+    private var desktopApps: [ObservedDesktopApp]
+    private var cliProcesses: [ObservedProcess]
+
+    init(
+        desktopApps: [ObservedDesktopApp] = [],
+        cliProcesses: [ObservedProcess] = []
+    ) {
+        self.desktopApps = desktopApps
+        self.cliProcesses = cliProcesses
+    }
+
+    func update(
+        desktopApps: [ObservedDesktopApp]? = nil,
+        cliProcesses: [ObservedProcess]? = nil
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let desktopApps {
+            self.desktopApps = desktopApps
+        }
+        if let cliProcesses {
+            self.cliProcesses = cliProcesses
+        }
+    }
+
+    func runningDesktopApps() -> [ObservedDesktopApp] {
+        lock.lock()
+        defer { lock.unlock() }
+        return desktopApps
+    }
+
+    func runningCLIProcesses() -> [ObservedProcess] {
+        lock.lock()
+        defer { lock.unlock() }
+        return cliProcesses
+    }
+}
+
+final class IslandDetectionTests: XCTestCase {
+    private var tempDirectories: [URL] = []
+
+    override func tearDown() {
+        for directory in tempDirectories {
+            try? FileManager.default.removeItem(at: directory)
+        }
+        tempDirectories.removeAll()
+        super.tearDown()
+    }
+
+    private func makeTempDirectory() throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("island-detection-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        tempDirectories.append(url)
+        return url
+    }
+
+    func testModuleVersion() {
+        XCTAssertEqual(IslandDetectionModule.version, "0.1.0")
+    }
+
+    func testDetectorExcludesNonAIAndNonRunningApps() {
+        let query = StubProcessQuery(
+            desktopApps: [
+                ObservedDesktopApp(
+                    processIdentifier: 101,
+                    bundleIdentifier: "com.apple.Safari",
+                    localizedName: "Safari",
+                    executableName: "Safari"
+                ),
+                ObservedDesktopApp(
+                    processIdentifier: 102,
+                    bundleIdentifier: "com.apple.dt.Xcode",
+                    localizedName: "Xcode",
+                    executableName: "Xcode"
+                ),
+                ObservedDesktopApp(
+                    processIdentifier: 103,
+                    bundleIdentifier: "com.apple.finder",
+                    localizedName: "Finder",
+                    executableName: "Finder"
+                )
+            ],
+            cliProcesses: [
+                ObservedProcess(pid: 201, executableName: "zsh", executablePath: "/bin/zsh"),
+                ObservedProcess(pid: 202, executableName: "git", executablePath: "/usr/bin/git")
+            ]
+        )
+
+        let detector = RunningAIDetector(query: query)
+        XCTAssertTrue(detector.detectRunningDesktopAgents().isEmpty)
+        XCTAssertTrue(detector.detectRunningCLIAgents().isEmpty)
+    }
+
+    func testDetectorMapsRunningDesktopAIAppsWithDeduplication() {
+        let fixedDate = Date(timeIntervalSince1970: 1_760_000_000)
+        let query = StubProcessQuery(
+            desktopApps: [
+                ObservedDesktopApp(
+                    processIdentifier: 500,
+                    bundleIdentifier: "com.example.unrecognized",
+                    localizedName: "ChatGPT",
+                    executableName: "ChatGPT"
+                ),
+                ObservedDesktopApp(
+                    processIdentifier: 300,
+                    bundleIdentifier: "com.openai.chat",
+                    localizedName: "ChatGPT",
+                    executableName: "ChatGPT"
+                ),
+                ObservedDesktopApp(
+                    processIdentifier: 301,
+                    bundleIdentifier: "com.google.antigravity",
+                    localizedName: "Antigravity",
+                    executableName: "Antigravity"
+                ),
+                ObservedDesktopApp(
+                    processIdentifier: 302,
+                    bundleIdentifier: "com.google.Gemini",
+                    localizedName: "Gemini",
+                    executableName: "Gemini"
+                ),
+                ObservedDesktopApp(
+                    processIdentifier: 303,
+                    bundleIdentifier: "com.apple.Safari",
+                    localizedName: "Safari",
+                    executableName: "Safari"
+                ),
+                ObservedDesktopApp(
+                    processIdentifier: 304,
+                    bundleIdentifier: "com.anthropic.claudefordesktop",
+                    localizedName: "Claude",
+                    executableName: "Claude"
+                ),
+                ObservedDesktopApp(
+                    processIdentifier: 305,
+                    bundleIdentifier: "com.todesktop.230313mzl4w4u92",
+                    localizedName: "Cursor",
+                    executableName: "Cursor"
+                ),
+                ObservedDesktopApp(
+                    processIdentifier: 306,
+                    bundleIdentifier: "com.electron.ollama",
+                    localizedName: "Ollama",
+                    executableName: "Ollama"
+                )
+            ]
+        )
+
+        let agents = RunningAIDetector(query: query).detectRunningDesktopAgents(now: fixedDate)
+        XCTAssertEqual(agents.count, 6)
+
+        let byID = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, $0) })
+
+        let antigravity = byID["desktop:antigravity"]
+        XCTAssertEqual(antigravity?.company, .google)
+        XCTAssertEqual(antigravity?.source, .macApp)
+        XCTAssertEqual(antigravity?.status, .running)
+        XCTAssertTrue(antigravity?.status.isLiveRunning == true)
+        XCTAssertEqual(antigravity?.quickActionLabel, "切换窗口")
+        XCTAssertEqual(antigravity?.lastUpdated, fixedDate)
+
+        let chatGPT = byID["desktop:chatgpt"]
+        XCTAssertEqual(chatGPT?.company, .openai)
+        XCTAssertEqual(chatGPT?.processIdentifier, 300)
+        XCTAssertEqual(chatGPT?.bundleIdentifier, "com.openai.chat")
+        XCTAssertEqual(chatGPT?.status, .running)
+
+        XCTAssertEqual(byID["desktop:gemini"]?.company, .google)
+        XCTAssertEqual(byID["desktop:claude"]?.company, .anthropic)
+        XCTAssertEqual(byID["desktop:cursor"]?.company, .custom("Cursor"))
+        XCTAssertEqual(byID["desktop:ollama"]?.company, .ollama)
+    }
+
+    func testDetectorMapsCLIAgentsAndExcludesSelfAndAppBinaries() {
+        let fixedDate = Date(timeIntervalSince1970: 1_760_000_123)
+        let query = StubProcessQuery(
+            cliProcesses: [
+                ObservedProcess(
+                    pid: 400,
+                    executableName: "AIDynamicIsland",
+                    executablePath: "/Applications/AIDynamicIsland.app/Contents/MacOS/AIDynamicIsland"
+                ),
+                ObservedProcess(
+                    pid: 401,
+                    executableName: "aidi-hook-bridge",
+                    executablePath: "/usr/local/bin/aidi-hook-bridge"
+                ),
+                ObservedProcess(
+                    pid: 402,
+                    executableName: "agy",
+                    executablePath: "/usr/local/bin/agy",
+                    arguments: ["agy"],
+                    workingDirectory: "/Users/dev/workspace/ai-dynamic-island"
+                ),
+                ObservedProcess(
+                    pid: 403,
+                    executableName: "codex",
+                    executablePath: "/opt/homebrew/bin/codex",
+                    arguments: ["codex"],
+                    workingDirectory: "/Users/dev/workspace/repo-a"
+                ),
+                ObservedProcess(
+                    pid: 404,
+                    executableName: "codex",
+                    executablePath: "/opt/homebrew/bin/codex",
+                    arguments: ["codex"],
+                    workingDirectory: "/Users/dev/workspace/repo-b"
+                ),
+                ObservedProcess(
+                    pid: 405,
+                    executableName: "ollama",
+                    executablePath: "/opt/homebrew/bin/ollama"
+                ),
+                ObservedProcess(
+                    pid: 408,
+                    executableName: "ollama",
+                    executablePath: "/opt/homebrew/bin/ollama"
+                ),
+                ObservedProcess(
+                    pid: 406,
+                    executableName: "Claude",
+                    executablePath: "/Applications/Claude.app/Contents/MacOS/Claude"
+                ),
+                ObservedProcess(
+                    pid: 407,
+                    executableName: "Ollama",
+                    executablePath: "/Applications/Ollama.app/Contents/MacOS/Ollama"
+                )
+            ]
+        )
+
+        let agents = RunningAIDetector(query: query).detectRunningCLIAgents(now: fixedDate)
+        XCTAssertEqual(agents.count, 4)
+
+        let byID = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, $0) })
+
+        let agy = byID["cli:agy:402"]
+        XCTAssertEqual(agy?.company, .google)
+        XCTAssertEqual(agy?.source, .agyCLI)
+        XCTAssertEqual(agy?.status, .running)
+        XCTAssertFalse(agy?.isDeepIntegrated ?? true)
+        XCTAssertEqual(agy?.workspacePath, "/Users/dev/workspace/ai-dynamic-island")
+        XCTAssertTrue(agy?.subtitle.contains("ai-dynamic-island") == true)
+        XCTAssertEqual(agy?.lastUpdated, fixedDate)
+
+        let codexA = byID["cli:codex:403"]
+        let codexB = byID["cli:codex:404"]
+        XCTAssertEqual(codexA?.company, .openai)
+        XCTAssertEqual(codexA?.source, .cliProcess)
+        XCTAssertEqual(codexA?.processIdentifier, 403)
+        XCTAssertTrue(codexA?.subtitle.contains("repo-a") == true)
+        XCTAssertEqual(codexB?.processIdentifier, 404)
+        XCTAssertTrue(codexB?.subtitle.contains("repo-b") == true)
+
+        let ollama = byID["cli:ollama"]
+        XCTAssertEqual(ollama?.company, .ollama)
+        XCTAssertEqual(ollama?.source, .cliProcess)
+        XCTAssertEqual(ollama?.status, .running)
+        XCTAssertEqual(ollama?.quickActionLabel, "查看")
+        XCTAssertTrue(ollama?.subtitle.contains("2 个进程") == true)
+
+        XCTAssertNil(byID["cli:claude:406"])
+    }
+
+    func testDetectorCountsMultipleInteractiveAgySessionsAndSkipsDaemonAndAgentView() {
+        let query = StubProcessQuery(
+            desktopApps: [
+                ObservedDesktopApp(
+                    processIdentifier: 87203,
+                    bundleIdentifier: "com.google.Gemini",
+                    localizedName: "Gemini",
+                    executableName: "Gemini"
+                )
+            ],
+            cliProcesses: [
+                ObservedProcess(
+                    pid: 34222,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["agy"],
+                    workingDirectory: "/Users/dev/workspace/ai-dynamic-island"
+                ),
+                ObservedProcess(
+                    pid: 84605,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["agy"],
+                    workingDirectory: "/Users/dev/workspace/python-exe"
+                ),
+                ObservedProcess(
+                    pid: 95762,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["agy", "agentview"],
+                    workingDirectory: "/Users/dev"
+                ),
+                ObservedProcess(
+                    pid: 95809,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["/Users/dev/.local/bin/agy", "--log-file=/tmp/cli-server.log", "server", "run"],
+                    workingDirectory: "/Users/dev"
+                )
+            ]
+        )
+
+        let detector = RunningAIDetector(query: query)
+        let desktop = detector.detectRunningDesktopAgents()
+        let cli = detector.detectRunningCLIAgents()
+
+        XCTAssertEqual(desktop.count, 1)
+        XCTAssertEqual(cli.count, 2)
+        XCTAssertEqual(desktop.count + cli.count, 3)
+
+        let cliIDs = Set(cli.map(\.id))
+        XCTAssertEqual(cliIDs, ["cli:agy:34222", "cli:agy:84605"])
+        XCTAssertTrue(cli.contains(where: { $0.subtitle.contains("ai-dynamic-island") }))
+        XCTAssertTrue(cli.contains(where: { $0.subtitle.contains("python-exe") }))
+    }
+
+    func testDeepIntegratedAgySocketSessionTakesPrecedenceOverFallback() {
+        var state = IslandState()
+        let deepSession = AgentInstance(
+            id: "cli:agy",
+            name: "agy CLI",
+            company: .google,
+            source: .agyCLI,
+            status: .thinking,
+            subtitle: "Active socket session",
+            isDeepIntegrated: true,
+            quickActionLabel: "聚焦终端"
+        )
+        state.upsertAgent(deepSession)
+
+        let query = StubProcessQuery(
+            cliProcesses: [
+                ObservedProcess(pid: 900, executableName: "agy", executablePath: "/usr/local/bin/agy")
+            ]
+        )
+        let fallbackAgents = RunningAIDetector(query: query).detectRunningCLIAgents()
+        state.replaceDetectedAgents(fromSource: .cliProcess, agents: fallbackAgents)
+
+        XCTAssertEqual(state.allAgents["cli:agy"]?.isDeepIntegrated, true)
+        XCTAssertEqual(state.allAgents["cli:agy"]?.status, .thinking)
+        XCTAssertEqual(state.allAgents["cli:agy"]?.subtitle, "Active socket session")
+    }
+
+    func testMacOSSystemProcessQueryReturnsCurrentProcessWithoutSubprocess() {
+        let processes = MacOSSystemProcessQuery().runningCLIProcesses()
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        XCTAssertFalse(processes.isEmpty)
+        XCTAssertTrue(processes.contains(where: { $0.pid == currentPID }))
+    }
+
+    func testCatalogDiscoveryHelpers() throws {
+        let appsDir = try makeTempDirectory()
+        let binDir = try makeTempDirectory()
+        let fm = FileManager.default
+
+        try fm.createDirectory(at: appsDir.appendingPathComponent("ChatGPT.app"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: appsDir.appendingPathComponent("Antigravity.app"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: appsDir.appendingPathComponent("Safari.app"), withIntermediateDirectories: true)
+
+        let agyBin = binDir.appendingPathComponent("agy")
+        try "#!/bin/sh\n".write(to: agyBin, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: agyBin.path)
+
+        let codexBin = binDir.appendingPathComponent("codex")
+        try "#!/bin/sh\n".write(to: codexBin, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: codexBin.path)
+
+        let nonExecOllama = binDir.appendingPathComponent("ollama")
+        try "not executable".write(to: nonExecOllama, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: nonExecOllama.path)
+
+        let randomBin = binDir.appendingPathComponent("my-tool")
+        try "#!/bin/sh\n".write(to: randomBin, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: randomBin.path)
+
+        let discoveredApps = InstalledAICatalog.installedApplicationNames(in: [appsDir.path])
+        XCTAssertEqual(discoveredApps, Set(["ChatGPT", "Antigravity"]))
+
+        let discoveredCLIs = InstalledAICatalog.installedCLINames(in: [binDir.path])
+        XCTAssertEqual(discoveredCLIs, Set(["agy", "codex"]))
+    }
+
+    func testAgyHookConfigInstallOnNonExistentFile() throws {
+        let dir = try makeTempDirectory()
+        let configURL = dir.appendingPathComponent("nested/hooks.json")
+        let manager = AgyHookConfigManager(configURL: configURL)
+        let bridgePath = "/Applications/AI Dynamic Island's/aidi-hook-bridge"
+
+        XCTAssertFalse(manager.isInstalled())
+        let backupURL = try manager.install(hookBridgePath: bridgePath)
+        XCTAssertNil(backupURL)
+        XCTAssertTrue(manager.isInstalled())
+
+        let data = try Data(contentsOf: configURL)
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let entry = try XCTUnwrap(root["ai-dynamic-island"] as? [String: Any])
+        XCTAssertEqual(entry["enabled"] as? Bool, true)
+
+        let expectedQuoted = "'/Applications/AI Dynamic Island'\\''s/aidi-hook-bridge'"
+
+        for event in ["SessionStart", "PreInvocation", "PostInvocation", "Stop"] {
+            let list = try XCTUnwrap(entry[event] as? [[String: Any]])
+            XCTAssertEqual(list.count, 1)
+            XCTAssertEqual(list[0]["type"] as? String, "command")
+            XCTAssertEqual(list[0]["command"] as? String, "\(expectedQuoted) agy-hook --event \(event)")
+            XCTAssertEqual(list[0]["timeout"] as? Int, 5)
+        }
+
+        let preToolUse = try XCTUnwrap(entry["PreToolUse"] as? [[String: Any]])
+        XCTAssertEqual(preToolUse.count, 1)
+        XCTAssertEqual(preToolUse[0]["matcher"] as? String, "run_command|write_file|edit_file")
+        let preHooks = try XCTUnwrap(preToolUse[0]["hooks"] as? [[String: Any]])
+        XCTAssertEqual(preHooks[0]["type"] as? String, "command")
+        XCTAssertEqual(preHooks[0]["command"] as? String, "\(expectedQuoted) agy-hook --event PreToolUse --timeout 115")
+        XCTAssertEqual(preHooks[0]["timeout"] as? Int, 120)
+
+        let postToolUse = try XCTUnwrap(entry["PostToolUse"] as? [[String: Any]])
+        XCTAssertEqual(postToolUse.count, 1)
+        XCTAssertEqual(postToolUse[0]["matcher"] as? String, "*")
+        let postHooks = try XCTUnwrap(postToolUse[0]["hooks"] as? [[String: Any]])
+        XCTAssertEqual(postHooks[0]["type"] as? String, "command")
+        XCTAssertEqual(postHooks[0]["command"] as? String, "\(expectedQuoted) agy-hook --event PostToolUse")
+        XCTAssertEqual(postHooks[0]["timeout"] as? Int, 5)
+    }
+
+    func testAgyHookConfigMergeBackupAndUninstallPreservesSiblings() throws {
+        let dir = try makeTempDirectory()
+        let configURL = dir.appendingPathComponent("hooks.json")
+        let originalJSON = """
+        {
+          "custom-sibling": {
+            "enabled": true,
+            "Stop": [
+              { "type": "command", "command": "echo done", "timeout": 3 }
+            ]
+          }
+        }
+        """
+        try originalJSON.write(to: configURL, atomically: true, encoding: .utf8)
+
+        let manager = AgyHookConfigManager(configURL: configURL)
+        XCTAssertFalse(manager.isInstalled())
+
+        let preview = try manager.previewMergedJSON(hookBridgePath: "/usr/local/bin/aidi-hook-bridge")
+        let previewRoot = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(preview.utf8)) as? [String: Any]
+        )
+        XCTAssertNotNil(previewRoot["custom-sibling"])
+        XCTAssertNotNil(previewRoot["ai-dynamic-island"])
+        XCTAssertFalse(manager.isInstalled())
+
+        let backupURL = try XCTUnwrap(manager.install(hookBridgePath: "/usr/local/bin/aidi-hook-bridge"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: backupURL.path))
+        XCTAssertTrue(backupURL.lastPathComponent.hasSuffix(".bak"))
+        XCTAssertEqual(try String(contentsOf: backupURL, encoding: .utf8), originalJSON)
+        XCTAssertTrue(manager.isInstalled())
+
+        let secondBackupURL = try XCTUnwrap(manager.install(hookBridgePath: "/opt/bin/aidi-hook-bridge"))
+        XCTAssertNotEqual(backupURL, secondBackupURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: secondBackupURL.path))
+
+        try manager.uninstall()
+        XCTAssertFalse(manager.isInstalled())
+
+        let afterData = try Data(contentsOf: configURL)
+        let afterRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: afterData) as? [String: Any])
+        XCTAssertNil(afterRoot["ai-dynamic-island"])
+        let sibling = try XCTUnwrap(afterRoot["custom-sibling"] as? [String: Any])
+        XCTAssertEqual(sibling["enabled"] as? Bool, true)
+    }
+
+    func testAgyHookConfigErrorHandlingAndDisabledState() throws {
+        let dir = try makeTempDirectory()
+        let configURL = dir.appendingPathComponent("hooks.json")
+        let manager = AgyHookConfigManager(configURL: configURL)
+
+        XCTAssertNoThrow(try manager.uninstall())
+        XCTAssertThrowsError(try manager.install(hookBridgePath: "   ")) { error in
+            XCTAssertEqual(error as? AgyHookConfigError, .invalidHookBridgePath)
+        }
+
+        try "{not-valid-json".write(to: configURL, atomically: true, encoding: .utf8)
+        XCTAssertFalse(manager.isInstalled())
+        XCTAssertThrowsError(try manager.install(hookBridgePath: "/usr/local/bin/aidi-hook-bridge")) { error in
+            XCTAssertEqual(error as? AgyHookConfigError, .invalidExistingJSON(configURL))
+        }
+        XCTAssertEqual(try String(contentsOf: configURL, encoding: .utf8), "{not-valid-json")
+
+        let disabledJSON = #"{"ai-dynamic-island": {"enabled": false}}"#
+        try disabledJSON.write(to: configURL, atomically: true, encoding: .utf8)
+        XCTAssertFalse(manager.isInstalled())
+    }
+
+    @MainActor
+    func testRunningMacAIMonitorEventDrivenAndSleepWake() {
+        let center = NotificationCenter()
+        let query = StubProcessQuery(
+            desktopApps: [
+                ObservedDesktopApp(
+                    processIdentifier: 1001,
+                    bundleIdentifier: "com.openai.chat",
+                    localizedName: "ChatGPT",
+                    executableName: "ChatGPT"
+                )
+            ],
+            cliProcesses: [
+                ObservedProcess(pid: 2001, executableName: "codex", executablePath: "/opt/homebrew/bin/codex")
+            ]
+        )
+
+        let monitor = RunningMacAIMonitor(
+            detector: RunningAIDetector(query: query),
+            cliScanInterval: 60.0,
+            notificationCenter: center
+        )
+
+        var desktopUpdates: [[AgentInstance]] = []
+        var cliUpdates: [[AgentInstance]] = []
+        monitor.onDesktopAgentsChanged = { desktopUpdates.append($0) }
+        monitor.onCLIAgentsChanged = { cliUpdates.append($0) }
+
+        monitor.start()
+        XCTAssertTrue(monitor.isRunning)
+        XCTAssertEqual(desktopUpdates.count, 1)
+        XCTAssertEqual(desktopUpdates.last?.map(\.id), ["desktop:chatgpt"])
+        XCTAssertEqual(cliUpdates.count, 1)
+        XCTAssertEqual(cliUpdates.last?.map(\.id), ["cli:codex:2001"])
+
+        // Unchanged launch notification should not emit duplicate snapshot.
+        center.post(name: NSWorkspace.didLaunchApplicationNotification, object: nil)
+        XCTAssertEqual(desktopUpdates.count, 1)
+
+        // New AI app launch should trigger desktop update.
+        query.update(desktopApps: [
+            ObservedDesktopApp(
+                processIdentifier: 1001,
+                bundleIdentifier: "com.openai.chat",
+                localizedName: "ChatGPT",
+                executableName: "ChatGPT"
+            ),
+            ObservedDesktopApp(
+                processIdentifier: 1002,
+                bundleIdentifier: "com.google.antigravity",
+                localizedName: "Antigravity",
+                executableName: "Antigravity"
+            )
+        ])
+        center.post(name: NSWorkspace.didLaunchApplicationNotification, object: nil)
+        XCTAssertEqual(desktopUpdates.count, 2)
+        XCTAssertEqual(desktopUpdates.last?.map(\.id), ["desktop:antigravity", "desktop:chatgpt"])
+
+        // Sleep pauses monitoring flag; wake resumes and refreshes.
+        center.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        XCTAssertTrue(monitor.isScreenAsleep)
+
+        center.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        XCTAssertFalse(monitor.isScreenAsleep)
+        XCTAssertEqual(desktopUpdates.count, 3)
+        XCTAssertEqual(cliUpdates.count, 2)
+
+        monitor.stop()
+        XCTAssertFalse(monitor.isRunning)
+    }
+}

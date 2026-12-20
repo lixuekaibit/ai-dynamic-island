@@ -1,0 +1,326 @@
+import Darwin
+import Foundation
+import IslandCore
+import IslandIPC
+
+@main
+struct HookBridgeMain {
+    static func main() {
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        guard let command = arguments.first else {
+            writeStderr(usageText)
+            exit(2)
+        }
+
+        let rest = Array(arguments.dropFirst())
+        switch command {
+        case "--help", "-h", "help":
+            writeStdout(Data(usageText.utf8))
+        case "agy-hook":
+            runAgyHook(arguments: rest)
+        case "ping":
+            runPing(arguments: rest)
+        case "demo-approval":
+            runDemoApproval(arguments: rest)
+        case "demo-notice":
+            runDemoNotice(arguments: rest)
+        default:
+            writeStderr("Unknown command: \(command)\n\n\(usageText)")
+            exit(2)
+        }
+    }
+
+    private static var usageText: String {
+        """
+        Usage: aidi-hook-bridge <command> [options]
+
+        Commands:
+          agy-hook       [--event <SessionStart|PreInvocation|PreToolUse|PostToolUse|PostInvocation|Stop>]
+                         [--socket <path>] [--timeout <seconds>]
+          ping           [--socket <path>]
+          demo-approval  [--command "..."] [--tool run_command] [--workspace "..."]
+                         [--socket <path>] [--timeout <seconds>]
+          demo-notice    [--title "..."] [--body "..."] [--auto-expand] [--socket <path>]
+          --help         Show this help message
+        
+        """
+    }
+
+    private static func runAgyHook(arguments: [String]) {
+        let parsed: ParsedFlags
+        do {
+            parsed = try parseFlags(
+                arguments,
+                valueFlags: ["--event", "--socket", "--timeout"],
+                boolFlags: []
+            )
+        } catch {
+            writeStderr("[aidi-hook-bridge] \(error.localizedDescription)\n")
+            writeStdout(AgyHookTranslator.encodePassThroughOutput())
+            return
+        }
+
+        let socketPath = parsed.values["--socket"] ?? IslandPaths.defaultSocketPath
+        let timeout: Int
+        if let rawTimeout = parsed.values["--timeout"] {
+            guard let parsedTimeout = Int(rawTimeout), parsedTimeout >= 1 else {
+                writeStderr("[aidi-hook-bridge] Invalid --timeout value: \(rawTimeout)\n")
+                writeStdout(AgyHookTranslator.encodePassThroughOutput())
+                return
+            }
+            timeout = parsedTimeout
+        } else {
+            timeout = 115
+        }
+
+        let stdinData = (try? FileHandle.standardInput.readToEnd()) ?? Data()
+        guard !stdinData.isEmpty else {
+            writeStderr("[aidi-hook-bridge] Empty stdin payload; passing through.\n")
+            writeStdout(AgyHookTranslator.encodePassThroughOutput())
+            return
+        }
+
+        let input: AgyHookInput
+        do {
+            input = try AgyHookTranslator.decodeInput(from: stdinData)
+        } catch {
+            writeStderr("[aidi-hook-bridge] Failed to decode agy hook input: \(error.localizedDescription)\n")
+            writeStdout(AgyHookTranslator.encodePassThroughOutput())
+            return
+        }
+
+        let rawEvent = parsed.values["--event"] ?? input.hookEventName
+        guard let rawEvent, let event = AgyHookEvent(rawValue: rawEvent) else {
+            writeStderr("[aidi-hook-bridge] Missing or unknown hook event: \(rawEvent ?? "<none>")\n")
+            writeStdout(AgyHookTranslator.encodePassThroughOutput())
+            return
+        }
+
+        let client = IslandSocketClient(socketPath: socketPath)
+        let agent = AgyHookTranslator.makeAgentInstance(from: input, event: event)
+
+        if event != .PreToolUse {
+            do {
+                try client.sendOneWay(.agentUpsert(agent), connectTimeout: 0.5)
+            } catch {
+                writeStderr("[aidi-hook-bridge] Island IPC unavailable (\(event.rawValue)): \(error.localizedDescription)\n")
+            }
+            writeStdout(AgyHookTranslator.encodePassThroughOutput())
+            return
+        }
+
+        guard let request = AgyHookTranslator.makeApprovalRequest(
+            from: input,
+            timeoutSeconds: timeout
+        ) else {
+            writeStderr("[aidi-hook-bridge] Missing toolCall.name in PreToolUse payload; passing through.\n")
+            writeStdout(AgyHookTranslator.encodePassThroughOutput())
+            return
+        }
+
+        try? client.sendOneWay(.agentUpsert(agent), connectTimeout: 0.5)
+
+        do {
+            let response = try client.requestApproval(request, timeout: TimeInterval(timeout))
+            var resumedAgent = agent
+            resumedAgent.status = .running
+            resumedAgent.lastUpdated = Date()
+            try? client.sendOneWay(.agentUpsert(resumedAgent), connectTimeout: 0.5)
+
+            let output = try AgyHookTranslator.encodePreToolUseOutput(for: response)
+            writeStdout(output)
+        } catch {
+            writeStderr("[aidi-hook-bridge] PreToolUse fail-open: \(error.localizedDescription)\n")
+            writeStdout(AgyHookTranslator.encodePassThroughOutput())
+        }
+    }
+
+    private static func runPing(arguments: [String]) {
+        let parsed: ParsedFlags
+        do {
+            parsed = try parseFlags(arguments, valueFlags: ["--socket"], boolFlags: [])
+        } catch {
+            writeStderr("[aidi-hook-bridge] \(error.localizedDescription)\n")
+            exit(2)
+        }
+
+        let socketPath = parsed.values["--socket"] ?? IslandPaths.defaultSocketPath
+        let client = IslandSocketClient(socketPath: socketPath)
+        do {
+            let version = try client.ping(timeout: 1.0)
+            writeStdout(Data("pong \(version)\n".utf8))
+        } catch {
+            writeStderr("[aidi-hook-bridge] ping failed: \(error.localizedDescription)\n")
+            exit(1)
+        }
+    }
+
+    private static func runDemoApproval(arguments: [String]) {
+        let parsed: ParsedFlags
+        do {
+            parsed = try parseFlags(
+                arguments,
+                valueFlags: ["--command", "--tool", "--workspace", "--socket", "--timeout"],
+                boolFlags: []
+            )
+        } catch {
+            writeStderr("[aidi-hook-bridge] \(error.localizedDescription)\n")
+            exit(2)
+        }
+
+        let socketPath = parsed.values["--socket"] ?? IslandPaths.defaultSocketPath
+        let toolName = parsed.values["--tool"] ?? "run_command"
+        let command = parsed.values["--command"] ?? "git status"
+        let workspace = parsed.values["--workspace"] ?? FileManager.default.currentDirectoryPath
+        let timeout: Int
+        if let rawTimeout = parsed.values["--timeout"] {
+            guard let parsedTimeout = Int(rawTimeout), parsedTimeout >= 1 else {
+                writeStderr("[aidi-hook-bridge] Invalid --timeout value: \(rawTimeout)\n")
+                exit(2)
+            }
+            timeout = parsedTimeout
+        } else {
+            timeout = 115
+        }
+
+        let request = ApprovalRequest(
+            id: UUID().uuidString,
+            agentID: "agy:demo",
+            agentName: "agy CLI",
+            company: .google,
+            conversationID: "demo",
+            toolName: toolName,
+            commandPreview: command,
+            workingDirectory: workspace,
+            reason: "Demo approval request from aidi-hook-bridge",
+            timeoutSeconds: timeout
+        )
+
+        let waitingAgent = AgentInstance(
+            id: "agy:demo",
+            name: "agy CLI",
+            company: .google,
+            source: .agyCLI,
+            status: .waitingApproval,
+            subtitle: "\(toolName): \(command)",
+            workspacePath: workspace,
+            isDeepIntegrated: true,
+            quickActionLabel: "聚焦终端"
+        )
+
+        let client = IslandSocketClient(socketPath: socketPath)
+        try? client.sendOneWay(.agentUpsert(waitingAgent), connectTimeout: 0.5)
+
+        do {
+            let response = try client.requestApproval(request, timeout: TimeInterval(timeout))
+            var resumedAgent = waitingAgent
+            resumedAgent.status = .running
+            resumedAgent.lastUpdated = Date()
+            try? client.sendOneWay(.agentUpsert(resumedAgent), connectTimeout: 0.5)
+
+            let output = try AgyHookTranslator.encodePreToolUseOutput(for: response)
+            writeStdout(output)
+        } catch {
+            writeStderr("[aidi-hook-bridge] demo-approval failed: \(error.localizedDescription)\n")
+            exit(1)
+        }
+    }
+
+    private static func runDemoNotice(arguments: [String]) {
+        let parsed: ParsedFlags
+        do {
+            parsed = try parseFlags(
+                arguments,
+                valueFlags: ["--title", "--body", "--socket"],
+                boolFlags: ["--auto-expand"]
+            )
+        } catch {
+            writeStderr("[aidi-hook-bridge] \(error.localizedDescription)\n")
+            exit(2)
+        }
+
+        let socketPath = parsed.values["--socket"] ?? IslandPaths.defaultSocketPath
+        let title = parsed.values["--title"] ?? "Demo Extension Notice"
+        let body = parsed.values["--body"] ?? "Hello from aidi-hook-bridge"
+        let autoExpand = parsed.flags.contains("--auto-expand")
+
+        let notice = ExtensionNotice(
+            id: UUID().uuidString,
+            source: "aidi-hook-bridge",
+            title: title,
+            body: body,
+            company: .google,
+            priority: autoExpand ? .high : .normal,
+            autoExpand: autoExpand
+        )
+
+        let client = IslandSocketClient(socketPath: socketPath)
+        do {
+            try client.sendOneWay(.extensionNotice(notice), connectTimeout: 1.0)
+            writeStdout(Data("sent notice \(notice.id)\n".utf8))
+        } catch {
+            writeStderr("[aidi-hook-bridge] demo-notice failed: \(error.localizedDescription)\n")
+            exit(1)
+        }
+    }
+
+    private struct ParsedFlags {
+        var values: [String: String] = [:]
+        var flags: Set<String> = []
+    }
+
+    private struct FlagError: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    private static func parseFlags(
+        _ arguments: [String],
+        valueFlags: Set<String>,
+        boolFlags: Set<String>
+    ) throws -> ParsedFlags {
+        var result = ParsedFlags()
+        var index = 0
+        while index < arguments.count {
+            let arg = arguments[index]
+            if let equalsIndex = arg.firstIndex(of: "=") {
+                let key = String(arg[..<equalsIndex])
+                let value = String(arg[arg.index(after: equalsIndex)...])
+                guard valueFlags.contains(key) else {
+                    throw FlagError(message: "Unknown option: \(key)")
+                }
+                result.values[key] = value
+                index += 1
+                continue
+            }
+
+            if boolFlags.contains(arg) {
+                result.flags.insert(arg)
+                index += 1
+                continue
+            }
+
+            if valueFlags.contains(arg) {
+                guard index + 1 < arguments.count else {
+                    throw FlagError(message: "Missing value for option: \(arg)")
+                }
+                result.values[arg] = arguments[index + 1]
+                index += 2
+                continue
+            }
+
+            throw FlagError(message: "Unknown option: \(arg)")
+        }
+        return result
+    }
+
+    private static func writeStdout(_ data: Data) {
+        FileHandle.standardOutput.write(data)
+    }
+
+    private static func writeStderr(_ message: String) {
+        if let data = message.data(using: .utf8) {
+            FileHandle.standardError.write(data)
+        }
+    }
+}
