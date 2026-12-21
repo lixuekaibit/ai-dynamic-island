@@ -379,6 +379,102 @@ final class IslandSocketIPCTests: XCTestCase {
         XCTAssertEqual(responseB.reason, "nope")
     }
 
+    func testOnApprovalDisconnectedFiresOnlyForUnansweredRequests() async throws {
+        let socketPath = makeSocketPath()
+        let received = AsyncRecorder<ApprovalRequest>()
+        let disconnected = AsyncRecorder<[String]>()
+
+        let server = IslandSocketServer(
+            socketPath: socketPath,
+            handlers: .init(
+                onApprovalRequest: { request in
+                    await received.append(request)
+                    if request.id == "answered-immediate" {
+                        return ApprovalResponse(
+                            requestID: request.id,
+                            decision: .allowOnce,
+                            reason: "Auto-approved"
+                        )
+                    }
+                    return nil
+                },
+                onApprovalDisconnected: { ids in
+                    await disconnected.append(ids)
+                }
+            )
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let immediateRequest = ApprovalRequest(
+            id: "answered-immediate",
+            agentID: "agy:immediate",
+            agentName: "agy CLI",
+            company: .google,
+            conversationID: "immediate",
+            toolName: "run_command",
+            commandPreview: "echo immediate",
+            timeoutSeconds: 5
+        )
+        let asyncRequest = ApprovalRequest(
+            id: "answered-async",
+            agentID: "agy:async",
+            agentName: "agy CLI",
+            company: .google,
+            conversationID: "async",
+            toolName: "run_command",
+            commandPreview: "echo async",
+            timeoutSeconds: 5
+        )
+        let droppedRequest = ApprovalRequest(
+            id: "dropped-timeout",
+            agentID: "agy:dropped",
+            agentName: "agy CLI",
+            company: .google,
+            conversationID: "dropped",
+            toolName: "run_command",
+            commandPreview: "sleep 2",
+            timeoutSeconds: 1
+        )
+
+        let immediateTask = Task.detached {
+            try IslandSocketClient(socketPath: socketPath).requestApproval(immediateRequest, timeout: 5.0)
+        }
+        let asyncTask = Task.detached {
+            try IslandSocketClient(socketPath: socketPath).requestApproval(asyncRequest, timeout: 5.0)
+        }
+        let droppedTask = Task.detached {
+            try IslandSocketClient(socketPath: socketPath).requestApproval(droppedRequest, timeout: 0.25)
+        }
+
+        _ = try await received.waitForCount(3)
+
+        let immediateResponse = try await immediateTask.value
+        XCTAssertEqual(immediateResponse.decision, .allowOnce)
+
+        let deliveredAsync = await server.sendApprovalResponse(
+            ApprovalResponse(requestID: asyncRequest.id, decision: .allowOnce)
+        )
+        XCTAssertTrue(deliveredAsync)
+        let asyncResponse = try await asyncTask.value
+        XCTAssertEqual(asyncResponse.decision, .allowOnce)
+
+        do {
+            _ = try await droppedTask.value
+            XCTFail("Expected timeout error for dropped client")
+        } catch {
+            XCTAssertEqual(error as? IslandSocketError, .timedOut)
+        }
+
+        let batches = try await disconnected.waitForCount(1)
+        // Wait briefly to confirm answered connections closing do not trigger extra disconnect callbacks.
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        let allDisconnected = await disconnected.items.flatMap { $0 }
+        XCTAssertEqual(batches.count, 1)
+        XCTAssertEqual(allDisconnected, ["dropped-timeout"])
+    }
+
     func testConnectionFailureWhenServerOffline() {
         let missingPath = makeSocketPath()
         let client = IslandSocketClient(socketPath: missingPath)

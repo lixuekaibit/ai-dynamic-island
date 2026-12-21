@@ -1,3 +1,4 @@
+import AppKit
 import IslandCore
 import SwiftUI
 
@@ -9,6 +10,7 @@ struct ExpandedDockView: View {
 
     @Namespace private var tabNamespace
     @State private var selectedNoticeID: String?
+    @State private var selectedRetainedApprovalID: String?
 
     var body: some View {
         VStack(spacing: 9) {
@@ -30,12 +32,19 @@ struct ExpandedDockView: View {
         .onChange(of: activeTab) { _, newTab in
             if newTab != .unhandled {
                 selectedNoticeID = nil
+                selectedRetainedApprovalID = nil
             }
         }
         .onChange(of: store.unhandledNotices) { _, notices in
             if let currentID = selectedNoticeID,
                !notices.contains(where: { $0.id == currentID }) {
                 selectedNoticeID = nil
+            }
+        }
+        .onChange(of: store.retainedApprovals) { _, retained in
+            if let currentID = selectedRetainedApprovalID,
+               !retained.contains(where: { $0.id == currentID }) {
+                selectedRetainedApprovalID = nil
             }
         }
     }
@@ -110,7 +119,11 @@ struct ExpandedDockView: View {
 
                 if tab == .unhandled && store.totalUnhandledCount > 0 && !isSelected {
                     Circle()
-                        .fill(store.pendingApprovalCount > 0 ? IslandPalette.amber : IslandPalette.skyAccent)
+                        .fill(
+                            (store.pendingApprovalCount > 0 || store.retainedApprovalCount > 0)
+                                ? IslandPalette.amber
+                                : IslandPalette.skyAccent
+                        )
                         .frame(width: 5, height: 5)
                 }
             }
@@ -184,13 +197,37 @@ struct ExpandedDockView: View {
 
     private var unhandledTabContent: some View {
         let queue = store.approvalQueue
+        let retained = store.retainedApprovals
         let notices = store.unhandledNotices
+        let selectedRetained = selectedRetainedApprovalID.flatMap { id in
+            retained.first(where: { $0.id == id })
+        }
         let selectedNotice = selectedNoticeID.flatMap { id in
             notices.first(where: { $0.id == id })
         }
 
         return Group {
-            if let detailNotice = selectedNotice {
+            if let detailTask = selectedRetained {
+                RetainedApprovalDetailView(
+                    task: detailTask,
+                    onBack: {
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+                            selectedRetainedApprovalID = nil
+                        }
+                    },
+                    onPreApproveSimilar: {
+                        _ = store.preApproveSimilarForRetained(id: detailTask.id)
+                    },
+                    onFocusTerminal: {
+                        callbacks.onFocusApproval(detailTask.request)
+                    },
+                    onMarkHandled: {
+                        store.dismissRetainedApproval(id: detailTask.id)
+                        selectedRetainedApprovalID = nil
+                    }
+                )
+                .transition(.opacity.combined(with: .move(edge: .trailing)))
+            } else if let detailNotice = selectedNotice {
                 UnhandledNoticeDetailView(
                     notice: detailNotice,
                     onBack: {
@@ -210,27 +247,53 @@ struct ExpandedDockView: View {
                     }
                 )
                 .transition(.opacity.combined(with: .move(edge: .trailing)))
-            } else if queue.isEmpty && notices.isEmpty {
+            } else if queue.isEmpty && retained.isEmpty && notices.isEmpty {
                 emptyState(
                     symbol: "checkmark.seal",
                     title: "暂无未处理事项",
-                    subtitle: "待审批请求与 5 秒未处理的提醒将汇总在此"
+                    subtitle: "实时待审批、离开保留任务与提醒将汇总在此"
                 )
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 7) {
                         if !queue.isEmpty {
-                            sectionHeader(
-                                title: "待审批 · \(queue.count)",
-                                accent: IslandPalette.amber,
-                                trailingActionTitle: nil,
-                                onTrailingAction: nil
-                            )
+                            liveApprovalSectionHeader(queueCount: queue.count)
 
                             ForEach(queue) { request in
                                 QueuedApprovalRowTile(request: request) {
                                     _ = store.openApproval(id: request.id)
                                 }
+                            }
+                        }
+
+                        if !retained.isEmpty {
+                            sectionHeader(
+                                title: "离开保留 · \(retained.count)",
+                                accent: IslandPalette.amber,
+                                secondaryDotAccent: IslandPalette.skyAccent,
+                                trailingActionTitle: "清空保留",
+                                onTrailingAction: {
+                                    withAnimation(.easeOut(duration: 0.2)) {
+                                        store.clearRetainedApprovals()
+                                        selectedRetainedApprovalID = nil
+                                    }
+                                }
+                            )
+                            .padding(.top, queue.isEmpty ? 0 : 4)
+
+                            ForEach(retained) { task in
+                                RetainedApprovalRowTile(
+                                    task: task,
+                                    onSelect: {
+                                        withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+                                            selectedNoticeID = nil
+                                            selectedRetainedApprovalID = task.id
+                                        }
+                                    },
+                                    onDismiss: {
+                                        store.dismissRetainedApproval(id: task.id)
+                                    }
+                                )
                             }
                         }
 
@@ -246,13 +309,14 @@ struct ExpandedDockView: View {
                                     }
                                 }
                             )
-                            .padding(.top, queue.isEmpty ? 0 : 4)
+                            .padding(.top, (queue.isEmpty && retained.isEmpty) ? 0 : 4)
 
                             ForEach(notices) { notice in
                                 UnhandledNoticeRowTile(
                                     notice: notice,
                                     onSelect: {
                                         withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+                                            selectedRetainedApprovalID = nil
                                             selectedNoticeID = notice.id
                                         }
                                     },
@@ -272,19 +336,79 @@ struct ExpandedDockView: View {
         }
     }
 
+    private func liveApprovalSectionHeader(queueCount: Int) -> some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(IslandPalette.amber)
+                .frame(width: 5, height: 5)
+            Text("实时待审批 · \(queueCount)")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(IslandPalette.amber.opacity(0.94))
+
+            Spacer()
+
+            if queueCount > 1 {
+                HStack(spacing: 5) {
+                    Button {
+                        _ = store.resolveAllPendingApprovals(
+                            decision: .deny,
+                            reason: "用户在未处理队列批量拒绝"
+                        )
+                    } label: {
+                        Text("全部拒绝")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(IslandPalette.coralRed)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                    }
+                    .buttonStyle(
+                        IslandPillButtonStyle(borderColor: IslandPalette.softRed.opacity(0.45))
+                    )
+
+                    Button {
+                        _ = store.resumePendingApprovals()
+                    } label: {
+                        Text("开始审批")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(IslandPalette.amber)
+                            .padding(.horizontal, 7.5)
+                            .padding(.vertical, 2)
+                    }
+                    .buttonStyle(
+                        IslandPillButtonStyle(borderColor: IslandPalette.amber.opacity(0.48))
+                    )
+                }
+            }
+        }
+        .padding(.horizontal, 2)
+    }
+
     private func sectionHeader(
         title: String,
         accent: Color,
+        secondaryDotAccent: Color? = nil,
         trailingActionTitle: String?,
         onTrailingAction: (() -> Void)?
     ) -> some View {
         HStack(spacing: 6) {
-            Circle()
-                .fill(accent)
-                .frame(width: 5, height: 5)
+            if let secondaryDotAccent {
+                Circle()
+                    .fill(
+                        LinearGradient(
+                            colors: [accent, secondaryDotAccent],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: 5.5, height: 5.5)
+            } else {
+                Circle()
+                    .fill(accent)
+                    .frame(width: 5, height: 5)
+            }
             Text(title)
                 .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(accent.opacity(0.92))
+                .foregroundStyle((secondaryDotAccent ?? accent).opacity(0.92))
 
             Spacer()
 
@@ -339,7 +463,13 @@ struct ExpandedDockView: View {
         case .translate:
             return "Google 翻译 · 中英双向实时互译"
         case .unhandled:
-            return selectedNoticeID != nil ? "未处理信息详情" : "点击条目查看详情或直接审批"
+            if selectedRetainedApprovalID != nil {
+                return "离开期间保留的审批 · 可聚焦终端或预设同类放行"
+            }
+            if selectedNoticeID != nil {
+                return "未处理信息详情"
+            }
+            return "点击实时审批处理，或查看离开保留与提醒详情"
         }
     }
 
@@ -484,13 +614,37 @@ private struct QueuedApprovalRowTile: View {
 
                 Spacer(minLength: 4)
 
-                HStack(spacing: 3) {
-                    Text("审批")
-                        .font(.system(size: 10, weight: .semibold))
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
+                HStack(spacing: 6) {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        let remaining = request.remainingSeconds(at: context.date)
+                        let isUrgent = remaining <= 15
+                        Text("剩余 \(IslandPalette.formatRemainingCountdown(remaining))")
+                            .font(.system(size: 9, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(isUrgent ? IslandPalette.coralRed : IslandPalette.textSecondary)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 2)
+                            .background(
+                                Capsule()
+                                    .fill(isUrgent ? IslandPalette.softRed.opacity(0.16) : IslandPalette.panelBottom.opacity(0.72))
+                            )
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(
+                                        isUrgent ? IslandPalette.softRed.opacity(0.42) : IslandPalette.cardBorder.opacity(0.42),
+                                        lineWidth: 0.6
+                                    )
+                            )
+                    }
+
+                    HStack(spacing: 3) {
+                        Text("审批")
+                            .font(.system(size: 10, weight: .semibold))
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .foregroundStyle(IslandPalette.amber)
                 }
-                .foregroundStyle(IslandPalette.amber)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
@@ -511,6 +665,321 @@ private struct QueuedApprovalRowTile: View {
         .buttonStyle(.plain)
         .onHover { hovering in
             isHovered = hovering
+        }
+    }
+}
+
+private struct RetainedApprovalRowTile: View {
+    let task: RetainedApprovalTask
+    let onSelect: () -> Void
+    let onDismiss: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        let request = task.request
+
+        HStack(spacing: 8) {
+            Button(action: onSelect) {
+                HStack(spacing: 8) {
+                    CompanyLogoBadgeView(
+                        size: 26,
+                        company: request.company,
+                        amberAlert: !task.policyPreApproved
+                    )
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            Text("\(request.agentName) · \(request.toolName)")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(IslandPalette.textPrimary)
+                                .lineLimit(1)
+
+                            Text(task.reason.shortBadge)
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(IslandPalette.amber)
+                                .padding(.horizontal, 5.5)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(IslandPalette.amber.opacity(0.14)))
+                                .overlay(Capsule().strokeBorder(IslandPalette.amber.opacity(0.38), lineWidth: 0.6))
+
+                            if task.policyPreApproved {
+                                Text("已预设放行")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(IslandPalette.emerald)
+                                    .padding(.horizontal, 5.5)
+                                    .padding(.vertical, 1.5)
+                                    .background(Capsule().fill(IslandPalette.emerald.opacity(0.14)))
+                                    .overlay(Capsule().strokeBorder(IslandPalette.emerald.opacity(0.40), lineWidth: 0.6))
+                            }
+                        }
+
+                        Text("$ \(request.commandPreview)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(IslandPalette.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(IslandPalette.skyAccent.opacity(isHovered ? 0.95 : 0.55))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(IslandPalette.textSecondary)
+                    .frame(width: 20, height: 20)
+                    .background(Circle().fill(IslandPalette.cobaltPillLeft.opacity(0.85)))
+                    .overlay(Circle().strokeBorder(IslandPalette.cobaltPillBorder.opacity(0.45), lineWidth: 0.6))
+            }
+            .buttonStyle(.plain)
+            .help("标记为已处理")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            OceanCardSurface(
+                cornerRadius: 13,
+                isHovered: isHovered,
+                showBottomGlow: isHovered,
+                accentBorder: rowBorderColor
+            )
+        )
+        .onHover { hovering in
+            isHovered = hovering
+        }
+    }
+
+    private var rowBorderColor: Color {
+        if task.policyPreApproved {
+            return IslandPalette.emerald.opacity(isHovered ? 0.62 : 0.36)
+        }
+        return IslandPalette.amber.opacity(isHovered ? 0.52 : 0.30)
+    }
+}
+
+private struct RetainedApprovalDetailView: View {
+    let task: RetainedApprovalTask
+    let onBack: () -> Void
+    let onPreApproveSimilar: () -> Void
+    let onFocusTerminal: () -> Void
+    let onMarkHandled: () -> Void
+
+    @State private var didCopyCommand = false
+    @State private var copyFeedbackTask: Task<Void, Never>?
+
+    private static let detailDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm:ss"
+        return f
+    }()
+
+    var body: some View {
+        let request = task.request
+        let riskStyle = IslandPalette.riskStyle(for: request.riskLevel)
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Button(action: onBack) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("返回列表")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .foregroundStyle(IslandPalette.skyAccent)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                }
+                .buttonStyle(IslandPillButtonStyle())
+
+                Text(task.reason.shortBadge)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(IslandPalette.amber)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(IslandPalette.amber.opacity(0.14)))
+                    .overlay(Capsule().strokeBorder(IslandPalette.amber.opacity(0.40), lineWidth: 0.65))
+
+                Text(request.riskLevel.localizedBadge)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(riskStyle.foreground)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(riskStyle.background))
+                    .overlay(Capsule().strokeBorder(riskStyle.border, lineWidth: 0.65))
+
+                Spacer(minLength: 4)
+
+                Text(Self.detailDateFormatter.string(from: task.retainedAt))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(IslandPalette.textTertiary)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    CompanyLogoBadgeView(
+                        size: 26,
+                        company: request.company,
+                        amberAlert: !task.policyPreApproved
+                    )
+
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text("\(request.agentName) · \(request.toolName)")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(IslandPalette.textPrimary)
+                            .lineLimit(1)
+
+                        HStack(spacing: 5) {
+                            Text(task.reason.localizedLabel)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(IslandPalette.cyanMuted)
+                                .lineLimit(1)
+
+                            if task.policyPreApproved {
+                                Text("已预设同类放行")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(IslandPalette.emerald)
+                                    .padding(.horizontal, 5.5)
+                                    .padding(.vertical, 1)
+                                    .background(Capsule().fill(IslandPalette.emerald.opacity(0.14)))
+                                    .overlay(Capsule().strokeBorder(IslandPalette.emerald.opacity(0.40), lineWidth: 0.6))
+                            }
+                        }
+                    }
+                }
+
+                ScrollView([.horizontal, .vertical]) {
+                    Text("$ \(request.commandPreview)")
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Color(red: 0.945, green: 0.953, blue: 0.976))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .scrollIndicators(.hidden)
+
+                if let dir = request.workingDirectory, !dir.isEmpty {
+                    Text("目录: \(dir)")
+                        .font(.system(size: 9.5, weight: .regular))
+                        .foregroundStyle(IslandPalette.textTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(
+                OceanCardSurface(cornerRadius: 12, isHovered: true, showBottomGlow: true)
+            )
+
+            HStack(spacing: 6) {
+                Button {
+                    copyCommand(request.commandPreview)
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: didCopyCommand ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(didCopyCommand ? "已复制" : "复制命令")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(didCopyCommand ? IslandPalette.emerald : IslandPalette.skyAccent)
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
+                }
+                .buttonStyle(
+                    IslandPillButtonStyle(
+                        isHighlighted: didCopyCommand,
+                        borderColor: didCopyCommand
+                            ? IslandPalette.emerald.opacity(0.55)
+                            : IslandPalette.cobaltPillBorder.opacity(0.55)
+                    )
+                )
+
+                Button(action: onPreApproveSimilar) {
+                    HStack(spacing: 3.5) {
+                        if task.policyPreApproved {
+                            Image(systemName: "checkmark.shield")
+                                .font(.system(size: 9.5, weight: .semibold))
+                        }
+                        Text(task.policyPreApproved ? "已同类放行" : "同类放行")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(task.policyPreApproved ? IslandPalette.emerald : IslandPalette.skyAccent)
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
+                }
+                .buttonStyle(
+                    IslandPillButtonStyle(
+                        isHighlighted: task.policyPreApproved,
+                        borderColor: task.policyPreApproved
+                            ? IslandPalette.emerald.opacity(0.55)
+                            : IslandPalette.cobaltPillBorder.opacity(0.55)
+                    )
+                )
+                .disabled(task.policyPreApproved)
+
+                Spacer(minLength: 4)
+
+                Button(action: onFocusTerminal) {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "terminal")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("聚焦终端")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(IslandPalette.textPrimary)
+                    .padding(.horizontal, 11)
+                    .frame(height: 28)
+                }
+                .buttonStyle(IslandPrimaryGlowButtonStyle(cornerRadius: 10))
+
+                Button(action: onMarkHandled) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 9, weight: .bold))
+                        Text("已处理")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(IslandPalette.textSecondary)
+                    .padding(.horizontal, 9)
+                    .frame(height: 28)
+                }
+                .buttonStyle(IslandPillButtonStyle(borderColor: IslandPalette.cardBorder.opacity(0.55)))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .onDisappear {
+            copyFeedbackTask?.cancel()
+            copyFeedbackTask = nil
+        }
+        .onChange(of: task.id) { _, _ in
+            copyFeedbackTask?.cancel()
+            copyFeedbackTask = nil
+            didCopyCommand = false
+        }
+    }
+
+    private func copyCommand(_ command: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(command, forType: .string)
+        didCopyCommand = true
+        copyFeedbackTask?.cancel()
+        copyFeedbackTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1500))
+            guard !Task.isCancelled else { return }
+            didCopyCommand = false
         }
     }
 }

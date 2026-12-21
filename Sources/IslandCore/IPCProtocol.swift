@@ -100,4 +100,10 @@ public enum IslandPaths {
             .appendingPathComponent("island.sock", isDirectory: false)
             .path
     }
+
+    public static var pendingTasksFilePath: String {
+        URL(fileURLWithPath: appSupportDirectory, isDirectory: true)
+            .appendingPathComponent("pending-tasks.json", isDirectory: false)
+            .path
+    }
 }

@@ -1,8 +1,15 @@
 import Foundation
 import Observation
 
+public enum ReturnResumeOutcome: Equatable, Sendable {
+    case none
+    case resumedLiveApproval(ApprovalRequest)
+    case openedUnhandledQueue(retainedCount: Int, noticeCount: Int)
+}
+
 public struct IslandState: Equatable, Sendable {
     public static let maxStoredNotices = 50
+    public static let maxRetainedApprovals = 50
 
     public var allAgents: [String: AgentInstance]
     public var approvalQueue: [ApprovalRequest]
@@ -12,6 +19,9 @@ public struct IslandState: Equatable, Sendable {
     public var isAgySocketConnected: Bool
     public var isAgyHookInstalled: Bool
     public var selectedTab: DockTab
+    public var retainedApprovals: [RetainedApprovalTask]
+    public var isUserAway: Bool
+    public var hasUnseenAwayTasks: Bool
 
     public init(
         allAgents: [String: AgentInstance] = [:],
@@ -21,7 +31,10 @@ public struct IslandState: Equatable, Sendable {
         presentationMode: IslandPresentationMode = .collapsed,
         isAgySocketConnected: Bool = false,
         isAgyHookInstalled: Bool = false,
-        selectedTab: DockTab = .running
+        selectedTab: DockTab = .running,
+        retainedApprovals: [RetainedApprovalTask] = [],
+        isUserAway: Bool = false,
+        hasUnseenAwayTasks: Bool = false
     ) {
         self.allAgents = allAgents
         self.approvalQueue = approvalQueue
@@ -31,6 +44,9 @@ public struct IslandState: Equatable, Sendable {
         self.isAgySocketConnected = isAgySocketConnected
         self.isAgyHookInstalled = isAgyHookInstalled
         self.selectedTab = selectedTab
+        self.retainedApprovals = retainedApprovals
+        self.isUserAway = isUserAway
+        self.hasUnseenAwayTasks = hasUnseenAwayTasks
     }
 
     public var visibleRunningAgents: [AgentInstance] {
@@ -110,6 +126,10 @@ public struct IslandState: Equatable, Sendable {
         approvalQueue.count
     }
 
+    public var retainedApprovalCount: Int {
+        retainedApprovals.count
+    }
+
     public var unhandledNotices: [ExtensionNotice] {
         extensionNotices
     }
@@ -119,7 +139,20 @@ public struct IslandState: Equatable, Sendable {
     }
 
     public var totalUnhandledCount: Int {
-        approvalQueue.count + extensionNotices.count
+        approvalQueue.count + retainedApprovals.count + extensionNotices.count
+    }
+
+    public var hasAnyPendingOrRetainedApprovals: Bool {
+        !approvalQueue.isEmpty || !retainedApprovals.isEmpty
+    }
+
+    public var currentApprovalIndex: Int? {
+        switch presentationMode {
+        case .approval(let active), .alertPeek(let active):
+            return approvalQueue.firstIndex(where: { $0.id == active.id })
+        default:
+            return nil
+        }
     }
 
     public var isApprovalPresentationActive: Bool {
@@ -226,6 +259,11 @@ public struct IslandState: Equatable, Sendable {
             approvalQueue.append(request)
         }
 
+        if isUserAway {
+            hasUnseenAwayTasks = true
+            return nil
+        }
+
         if !isApprovalPresentationActive {
             presentationMode = .alertPeek(request)
         }
@@ -254,68 +292,431 @@ public struct IslandState: Equatable, Sendable {
     }
 
     @discardableResult
-    public mutating func resolveCurrentApproval(
+    public mutating func selectNextApproval() -> ApprovalRequest? {
+        guard !approvalQueue.isEmpty else { return nil }
+        let nextIndex: Int
+        if let currentIndex = currentApprovalIndex {
+            nextIndex = (currentIndex + 1) % approvalQueue.count
+        } else {
+            nextIndex = 0
+        }
+        let target = approvalQueue[nextIndex]
+        presentationMode = .approval(target)
+        return target
+    }
+
+    @discardableResult
+    public mutating func selectPreviousApproval() -> ApprovalRequest? {
+        guard !approvalQueue.isEmpty else { return nil }
+        let previousIndex: Int
+        if let currentIndex = currentApprovalIndex {
+            previousIndex = (currentIndex - 1 + approvalQueue.count) % approvalQueue.count
+        } else {
+            previousIndex = approvalQueue.count - 1
+        }
+        let target = approvalQueue[previousIndex]
+        presentationMode = .approval(target)
+        return target
+    }
+
+    public mutating func deferCurrentApproval(markAway: Bool = false) {
+        switch presentationMode {
+        case .approval, .alertPeek:
+            presentationMode = .collapsed
+            if markAway {
+                hasUnseenAwayTasks = true
+            }
+        default:
+            if markAway && !approvalQueue.isEmpty {
+                hasUnseenAwayTasks = true
+            }
+        }
+    }
+
+    public mutating func openApprovalQueueOverview() {
+        selectedTab = .unhandled
+        hasUnseenAwayTasks = false
+        presentationMode = .expanded(.unhandled)
+    }
+
+    @discardableResult
+    public mutating func resumePendingApprovals() -> Bool {
+        hasUnseenAwayTasks = false
+        if let first = approvalQueue.first {
+            presentationMode = .approval(first)
+            return true
+        }
+        if !retainedApprovals.isEmpty {
+            selectedTab = .unhandled
+            presentationMode = .expanded(.unhandled)
+            return true
+        }
+        return false
+    }
+
+    @discardableResult
+    public mutating func resolveCurrentApprovalCascade(
         decision: ApprovalDecisionKind,
         reason: String? = nil,
         now: Date = Date()
-    ) -> ApprovalResponse? {
+    ) -> [ApprovalResponse] {
         let targetRequest: ApprovalRequest
         switch presentationMode {
         case .approval(let active), .alertPeek(let active):
             targetRequest = active
         default:
             guard let first = approvalQueue.first else {
-                return nil
+                return []
             }
             targetRequest = first
         }
 
         approvalQueue.removeAll { $0.id == targetRequest.id }
+        var affectedAgentIDs: Set<String> = [targetRequest.agentID]
+        var responses: [ApprovalResponse] = []
 
-        let permissionOverrides: [String]
         let banner: ConfirmationBanner
 
         switch decision {
         case .allowOnce:
-            permissionOverrides = []
             banner = ConfirmationBanner(
                 title: "已允许一次",
                 subtitle: "\(targetRequest.agentName) · \(targetRequest.toolName)",
                 isApproved: true
             )
+            responses.append(
+                ApprovalResponse(
+                    requestID: targetRequest.id,
+                    decision: .allowOnce,
+                    reason: reason,
+                    permissionOverrides: [],
+                    decidedAt: now
+                )
+            )
         case .allowSimilar:
             _ = policyEngine.addRule(for: targetRequest)
             let token = policyEngine.permissionOverrideToken(for: targetRequest)
-            permissionOverrides = [token]
+            responses.append(
+                ApprovalResponse(
+                    requestID: targetRequest.id,
+                    decision: .allowSimilar,
+                    reason: reason,
+                    permissionOverrides: [token],
+                    decidedAt: now
+                )
+            )
+
+            let cascaded = sweepMatchingLiveApprovals(token: token, now: now)
+            for response in cascaded.responses {
+                responses.append(response)
+            }
+            affectedAgentIDs.formUnion(cascaded.agentIDs)
+
+            let subtitle = cascaded.responses.isEmpty
+                ? token
+                : "\(token) · 同步放行 \(cascaded.responses.count) 项队列"
             banner = ConfirmationBanner(
                 title: "已允许同类操作",
-                subtitle: token,
+                subtitle: subtitle,
                 isApproved: true
             )
         case .deny:
-            permissionOverrides = []
             banner = ConfirmationBanner(
                 title: "已拒绝操作",
                 subtitle: reason ?? "\(targetRequest.agentName) · \(targetRequest.toolName)",
                 isApproved: false
             )
+            responses.append(
+                ApprovalResponse(
+                    requestID: targetRequest.id,
+                    decision: .deny,
+                    reason: reason,
+                    permissionOverrides: [],
+                    decidedAt: now
+                )
+            )
+        }
+
+        syncWaitingAgentStatuses(for: affectedAgentIDs, now: now)
+        presentationMode = .confirmation(banner)
+        return responses
+    }
+
+    @discardableResult
+    public mutating func resolveCurrentApproval(
+        decision: ApprovalDecisionKind,
+        reason: String? = nil,
+        now: Date = Date()
+    ) -> ApprovalResponse? {
+        resolveCurrentApprovalCascade(decision: decision, reason: reason, now: now).first
+    }
+
+    @discardableResult
+    public mutating func resolveAllPendingApprovals(
+        decision: ApprovalDecisionKind,
+        reason: String? = nil,
+        now: Date = Date()
+    ) -> [ApprovalResponse] {
+        guard !approvalQueue.isEmpty else { return [] }
+
+        let pending = approvalQueue
+        approvalQueue.removeAll()
+        let affectedAgentIDs = Set(pending.map(\.agentID))
+
+        var responses: [ApprovalResponse] = []
+        responses.reserveCapacity(pending.count)
+
+        for request in pending {
+            let overrides: [String]
+            switch decision {
+            case .allowSimilar:
+                _ = policyEngine.addRule(for: request)
+                overrides = [policyEngine.permissionOverrideToken(for: request)]
+            case .allowOnce, .deny:
+                overrides = []
+            }
+            responses.append(
+                ApprovalResponse(
+                    requestID: request.id,
+                    decision: decision,
+                    reason: reason,
+                    permissionOverrides: overrides,
+                    decidedAt: now
+                )
+            )
+        }
+
+        syncWaitingAgentStatuses(for: affectedAgentIDs, now: now)
+
+        let banner: ConfirmationBanner
+        switch decision {
+        case .allowOnce:
+            banner = ConfirmationBanner(
+                title: "已批量允许 \(pending.count) 项",
+                subtitle: "全部待审批任务已放行",
+                isApproved: true
+            )
+        case .allowSimilar:
+            banner = ConfirmationBanner(
+                title: "已批量允许同类 \(pending.count) 项",
+                subtitle: "已为全部任务添加同类规则",
+                isApproved: true
+            )
+        case .deny:
+            banner = ConfirmationBanner(
+                title: "已全部拒绝 \(pending.count) 项",
+                subtitle: reason ?? "全部待审批任务已拒绝",
+                isApproved: false
+            )
         }
 
         presentationMode = .confirmation(banner)
-        return ApprovalResponse(
-            requestID: targetRequest.id,
-            decision: decision,
+        return responses
+    }
+
+    @discardableResult
+    public mutating func retainApproval(
+        id: String,
+        reason: RetainedApprovalReason,
+        now: Date = Date()
+    ) -> RetainedApprovalTask? {
+        guard let index = approvalQueue.firstIndex(where: { $0.id == id }) else {
+            return nil
+        }
+
+        let request = approvalQueue.remove(at: index)
+        syncWaitingAgentStatuses(for: [request.agentID], now: now)
+
+        let retainedTask = RetainedApprovalTask(
+            request: request,
+            retainedAt: now,
             reason: reason,
-            permissionOverrides: permissionOverrides,
-            decidedAt: now
+            policyPreApproved: false
         )
+
+        retainedApprovals.removeAll { $0.id == request.id }
+        retainedApprovals.insert(retainedTask, at: 0)
+        if retainedApprovals.count > Self.maxRetainedApprovals {
+            retainedApprovals = Array(retainedApprovals.prefix(Self.maxRetainedApprovals))
+        }
+        hasUnseenAwayTasks = true
+
+        switch presentationMode {
+        case .approval(let active), .alertPeek(let active):
+            if active.id == request.id {
+                if !isUserAway, let next = approvalQueue.first {
+                    presentationMode = .approval(next)
+                } else {
+                    presentationMode = .collapsed
+                }
+            }
+        default:
+            break
+        }
+
+        return retainedTask
+    }
+
+    @discardableResult
+    public mutating func expireStaleApprovals(now: Date = Date()) -> [RetainedApprovalTask] {
+        let expiredIDs = approvalQueue.filter { $0.isExpired(at: now) }.map(\.id)
+        var retained: [RetainedApprovalTask] = []
+        retained.reserveCapacity(expiredIDs.count)
+        for id in expiredIDs {
+            if let task = retainApproval(id: id, reason: .timedOut, now: now) {
+                retained.append(task)
+            }
+        }
+        return retained
+    }
+
+    @discardableResult
+    public mutating func preApproveSimilarForRetained(
+        id: String,
+        now: Date = Date()
+    ) -> (rule: SimilarApprovalRule, cascadedLiveResponses: [ApprovalResponse])? {
+        guard let target = retainedApprovals.first(where: { $0.id == id }) else {
+            return nil
+        }
+
+        let rule = policyEngine.addRule(for: target.request)
+        let token = policyEngine.permissionOverrideToken(for: target.request)
+
+        for idx in retainedApprovals.indices {
+            if retainedApprovals[idx].id == id || policyEngine.matches(retainedApprovals[idx].request) {
+                retainedApprovals[idx].policyPreApproved = true
+            }
+        }
+
+        let cascaded = sweepMatchingLiveApprovals(token: token, now: now)
+        if !cascaded.agentIDs.isEmpty {
+            syncWaitingAgentStatuses(for: cascaded.agentIDs, now: now)
+        }
+
+        let sweptIDs = Set(cascaded.responses.map(\.requestID))
+        switch presentationMode {
+        case .approval(let active), .alertPeek(let active):
+            if sweptIDs.contains(active.id) {
+                if !isUserAway, let next = approvalQueue.first {
+                    presentationMode = .approval(next)
+                } else {
+                    presentationMode = .collapsed
+                }
+            }
+        default:
+            break
+        }
+
+        return (rule: rule, cascadedLiveResponses: cascaded.responses)
+    }
+
+    public mutating func dismissRetainedApproval(id: String) {
+        retainedApprovals.removeAll { $0.id == id }
+    }
+
+    public mutating func clearRetainedApprovals() {
+        retainedApprovals.removeAll()
+    }
+
+    public mutating func markUserAway() {
+        isUserAway = true
+        switch presentationMode {
+        case .approval, .alertPeek:
+            presentationMode = .collapsed
+            hasUnseenAwayTasks = true
+        default:
+            if !approvalQueue.isEmpty {
+                hasUnseenAwayTasks = true
+            }
+        }
+    }
+
+    @discardableResult
+    public mutating func handleUserReturned(now: Date = Date()) -> ReturnResumeOutcome {
+        isUserAway = false
+        _ = expireStaleApprovals(now: now)
+
+        let shouldOpenUnhandled = hasUnseenAwayTasks && (!retainedApprovals.isEmpty || !extensionNotices.isEmpty)
+        hasUnseenAwayTasks = false
+
+        guard case .collapsed = presentationMode else {
+            return .none
+        }
+
+        if let first = approvalQueue.first {
+            presentationMode = .approval(first)
+            return .resumedLiveApproval(first)
+        }
+
+        if shouldOpenUnhandled {
+            selectedTab = .unhandled
+            presentationMode = .expanded(.unhandled)
+            return .openedUnhandledQueue(
+                retainedCount: retainedApprovals.count,
+                noticeCount: extensionNotices.count
+            )
+        }
+
+        return .none
+    }
+
+    public func makePersistedSnapshot(now: Date = Date()) -> PersistedPendingTasksSnapshot {
+        PersistedPendingTasksSnapshot(
+            schemaVersion: 1,
+            savedAt: now,
+            activeApprovalsAtSave: approvalQueue,
+            retainedApprovals: retainedApprovals,
+            extensionNotices: extensionNotices
+        )
+    }
+
+    public mutating func restorePersistedSnapshot(
+        _ snapshot: PersistedPendingTasksSnapshot,
+        now: Date = Date()
+    ) {
+        let promoted = snapshot.activeApprovalsAtSave.map { request in
+            RetainedApprovalTask(
+                request: request,
+                retainedAt: now,
+                reason: .appRestarted,
+                policyPreApproved: false
+            )
+        }
+
+        var seenRetainedIDs = Set<String>()
+        var mergedRetained: [RetainedApprovalTask] = []
+        for task in promoted + snapshot.retainedApprovals + retainedApprovals {
+            if seenRetainedIDs.insert(task.id).inserted {
+                mergedRetained.append(task)
+            }
+        }
+        if mergedRetained.count > Self.maxRetainedApprovals {
+            mergedRetained = Array(mergedRetained.prefix(Self.maxRetainedApprovals))
+        }
+        retainedApprovals = mergedRetained
+
+        var seenNoticeIDs = Set<String>()
+        var mergedNotices: [ExtensionNotice] = []
+        for notice in extensionNotices + snapshot.extensionNotices {
+            if seenNoticeIDs.insert(notice.id).inserted {
+                mergedNotices.append(notice)
+            }
+        }
+        if mergedNotices.count > Self.maxStoredNotices {
+            mergedNotices = Array(mergedNotices.prefix(Self.maxStoredNotices))
+        }
+        extensionNotices = mergedNotices
+
+        if !promoted.isEmpty {
+            hasUnseenAwayTasks = true
+        }
     }
 
     public mutating func finishConfirmation() {
         guard case .confirmation = presentationMode else {
             return
         }
-        if let next = approvalQueue.first {
+        if !isUserAway, let next = approvalQueue.first {
             presentationMode = .approval(next)
         } else {
             presentationMode = .collapsed
@@ -335,6 +736,13 @@ public struct IslandState: Equatable, Sendable {
             return false
         }
 
+        if isUserAway {
+            if notice.autoExpand {
+                hasUnseenAwayTasks = true
+            }
+            return false
+        }
+
         if notice.autoExpand && !isApprovalPresentationActive && approvalQueue.isEmpty {
             presentationMode = .extensionAlert(notice)
             return true
@@ -350,7 +758,7 @@ public struct IslandState: Equatable, Sendable {
         if let id, active.id != id {
             return
         }
-        if let next = approvalQueue.first {
+        if !isUserAway, let next = approvalQueue.first {
             presentationMode = .approval(next)
         } else {
             presentationMode = .collapsed
@@ -360,7 +768,7 @@ public struct IslandState: Equatable, Sendable {
     public mutating func dismissExtensionNotice(id: String) {
         extensionNotices.removeAll { $0.id == id }
         if case .extensionAlert(let active) = presentationMode, active.id == id {
-            if let next = approvalQueue.first {
+            if !isUserAway, let next = approvalQueue.first {
                 presentationMode = .approval(next)
             } else {
                 presentationMode = .collapsed
@@ -371,7 +779,7 @@ public struct IslandState: Equatable, Sendable {
     public mutating func clearUnhandledNotices() {
         extensionNotices.removeAll()
         if case .extensionAlert = presentationMode {
-            if let next = approvalQueue.first {
+            if !isUserAway, let next = approvalQueue.first {
                 presentationMode = .approval(next)
             } else {
                 presentationMode = .collapsed
@@ -402,6 +810,51 @@ public struct IslandState: Equatable, Sendable {
     public mutating func collapse() {
         presentationMode = .collapsed
     }
+
+    private mutating func sweepMatchingLiveApprovals(
+        token: String,
+        now: Date
+    ) -> (responses: [ApprovalResponse], agentIDs: Set<String>) {
+        var responses: [ApprovalResponse] = []
+        var agentIDs = Set<String>()
+        var remaining: [ApprovalRequest] = []
+        remaining.reserveCapacity(approvalQueue.count)
+
+        for candidate in approvalQueue {
+            if policyEngine.matches(candidate) {
+                agentIDs.insert(candidate.agentID)
+                responses.append(
+                    ApprovalResponse(
+                        requestID: candidate.id,
+                        decision: .allowOnce,
+                        reason: "Auto-approved by similar approval rule",
+                        permissionOverrides: [token],
+                        decidedAt: now
+                    )
+                )
+            } else {
+                remaining.append(candidate)
+            }
+        }
+
+        approvalQueue = remaining
+        return (responses, agentIDs)
+    }
+
+    private mutating func syncWaitingAgentStatuses(for agentIDs: Set<String>, now: Date) {
+        let stillWaitingIDs = Set(approvalQueue.map(\.agentID))
+        for agentID in agentIDs where !stillWaitingIDs.contains(agentID) {
+            guard var agent = allAgents[agentID], agent.status == .waitingApproval else {
+                continue
+            }
+            agent.status = .active
+            if agent.subtitle == AgentRunStatus.waitingApproval.localizedLabel {
+                agent.subtitle = AgentRunStatus.active.localizedLabel
+            }
+            agent.lastUpdated = now
+            allAgents[agentID] = agent
+        }
+    }
 }
 
 @MainActor
@@ -409,34 +862,53 @@ public struct IslandState: Equatable, Sendable {
 public final class IslandStore {
     public private(set) var state: IslandState
     public private(set) var isExtensionAlertHovered: Bool = false
+    public private(set) var isApprovalCardHovered: Bool = false
     public var onApprovalDecision: (@Sendable (ApprovalResponse) async -> Void)?
     public var onExtensionAlertPresented: (@MainActor (ExtensionNotice) -> Void)?
+    public var onApprovalsResumed: (@MainActor (ReturnResumeOutcome) -> Void)?
 
     private let alertPeekDuration: Duration
     private let confirmationDuration: Duration
     private let extensionAutoDismissDuration: Duration
+    private let approvalAutoParkDuration: Duration?
+    private let approvalExpirationSweepInterval: Duration?
+    private let persistence: PendingTasksPersistence?
+
     private var alertPeekTask: Task<Void, Never>?
     private var confirmationTask: Task<Void, Never>?
     private var extensionAlertTask: Task<Void, Never>?
+    private var approvalAutoParkTask: Task<Void, Never>?
+    private var approvalAutoParkRequestID: String?
+    private var expirationSweepTask: Task<Void, Never>?
+    private var approvalWallClockDeadlines: [String: Date] = [:]
 
     public init(
         initialState: IslandState = IslandState(),
         alertPeekDuration: Duration = .milliseconds(280),
         confirmationDuration: Duration = .milliseconds(950),
         extensionAutoDismissDuration: Duration = .seconds(5),
+        approvalAutoParkDuration: Duration? = .seconds(25),
+        approvalExpirationSweepInterval: Duration? = .seconds(1),
+        persistence: PendingTasksPersistence? = nil,
         onApprovalDecision: (@Sendable (ApprovalResponse) async -> Void)? = nil,
-        onExtensionAlertPresented: (@MainActor (ExtensionNotice) -> Void)? = nil
+        onExtensionAlertPresented: (@MainActor (ExtensionNotice) -> Void)? = nil,
+        onApprovalsResumed: (@MainActor (ReturnResumeOutcome) -> Void)? = nil
     ) {
         self.state = initialState
         self.alertPeekDuration = alertPeekDuration
         self.confirmationDuration = confirmationDuration
         self.extensionAutoDismissDuration = extensionAutoDismissDuration
+        self.approvalAutoParkDuration = approvalAutoParkDuration
+        self.approvalExpirationSweepInterval = approvalExpirationSweepInterval
+        self.persistence = persistence
         self.onApprovalDecision = onApprovalDecision
         self.onExtensionAlertPresented = onExtensionAlertPresented
+        self.onApprovalsResumed = onApprovalsResumed
     }
 
     public var allAgents: [String: AgentInstance] { state.allAgents }
     public var approvalQueue: [ApprovalRequest] { state.approvalQueue }
+    public var retainedApprovals: [RetainedApprovalTask] { state.retainedApprovals }
     public var extensionNotices: [ExtensionNotice] { state.extensionNotices }
     public var policyEngine: ApprovalPolicyEngine { state.policyEngine }
     public var presentationMode: IslandPresentationMode { state.presentationMode }
@@ -445,9 +917,14 @@ public final class IslandStore {
     public var collapsedRunningCompanies: [AICompany] { state.collapsedRunningCompanies }
     public var hasWorkingAgent: Bool { state.hasWorkingAgent }
     public var pendingApprovalCount: Int { state.pendingApprovalCount }
+    public var retainedApprovalCount: Int { state.retainedApprovalCount }
     public var unhandledNotices: [ExtensionNotice] { state.unhandledNotices }
     public var unhandledNoticeCount: Int { state.unhandledNoticeCount }
     public var totalUnhandledCount: Int { state.totalUnhandledCount }
+    public var hasAnyPendingOrRetainedApprovals: Bool { state.hasAnyPendingOrRetainedApprovals }
+    public var currentApprovalIndex: Int? { state.currentApprovalIndex }
+    public var isUserAway: Bool { state.isUserAway }
+    public var hasUnseenAwayTasks: Bool { state.hasUnseenAwayTasks }
 
     public var isAgySocketConnected: Bool {
         get { state.isAgySocketConnected }
@@ -464,6 +941,10 @@ public final class IslandStore {
         now: Date = Date(),
         emitCompletionAlert: Bool = true
     ) {
+        let prevQueue = state.approvalQueue
+        let prevRetained = state.retainedApprovals
+        let prevNotices = state.extensionNotices
+
         let previousAlertID: String?
         if case .extensionAlert(let active) = state.presentationMode {
             previousAlertID = active.id
@@ -472,6 +953,7 @@ public final class IslandStore {
         }
 
         state.upsertAgent(agent, now: now, emitCompletionAlert: emitCompletionAlert)
+        persistIfChanged(prevQueue: prevQueue, prevRetained: prevRetained, prevNotices: prevNotices, now: now)
 
         if case .extensionAlert(let presented) = state.presentationMode,
            presented.id != previousAlertID {
@@ -495,10 +977,23 @@ public final class IslandStore {
         _ request: ApprovalRequest,
         now: Date = Date()
     ) -> ApprovalResponse? {
+        let prevQueue = state.approvalQueue
+        let prevRetained = state.retainedApprovals
+        let prevNotices = state.extensionNotices
+
         if let autoResponse = state.enqueueApproval(request, now: now) {
-            dispatchApprovalDecision(autoResponse)
+            dispatchApprovalDecisions([autoResponse])
             return autoResponse
         }
+
+        if state.approvalQueue.contains(where: { $0.id == request.id }),
+           approvalWallClockDeadlines[request.id] == nil {
+            let remaining = max(0, request.expiresAt.timeIntervalSince(now))
+            approvalWallClockDeadlines[request.id] = Date().addingTimeInterval(remaining)
+        }
+
+        syncExpirationSweepTask()
+        persistIfChanged(prevQueue: prevQueue, prevRetained: prevRetained, prevNotices: prevNotices, now: now)
 
         if case .alertPeek(let active) = state.presentationMode, active.id == request.id {
             cancelExtensionAlertTask()
@@ -512,7 +1007,11 @@ public final class IslandStore {
     public func advanceAlertPeekToApproval(requestID: String) -> Bool {
         alertPeekTask?.cancel()
         alertPeekTask = nil
-        return state.advanceAlertPeekToApproval(requestID: requestID)
+        let advanced = state.advanceAlertPeekToApproval(requestID: requestID)
+        if advanced {
+            syncApprovalAutoParkTimer(restartForSameRequest: true)
+        }
+        return advanced
     }
 
     @discardableResult
@@ -521,7 +1020,99 @@ public final class IslandStore {
         alertPeekTask = nil
         cancelExtensionAlertTask()
         isExtensionAlertHovered = false
-        return state.openApproval(id: requestID)
+        let opened = state.openApproval(id: requestID)
+        if opened {
+            syncApprovalAutoParkTimer(restartForSameRequest: true)
+        }
+        return opened
+    }
+
+    @discardableResult
+    public func selectNextApproval() -> ApprovalRequest? {
+        alertPeekTask?.cancel()
+        alertPeekTask = nil
+        cancelExtensionAlertTask()
+        isExtensionAlertHovered = false
+        let target = state.selectNextApproval()
+        if target != nil {
+            syncApprovalAutoParkTimer(restartForSameRequest: true)
+        }
+        return target
+    }
+
+    @discardableResult
+    public func selectPreviousApproval() -> ApprovalRequest? {
+        alertPeekTask?.cancel()
+        alertPeekTask = nil
+        cancelExtensionAlertTask()
+        isExtensionAlertHovered = false
+        let target = state.selectPreviousApproval()
+        if target != nil {
+            syncApprovalAutoParkTimer(restartForSameRequest: true)
+        }
+        return target
+    }
+
+    public func deferCurrentApproval(markAway: Bool = false) {
+        alertPeekTask?.cancel()
+        alertPeekTask = nil
+        cancelApprovalAutoParkTask()
+        isApprovalCardHovered = false
+        state.deferCurrentApproval(markAway: markAway)
+    }
+
+    public func openApprovalQueueOverview() {
+        alertPeekTask?.cancel()
+        alertPeekTask = nil
+        cancelApprovalAutoParkTask()
+        isApprovalCardHovered = false
+        cancelExtensionAlertTask()
+        isExtensionAlertHovered = false
+        state.openApprovalQueueOverview()
+    }
+
+    @discardableResult
+    public func resumePendingApprovals() -> Bool {
+        alertPeekTask?.cancel()
+        alertPeekTask = nil
+        cancelExtensionAlertTask()
+        isExtensionAlertHovered = false
+        let resumed = state.resumePendingApprovals()
+        syncApprovalAutoParkTimer(restartForSameRequest: true)
+        return resumed
+    }
+
+    @discardableResult
+    public func resolveCurrentApprovalCascade(
+        decision: ApprovalDecisionKind,
+        reason: String? = nil,
+        now: Date = Date()
+    ) -> [ApprovalResponse] {
+        let prevQueue = state.approvalQueue
+        let prevRetained = state.retainedApprovals
+        let prevNotices = state.extensionNotices
+
+        alertPeekTask?.cancel()
+        alertPeekTask = nil
+        cancelApprovalAutoParkTask()
+        isApprovalCardHovered = false
+
+        let responses = state.resolveCurrentApprovalCascade(
+            decision: decision,
+            reason: reason,
+            now: now
+        )
+        guard !responses.isEmpty else {
+            return []
+        }
+
+        pruneApprovalDeadlines()
+        syncExpirationSweepTask()
+        persistIfChanged(prevQueue: prevQueue, prevRetained: prevRetained, prevNotices: prevNotices, now: now)
+
+        dispatchApprovalDecisions(responses)
+        scheduleConfirmationCompletion()
+        return responses
     }
 
     @discardableResult
@@ -530,30 +1121,215 @@ public final class IslandStore {
         reason: String? = nil,
         now: Date = Date()
     ) -> ApprovalResponse? {
+        resolveCurrentApprovalCascade(decision: decision, reason: reason, now: now).first
+    }
+
+    @discardableResult
+    public func resolveAllPendingApprovals(
+        decision: ApprovalDecisionKind,
+        reason: String? = nil,
+        now: Date = Date()
+    ) -> [ApprovalResponse] {
+        let prevQueue = state.approvalQueue
+        let prevRetained = state.retainedApprovals
+        let prevNotices = state.extensionNotices
+
         alertPeekTask?.cancel()
         alertPeekTask = nil
+        cancelApprovalAutoParkTask()
+        isApprovalCardHovered = false
 
-        guard let response = state.resolveCurrentApproval(
+        let responses = state.resolveAllPendingApprovals(
             decision: decision,
             reason: reason,
             now: now
-        ) else {
+        )
+        guard !responses.isEmpty else {
+            return []
+        }
+
+        pruneApprovalDeadlines()
+        syncExpirationSweepTask()
+        persistIfChanged(prevQueue: prevQueue, prevRetained: prevRetained, prevNotices: prevNotices, now: now)
+
+        dispatchApprovalDecisions(responses)
+        scheduleConfirmationCompletion()
+        return responses
+    }
+
+    @discardableResult
+    public func retainApproval(
+        id: String,
+        reason: RetainedApprovalReason,
+        now: Date = Date()
+    ) -> RetainedApprovalTask? {
+        let prevQueue = state.approvalQueue
+        let prevRetained = state.retainedApprovals
+        let prevNotices = state.extensionNotices
+
+        let retained = state.retainApproval(id: id, reason: reason, now: now)
+        guard retained != nil else { return nil }
+
+        pruneApprovalDeadlines()
+        syncExpirationSweepTask()
+        syncApprovalAutoParkTimer()
+        if case .approval = state.presentationMode {
+            // keep hover state only if still showing the same card
+        } else {
+            isApprovalCardHovered = false
+        }
+        persistIfChanged(prevQueue: prevQueue, prevRetained: prevRetained, prevNotices: prevNotices, now: now)
+        return retained
+    }
+
+    @discardableResult
+    public func expireStaleApprovals(now: Date = Date()) -> [RetainedApprovalTask] {
+        let prevQueue = state.approvalQueue
+        let prevRetained = state.retainedApprovals
+        let prevNotices = state.extensionNotices
+
+        let retained = state.expireStaleApprovals(now: now)
+        guard !retained.isEmpty else { return [] }
+
+        pruneApprovalDeadlines()
+        syncExpirationSweepTask()
+        syncApprovalAutoParkTimer()
+        if case .approval = state.presentationMode {
+            // still showing a live approval
+        } else {
+            isApprovalCardHovered = false
+        }
+        persistIfChanged(prevQueue: prevQueue, prevRetained: prevRetained, prevNotices: prevNotices, now: now)
+        return retained
+    }
+
+    @discardableResult
+    public func handleApprovalDisconnected(
+        ids: [String],
+        now: Date = Date()
+    ) -> [RetainedApprovalTask] {
+        var retained: [RetainedApprovalTask] = []
+        for id in ids {
+            guard let request = state.approvalQueue.first(where: { $0.id == id }) else {
+                continue
+            }
+            let reason: RetainedApprovalReason = request.isExpired(at: now.addingTimeInterval(2))
+                ? .timedOut
+                : .clientDisconnected
+            if let task = retainApproval(id: id, reason: reason, now: now) {
+                retained.append(task)
+            }
+        }
+        return retained
+    }
+
+    @discardableResult
+    public func preApproveSimilarForRetained(
+        id: String,
+        now: Date = Date()
+    ) -> (rule: SimilarApprovalRule, cascadedLiveResponses: [ApprovalResponse])? {
+        let prevQueue = state.approvalQueue
+        let prevRetained = state.retainedApprovals
+        let prevNotices = state.extensionNotices
+
+        guard let result = state.preApproveSimilarForRetained(id: id, now: now) else {
             return nil
         }
 
-        dispatchApprovalDecision(response)
-        scheduleConfirmationCompletion()
-        return response
+        pruneApprovalDeadlines()
+        syncExpirationSweepTask()
+        syncApprovalAutoParkTimer()
+        if case .approval = state.presentationMode {
+            // still showing a live approval
+        } else {
+            isApprovalCardHovered = false
+        }
+        persistIfChanged(prevQueue: prevQueue, prevRetained: prevRetained, prevNotices: prevNotices, now: now)
+
+        dispatchApprovalDecisions(result.cascadedLiveResponses)
+        return result
+    }
+
+    public func dismissRetainedApproval(id: String) {
+        let prevQueue = state.approvalQueue
+        let prevRetained = state.retainedApprovals
+        let prevNotices = state.extensionNotices
+
+        state.dismissRetainedApproval(id: id)
+        persistIfChanged(prevQueue: prevQueue, prevRetained: prevRetained, prevNotices: prevNotices)
+    }
+
+    public func clearRetainedApprovals() {
+        let prevQueue = state.approvalQueue
+        let prevRetained = state.retainedApprovals
+        let prevNotices = state.extensionNotices
+
+        state.clearRetainedApprovals()
+        persistIfChanged(prevQueue: prevQueue, prevRetained: prevRetained, prevNotices: prevNotices)
+    }
+
+    public func markUserAway() {
+        alertPeekTask?.cancel()
+        alertPeekTask = nil
+        cancelApprovalAutoParkTask()
+        isApprovalCardHovered = false
+        state.markUserAway()
+    }
+
+    @discardableResult
+    public func handleUserReturned(now: Date = Date()) -> ReturnResumeOutcome {
+        let prevQueue = state.approvalQueue
+        let prevRetained = state.retainedApprovals
+        let prevNotices = state.extensionNotices
+
+        let outcome = state.handleUserReturned(now: now)
+        pruneApprovalDeadlines()
+        syncExpirationSweepTask()
+        syncApprovalAutoParkTimer(restartForSameRequest: true)
+        persistIfChanged(prevQueue: prevQueue, prevRetained: prevRetained, prevNotices: prevNotices, now: now)
+
+        if outcome != .none {
+            onApprovalsResumed?(outcome)
+        }
+        return outcome
+    }
+
+    public func setApprovalCardHovered(_ hovered: Bool) {
+        isApprovalCardHovered = hovered
+        syncApprovalAutoParkTimer(restartForSameRequest: !hovered)
+    }
+
+    public func makePersistedSnapshot(now: Date = Date()) -> PersistedPendingTasksSnapshot {
+        state.makePersistedSnapshot(now: now)
+    }
+
+    public func restorePersistedSnapshot(
+        _ snapshot: PersistedPendingTasksSnapshot,
+        now: Date = Date()
+    ) {
+        let prevQueue = state.approvalQueue
+        let prevRetained = state.retainedApprovals
+        let prevNotices = state.extensionNotices
+
+        state.restorePersistedSnapshot(snapshot, now: now)
+        persistIfChanged(prevQueue: prevQueue, prevRetained: prevRetained, prevNotices: prevNotices, now: now)
     }
 
     public func finishConfirmation() {
         confirmationTask?.cancel()
         confirmationTask = nil
         state.finishConfirmation()
+        syncApprovalAutoParkTimer(restartForSameRequest: true)
     }
 
     public func pushExtensionNotice(_ notice: ExtensionNotice) {
+        let prevQueue = state.approvalQueue
+        let prevRetained = state.retainedApprovals
+        let prevNotices = state.extensionNotices
+
         let didPresent = state.pushExtensionNotice(notice)
+        persistIfChanged(prevQueue: prevQueue, prevRetained: prevRetained, prevNotices: prevNotices)
+
         if didPresent {
             handleNewExtensionAlertPresented(notice)
         }
@@ -582,9 +1358,14 @@ public final class IslandStore {
         if wasShowingTarget {
             isExtensionAlertHovered = false
         }
+        syncApprovalAutoParkTimer()
     }
 
     public func dismissExtensionNotice(id: String) {
+        let prevQueue = state.approvalQueue
+        let prevRetained = state.retainedApprovals
+        let prevNotices = state.extensionNotices
+
         let wasShowingTarget: Bool
         if case .extensionAlert(let active) = state.presentationMode, active.id == id {
             wasShowingTarget = true
@@ -593,17 +1374,25 @@ public final class IslandStore {
             wasShowingTarget = false
         }
         state.dismissExtensionNotice(id: id)
+        persistIfChanged(prevQueue: prevQueue, prevRetained: prevRetained, prevNotices: prevNotices)
         if wasShowingTarget {
             isExtensionAlertHovered = false
         }
+        syncApprovalAutoParkTimer()
     }
 
     public func clearUnhandledNotices() {
+        let prevQueue = state.approvalQueue
+        let prevRetained = state.retainedApprovals
+        let prevNotices = state.extensionNotices
+
         if case .extensionAlert = state.presentationMode {
             cancelExtensionAlertTask()
             isExtensionAlertHovered = false
         }
         state.clearUnhandledNotices()
+        persistIfChanged(prevQueue: prevQueue, prevRetained: prevRetained, prevNotices: prevNotices)
+        syncApprovalAutoParkTimer()
     }
 
     public func toggleExpanded() {
@@ -615,6 +1404,7 @@ public final class IslandStore {
             isExtensionAlertHovered = false
         }
         state.toggleExpanded()
+        syncApprovalAutoParkTimer(restartForSameRequest: true)
     }
 
     public func selectTab(_ tab: DockTab) {
@@ -628,7 +1418,13 @@ public final class IslandStore {
         } else {
             wasExtensionAlert = false
         }
-        cancelPendingTransitions()
+        alertPeekTask?.cancel()
+        alertPeekTask = nil
+        confirmationTask?.cancel()
+        confirmationTask = nil
+        cancelExtensionAlertTask()
+        cancelApprovalAutoParkTask()
+        isApprovalCardHovered = false
         if wasExtensionAlert {
             isExtensionAlertHovered = false
         }
@@ -641,6 +1437,9 @@ public final class IslandStore {
         confirmationTask?.cancel()
         confirmationTask = nil
         cancelExtensionAlertTask()
+        cancelApprovalAutoParkTask()
+        expirationSweepTask?.cancel()
+        expirationSweepTask = nil
     }
 
     private func handleNewExtensionAlertPresented(_ notice: ExtensionNotice) {
@@ -651,6 +1450,99 @@ public final class IslandStore {
     private func cancelExtensionAlertTask() {
         extensionAlertTask?.cancel()
         extensionAlertTask = nil
+    }
+
+    private func cancelApprovalAutoParkTask() {
+        approvalAutoParkTask?.cancel()
+        approvalAutoParkTask = nil
+        approvalAutoParkRequestID = nil
+    }
+
+    private func syncApprovalAutoParkTimer(restartForSameRequest: Bool = false) {
+        guard case .approval(let active) = state.presentationMode,
+              !isApprovalCardHovered,
+              let duration = approvalAutoParkDuration else {
+            cancelApprovalAutoParkTask()
+            return
+        }
+        if !restartForSameRequest,
+           approvalAutoParkRequestID == active.id,
+           approvalAutoParkTask != nil {
+            return
+        }
+        cancelApprovalAutoParkTask()
+        approvalAutoParkRequestID = active.id
+        approvalAutoParkTask = Task { [weak self] in
+            try? await Task.sleep(for: duration)
+            guard !Task.isCancelled else { return }
+            guard let self else { return }
+            guard case .approval(let current) = self.state.presentationMode,
+                  current.id == active.id,
+                  !self.isApprovalCardHovered else {
+                return
+            }
+            self.deferCurrentApproval(markAway: true)
+        }
+    }
+
+    private func syncExpirationSweepTask() {
+        guard let interval = approvalExpirationSweepInterval,
+              !approvalWallClockDeadlines.isEmpty,
+              !state.approvalQueue.isEmpty else {
+            expirationSweepTask?.cancel()
+            expirationSweepTask = nil
+            return
+        }
+        guard expirationSweepTask == nil else { return }
+        expirationSweepTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: interval)
+                guard !Task.isCancelled, let self else { return }
+                self.sweepWallClockExpiredApprovals()
+                if self.approvalWallClockDeadlines.isEmpty || self.state.approvalQueue.isEmpty {
+                    self.expirationSweepTask = nil
+                    return
+                }
+            }
+        }
+    }
+
+    private func sweepWallClockExpiredApprovals() {
+        let wallNow = Date()
+        let expiredIDs = state.approvalQueue.compactMap { request -> String? in
+            guard let deadline = approvalWallClockDeadlines[request.id],
+                  wallNow >= deadline else {
+                return nil
+            }
+            return request.id
+        }
+        for id in expiredIDs {
+            _ = retainApproval(id: id, reason: .timedOut, now: wallNow)
+        }
+    }
+
+    private func pruneApprovalDeadlines() {
+        let liveIDs = Set(state.approvalQueue.map(\.id))
+        approvalWallClockDeadlines = approvalWallClockDeadlines.filter { liveIDs.contains($0.key) }
+    }
+
+    private func persistSnapshot(now: Date = Date()) {
+        guard let persistence else { return }
+        try? persistence.save(state.makePersistedSnapshot(now: now))
+    }
+
+    private func persistIfChanged(
+        prevQueue: [ApprovalRequest],
+        prevRetained: [RetainedApprovalTask],
+        prevNotices: [ExtensionNotice],
+        now: Date = Date()
+    ) {
+        guard persistence != nil else { return }
+        if state.approvalQueue != prevQueue
+            || state.retainedApprovals != prevRetained
+            || state.extensionNotices != prevNotices {
+            persistSnapshot(now: now)
+        }
     }
 
     private func scheduleExtensionAlertAutoDismiss(for noticeID: String) {
@@ -686,10 +1578,12 @@ public final class IslandStore {
         }
     }
 
-    private func dispatchApprovalDecision(_ response: ApprovalResponse) {
-        guard let callback = onApprovalDecision else { return }
+    private func dispatchApprovalDecisions(_ responses: [ApprovalResponse]) {
+        guard !responses.isEmpty, let callback = onApprovalDecision else { return }
         Task {
-            await callback(response)
+            for response in responses {
+                await callback(response)
+            }
         }
     }
 }

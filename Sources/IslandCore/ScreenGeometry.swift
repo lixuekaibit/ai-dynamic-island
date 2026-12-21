@@ -61,7 +61,8 @@ public enum IslandGeometryCalculator {
         for mode: IslandPresentationMode,
         runningCompanyCount: Int,
         hasPhysicalNotch: Bool,
-        hasWorkingAgent: Bool = false
+        hasWorkingAgent: Bool = false,
+        hasPendingApprovals: Bool = false
     ) -> CGSize {
         switch mode {
         case .collapsed:
@@ -70,10 +71,15 @@ public enum IslandGeometryCalculator {
                 let width: CGFloat
                 if hasWorkingAgent {
                     width = min(340, 308 + extraCompanies * 12)
+                } else if hasPendingApprovals {
+                    width = min(304, 272 + extraCompanies * 10)
                 } else {
                     width = min(260, 236 + extraCompanies * 8)
                 }
                 return CGSize(width: width, height: 34)
+            }
+            if hasPendingApprovals {
+                return CGSize(width: 248, height: 34)
             }
             return CGSize(width: 148, height: 34)
         case .alertPeek:
@@ -93,13 +99,15 @@ public enum IslandGeometryCalculator {
         for mode: IslandPresentationMode,
         runningCompanyCount: Int,
         screen: ScreenMetrics,
-        hasWorkingAgent: Bool = false
+        hasWorkingAgent: Bool = false,
+        hasPendingApprovals: Bool = false
     ) -> IslandLayoutFrame {
         var size = contentSize(
             for: mode,
             runningCompanyCount: runningCompanyCount,
             hasPhysicalNotch: screen.hasPhysicalNotch,
-            hasWorkingAgent: hasWorkingAgent
+            hasWorkingAgent: hasWorkingAgent,
+            hasPendingApprovals: hasPendingApprovals
         )
 
         let earRadius: CGFloat
@@ -130,7 +138,7 @@ public enum IslandGeometryCalculator {
 
         if screen.hasPhysicalNotch,
            case .collapsed = mode,
-           runningCompanyCount >= 1,
+           (runningCompanyCount >= 1 || hasPendingApprovals),
            screen.auxiliaryTopLeftWidth > 0,
            screen.auxiliaryTopRightWidth > 0 {
             let notchWidth = max(
@@ -138,7 +146,7 @@ public enum IslandGeometryCalculator {
                 screen.frame.width - screen.auxiliaryTopLeftWidth - screen.auxiliaryTopRightWidth
             )
             if notchWidth > 0 {
-                let padding: CGFloat = hasWorkingAgent ? 124 : 68
+                let padding: CGFloat = hasWorkingAgent ? 124 : (hasPendingApprovals ? 92 : 68)
                 size.width = max(size.width, notchWidth + padding)
             }
         }

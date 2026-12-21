@@ -360,6 +360,66 @@ public struct ApprovalRequest: Identifiable, Hashable, Codable, Sendable {
         self.createdAt = createdAt
         self.timeoutSeconds = timeoutSeconds
     }
+
+    public var expiresAt: Date {
+        createdAt.addingTimeInterval(TimeInterval(max(1, timeoutSeconds)))
+    }
+
+    public func remainingSeconds(at now: Date = Date()) -> Int {
+        max(0, Int(ceil(expiresAt.timeIntervalSince(now))))
+    }
+
+    public func isExpired(at now: Date = Date()) -> Bool {
+        now >= expiresAt
+    }
+}
+
+public enum RetainedApprovalReason: String, Hashable, Codable, Sendable {
+    case timedOut
+    case clientDisconnected
+    case appRestarted
+
+    public var localizedLabel: String {
+        switch self {
+        case .timedOut:
+            return "等待超时 · 已交回终端"
+        case .clientDisconnected:
+            return "终端连接已断开"
+        case .appRestarted:
+            return "上次退出前未处理"
+        }
+    }
+
+    public var shortBadge: String {
+        switch self {
+        case .timedOut:
+            return "超时保留"
+        case .clientDisconnected:
+            return "离线保留"
+        case .appRestarted:
+            return "重启保留"
+        }
+    }
+}
+
+public struct RetainedApprovalTask: Identifiable, Hashable, Codable, Sendable {
+    public var id: String { request.id }
+    public var request: ApprovalRequest
+    public var retainedAt: Date
+    public var reason: RetainedApprovalReason
+    public var policyPreApproved: Bool
+
+    public init(
+        request: ApprovalRequest,
+        retainedAt: Date = Date(),
+        reason: RetainedApprovalReason,
+        policyPreApproved: Bool = false
+    ) {
+        self.request = request
+        self.retainedAt = retainedAt
+        self.reason = reason
+        self.policyPreApproved = policyPreApproved
+    }
 }
 
 public enum ApprovalDecisionKind: String, Hashable, Codable, Sendable {
