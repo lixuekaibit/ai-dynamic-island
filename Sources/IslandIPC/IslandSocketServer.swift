@@ -7,6 +7,7 @@ public final class IslandSocketServer: @unchecked Sendable {
         public var onAgentUpsert: (@Sendable (AgentInstance) async -> Void)?
         public var onAgentRemove: (@Sendable (String) async -> Void)?
         public var onApprovalRequest: (@Sendable (ApprovalRequest) async -> ApprovalResponse?)?
+        public var onApprovalDisconnected: (@Sendable ([String]) async -> Void)?
         public var onExtensionNotice: (@Sendable (ExtensionNotice) async -> Void)?
         public var onClientActivity: (@Sendable (Bool) async -> Void)?
 
@@ -14,12 +15,14 @@ public final class IslandSocketServer: @unchecked Sendable {
             onAgentUpsert: (@Sendable (AgentInstance) async -> Void)? = nil,
             onAgentRemove: (@Sendable (String) async -> Void)? = nil,
             onApprovalRequest: (@Sendable (ApprovalRequest) async -> ApprovalResponse?)? = nil,
+            onApprovalDisconnected: (@Sendable ([String]) async -> Void)? = nil,
             onExtensionNotice: (@Sendable (ExtensionNotice) async -> Void)? = nil,
             onClientActivity: (@Sendable (Bool) async -> Void)? = nil
         ) {
             self.onAgentUpsert = onAgentUpsert
             self.onAgentRemove = onAgentRemove
             self.onApprovalRequest = onApprovalRequest
+            self.onApprovalDisconnected = onApprovalDisconnected
             self.onExtensionNotice = onExtensionNotice
             self.onClientActivity = onClientActivity
         }
@@ -450,16 +453,25 @@ public final class IslandSocketServer: @unchecked Sendable {
     }
 
     private func unregisterConnection(_ connection: ClientConnection) {
+        var orphanedIDs: [String] = []
         stateLock.lock()
         activeConnections.removeValue(forKey: connection.id)
         if let pendingIDs = connectionPendingIDs.removeValue(forKey: connection.id) {
             for requestID in pendingIDs {
                 if pendingApprovals[requestID]?.id == connection.id {
                     pendingApprovals.removeValue(forKey: requestID)
+                    orphanedIDs.append(requestID)
                 }
             }
         }
         stateLock.unlock()
+
+        if !orphanedIDs.isEmpty, let onApprovalDisconnected = handlers.onApprovalDisconnected {
+            let sortedIDs = orphanedIDs.sorted()
+            Task {
+                await onApprovalDisconnected(sortedIDs)
+            }
+        }
     }
 
     private func incrementActivityCount() -> Bool {

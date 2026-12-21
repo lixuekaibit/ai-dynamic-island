@@ -81,6 +81,7 @@ public final class NotchPanelController {
         panel?.resignKey()
         panel?.ignoresMouseEvents = true
         store.setExtensionAlertHovered(false)
+        store.setApprovalCardHovered(false)
         panel?.orderOut(nil)
         isVisible = false
     }
@@ -192,7 +193,8 @@ public final class NotchPanelController {
             for: store.presentationMode,
             runningCompanyCount: store.collapsedRunningCompanies.count,
             screen: displayContext.screenMetrics,
-            hasWorkingAgent: store.hasWorkingAgent
+            hasWorkingAgent: store.hasWorkingAgent,
+            hasPendingApprovals: store.hasAnyPendingOrRetainedApprovals
         )
     }
 
@@ -224,6 +226,8 @@ public final class NotchPanelController {
             _ = store.presentationMode
             _ = store.collapsedRunningCompanies.count
             _ = store.hasWorkingAgent
+            _ = store.pendingApprovalCount
+            _ = store.retainedApprovalCount
             _ = displayContext.screenMetrics
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
@@ -367,6 +371,7 @@ public final class NotchPanelController {
             panel.ignoresMouseEvents = shouldIgnore
             if shouldIgnore {
                 store.setExtensionAlertHovered(false)
+                store.setApprovalCardHovered(false)
             }
         }
     }

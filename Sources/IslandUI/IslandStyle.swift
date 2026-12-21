@@ -5,15 +5,18 @@ import SwiftUI
 @MainActor
 public struct IslandActionCallbacks {
     public var onFocusAgent: (AgentInstance) -> Void
+    public var onFocusApproval: (ApprovalRequest) -> Void
     public var onExtensionAction: (ExtensionNotice) -> Void
     public var onDismissNotice: (String) -> Void
 
     public init(
         onFocusAgent: @escaping (AgentInstance) -> Void = { _ in },
+        onFocusApproval: @escaping (ApprovalRequest) -> Void = { _ in },
         onExtensionAction: @escaping (ExtensionNotice) -> Void = { _ in },
         onDismissNotice: @escaping (String) -> Void = { _ in }
     ) {
         self.onFocusAgent = onFocusAgent
+        self.onFocusApproval = onFocusApproval
         self.onExtensionAction = onExtensionAction
         self.onDismissNotice = onDismissNotice
     }
@@ -291,6 +294,14 @@ enum IslandPalette {
         case .idle, .completed:
             return textTertiary
         }
+    }
+
+    static func formatRemainingCountdown(_ seconds: Int) -> String {
+        let clamped = max(0, seconds)
+        if clamped >= 60 {
+            return String(format: "%d:%02d", clamped / 60, clamped % 60)
+        }
+        return "\(clamped)s"
     }
 
     static func shortSessionLabel(from raw: String) -> String {

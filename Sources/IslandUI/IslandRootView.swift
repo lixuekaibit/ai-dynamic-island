@@ -53,16 +53,22 @@ public struct IslandRootView: View {
     public var body: some View {
         let mode = store.presentationMode
         let companyCount = store.collapsedRunningCompanies.count
+        let hasPendingApprovals = store.hasAnyPendingOrRetainedApprovals
+        let hasParkedLiveApprovals = store.pendingApprovalCount > 0
         let layout = IslandGeometryCalculator.layoutFrame(
             for: mode,
             runningCompanyCount: companyCount,
             screen: displayContext.screenMetrics,
-            hasWorkingAgent: store.hasWorkingAgent
+            hasWorkingAgent: store.hasWorkingAgent,
+            hasPendingApprovals: hasPendingApprovals
         )
         let earRadius = Self.earRadius(for: layout.attachmentStyle)
         let topMargin = Self.topMargin(for: layout.attachmentStyle)
         let isNotch = earRadius > 0 || Self.isNotchStyle(layout.attachmentStyle)
-        let borderColor = Self.borderColor(for: mode)
+        let borderColor = Self.borderColor(
+            for: mode,
+            hasParkedLiveApprovals: hasParkedLiveApprovals
+        )
         let showSpecular = Self.showsSpecularSheen(for: mode)
         let fillShape = IslandSilhouetteShape(
             bottomCornerRadius: layout.bottomCornerRadius,
@@ -139,21 +145,24 @@ public struct IslandRootView: View {
                     y: shadowOffsetY(for: mode)
                 )
                 .shadow(
-                    color: ambientGlowColor(for: mode),
-                    radius: ambientGlowRadius(for: mode),
+                    color: ambientGlowColor(for: mode, hasParkedLiveApprovals: hasParkedLiveApprovals),
+                    radius: ambientGlowRadius(for: mode, hasParkedLiveApprovals: hasParkedLiveApprovals),
                     x: 0,
                     y: 2
                 )
                 .overlay {
-                    if Self.usesDefaultGlassBorder(for: mode) {
+                    if Self.usesDefaultGlassBorder(for: mode, hasParkedLiveApprovals: hasParkedLiveApprovals) {
                         strokeShape
                             .stroke(
                                 IslandPalette.panelBorderGradient,
-                                lineWidth: borderLineWidth(for: mode)
+                                lineWidth: borderLineWidth(for: mode, hasParkedLiveApprovals: hasParkedLiveApprovals)
                             )
                     } else {
                         strokeShape
-                            .stroke(borderColor, lineWidth: borderLineWidth(for: mode))
+                            .stroke(
+                                borderColor,
+                                lineWidth: borderLineWidth(for: mode, hasParkedLiveApprovals: hasParkedLiveApprovals)
+                            )
                     }
                 }
                 .padding(.horizontal, isNotch ? -earRadius : 0)
@@ -182,6 +191,7 @@ public struct IslandRootView: View {
         .ignoresSafeArea()
         .animation(animation(for: mode), value: mode)
         .animation(animation(for: mode), value: layout)
+        .animation(animation(for: mode), value: hasParkedLiveApprovals)
     }
 
     @ViewBuilder
@@ -190,7 +200,10 @@ public struct IslandRootView: View {
         case .collapsed:
             CollapsedIslandView(store: store)
         case .alertPeek(let request):
-            AlertPeekIslandView(request: request) {
+            AlertPeekIslandView(
+                request: request,
+                queueCount: store.pendingApprovalCount
+            ) {
                 _ = store.advanceAlertPeekToApproval(requestID: request.id)
             }
         case .expanded(let tab):
@@ -203,7 +216,8 @@ public struct IslandRootView: View {
         case .approval(let request):
             ApprovalCardView(
                 store: store,
-                request: request
+                request: request,
+                callbacks: callbacks
             )
         case .confirmation(let banner):
             ConfirmationBannerView(banner: banner)
@@ -284,9 +298,14 @@ public struct IslandRootView: View {
         }
     }
 
-    private static func usesDefaultGlassBorder(for mode: IslandPresentationMode) -> Bool {
+    private static func usesDefaultGlassBorder(
+        for mode: IslandPresentationMode,
+        hasParkedLiveApprovals: Bool = false
+    ) -> Bool {
         switch mode {
-        case .collapsed, .expanded:
+        case .collapsed:
+            return !hasParkedLiveApprovals
+        case .expanded:
             return true
         case .extensionAlert(let notice):
             return notice.style == .info && notice.priority == .normal
@@ -319,7 +338,10 @@ public struct IslandRootView: View {
         }
     }
 
-    private func ambientGlowColor(for mode: IslandPresentationMode) -> Color {
+    private func ambientGlowColor(
+        for mode: IslandPresentationMode,
+        hasParkedLiveApprovals: Bool = false
+    ) -> Color {
         switch mode {
         case .alertPeek, .approval:
             return IslandPalette.amber.opacity(0.20)
@@ -343,24 +365,32 @@ public struct IslandRootView: View {
                 return .clear
             }
         case .collapsed:
-            return IslandPalette.panelTopRightGlowCore.opacity(0.10)
+            return hasParkedLiveApprovals
+                ? IslandPalette.amber.opacity(0.18)
+                : IslandPalette.panelTopRightGlowCore.opacity(0.10)
         case .expanded:
             return IslandPalette.panelTopRightGlowCore.opacity(0.22)
         }
     }
 
-    private func ambientGlowRadius(for mode: IslandPresentationMode) -> CGFloat {
+    private func ambientGlowRadius(
+        for mode: IslandPresentationMode,
+        hasParkedLiveApprovals: Bool = false
+    ) -> CGFloat {
         switch mode {
         case .alertPeek, .approval, .confirmation, .extensionAlert:
             return 11
         case .expanded:
             return 14
         case .collapsed:
-            return 6
+            return hasParkedLiveApprovals ? 9 : 6
         }
     }
 
-    private func borderLineWidth(for mode: IslandPresentationMode) -> CGFloat {
+    private func borderLineWidth(
+        for mode: IslandPresentationMode,
+        hasParkedLiveApprovals: Bool = false
+    ) -> CGFloat {
         switch mode {
         case .alertPeek, .approval, .confirmation:
             return 1.15
@@ -371,14 +401,23 @@ public struct IslandRootView: View {
             case .info:
                 return notice.priority != .normal ? 1.05 : 0.95
             }
-        case .collapsed, .expanded:
+        case .collapsed:
+            return hasParkedLiveApprovals ? 1.1 : 0.95
+        case .expanded:
             return 0.95
         }
     }
 
-    static func borderColor(for mode: IslandPresentationMode) -> Color {
+    static func borderColor(
+        for mode: IslandPresentationMode,
+        hasParkedLiveApprovals: Bool = false
+    ) -> Color {
         switch mode {
-        case .collapsed, .expanded:
+        case .collapsed:
+            return hasParkedLiveApprovals
+                ? IslandPalette.amberBorder
+                : IslandPalette.normalBorder
+        case .expanded:
             return IslandPalette.normalBorder
         case .alertPeek, .approval:
             return IslandPalette.amberBorder

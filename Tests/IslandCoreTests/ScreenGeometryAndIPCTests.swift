@@ -281,6 +281,127 @@ final class ScreenGeometryAndIPCTests: XCTestCase {
             IslandPaths.defaultSocketPath,
             "\(home)/Library/Application Support/AIDynamicIsland/island.sock"
         )
+        XCTAssertEqual(
+            IslandPaths.pendingTasksFilePath,
+            "\(home)/Library/Application Support/AIDynamicIsland/pending-tasks.json"
+        )
+    }
+
+    func testCollapsedGeometryWidensWhenPendingApprovalsArePresent() {
+        let external = ScreenMetrics(
+            frame: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1920, height: 1055),
+            backingScaleFactor: 2.0
+        )
+
+        // Zero running companies widens to 248pt when pending approvals exist
+        XCTAssertEqual(
+            IslandGeometryCalculator.contentSize(
+                for: .collapsed,
+                runningCompanyCount: 0,
+                hasPhysicalNotch: false,
+                hasWorkingAgent: false,
+                hasPendingApprovals: true
+            ),
+            CGSize(width: 248, height: 34)
+        )
+        XCTAssertEqual(
+            IslandGeometryCalculator.layoutFrame(
+                for: .collapsed,
+                runningCompanyCount: 0,
+                screen: external,
+                hasWorkingAgent: false,
+                hasPendingApprovals: true
+            ).contentSize.width,
+            248
+        )
+
+        // 1+ running companies without working agent uses 272 + extra * 10 capped at 304
+        XCTAssertEqual(
+            IslandGeometryCalculator.contentSize(
+                for: .collapsed,
+                runningCompanyCount: 1,
+                hasPhysicalNotch: false,
+                hasWorkingAgent: false,
+                hasPendingApprovals: true
+            ),
+            CGSize(width: 272, height: 34)
+        )
+        XCTAssertEqual(
+            IslandGeometryCalculator.contentSize(
+                for: .collapsed,
+                runningCompanyCount: 2,
+                hasPhysicalNotch: false,
+                hasWorkingAgent: false,
+                hasPendingApprovals: true
+            ),
+            CGSize(width: 282, height: 34)
+        )
+        XCTAssertEqual(
+            IslandGeometryCalculator.contentSize(
+                for: .collapsed,
+                runningCompanyCount: 5,
+                hasPhysicalNotch: false,
+                hasWorkingAgent: false,
+                hasPendingApprovals: true
+            ),
+            CGSize(width: 302, height: 34)
+        )
+
+        // Working agent still takes precedence over pending approval width
+        XCTAssertEqual(
+            IslandGeometryCalculator.contentSize(
+                for: .collapsed,
+                runningCompanyCount: 1,
+                hasPhysicalNotch: false,
+                hasWorkingAgent: true,
+                hasPendingApprovals: true
+            ),
+            CGSize(width: 308, height: 34)
+        )
+
+        // Physical notch is 1512 - 650 - 650 = 212pt
+        let notchScreen = ScreenMetrics(
+            frame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            visibleFrame: CGRect(x: 0, y: 60, width: 1512, height: 888),
+            safeAreaTop: 32,
+            auxiliaryTopLeftWidth: 650,
+            auxiliaryTopRightWidth: 650,
+            backingScaleFactor: 2.0
+        )
+        // 0 companies + pending approvals -> 212 + 92 = 304pt
+        XCTAssertEqual(
+            IslandGeometryCalculator.layoutFrame(
+                for: .collapsed,
+                runningCompanyCount: 0,
+                screen: notchScreen,
+                hasWorkingAgent: false,
+                hasPendingApprovals: true
+            ).contentSize.width,
+            304
+        )
+        // 2 companies + pending approvals (idle) -> max(282, 212 + 92) = 304pt
+        XCTAssertEqual(
+            IslandGeometryCalculator.layoutFrame(
+                for: .collapsed,
+                runningCompanyCount: 2,
+                screen: notchScreen,
+                hasWorkingAgent: false,
+                hasPendingApprovals: true
+            ).contentSize.width,
+            304
+        )
+        // 2 companies + working + pending approvals -> max(320, 212 + 124) = 336pt
+        XCTAssertEqual(
+            IslandGeometryCalculator.layoutFrame(
+                for: .collapsed,
+                runningCompanyCount: 2,
+                screen: notchScreen,
+                hasWorkingAgent: true,
+                hasPendingApprovals: true
+            ).contentSize.width,
+            336
+        )
     }
 
     func testActiveScreenHitRectDoesNotBlockWindowsBelowCollapsedIsland() {

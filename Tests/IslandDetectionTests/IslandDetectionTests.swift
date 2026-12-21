@@ -578,4 +578,158 @@ final class IslandDetectionTests: XCTestCase {
         monitor.stop()
         XCTAssertFalse(monitor.isRunning)
     }
+
+    @MainActor
+    func testUserPresenceMonitorLockSleepWakeUnlockAndStopCleanup() {
+        let workspaceCenter = NotificationCenter()
+        let distributedCenter = NotificationCenter()
+        let monitor = UserPresenceMonitor(
+            workspaceNotificationCenter: workspaceCenter,
+            distributedNotificationCenter: distributedCenter
+        )
+
+        var awayCount = 0
+        var returnedCount = 0
+        monitor.onUserAway = { awayCount += 1 }
+        monitor.onUserReturned = { returnedCount += 1 }
+
+        monitor.start()
+        XCTAssertTrue(monitor.isRunning)
+        XCTAssertFalse(monitor.isUserAway)
+
+        // Lock -> duplicate lock -> unlock -> duplicate unlock
+        distributedCenter.post(name: UserPresenceMonitor.screenLockedNotification, object: nil)
+        XCTAssertTrue(monitor.isUserAway)
+        XCTAssertEqual(awayCount, 1)
+        XCTAssertEqual(returnedCount, 0)
+
+        distributedCenter.post(name: UserPresenceMonitor.screenLockedNotification, object: nil)
+        XCTAssertEqual(awayCount, 1)
+
+        distributedCenter.post(name: UserPresenceMonitor.screenUnlockedNotification, object: nil)
+        XCTAssertFalse(monitor.isUserAway)
+        XCTAssertEqual(awayCount, 1)
+        XCTAssertEqual(returnedCount, 1)
+
+        distributedCenter.post(name: UserPresenceMonitor.screenUnlockedNotification, object: nil)
+        XCTAssertEqual(returnedCount, 1)
+
+        // Screen sleep -> wake
+        workspaceCenter.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        XCTAssertTrue(monitor.isUserAway)
+        XCTAssertEqual(awayCount, 2)
+
+        workspaceCenter.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        XCTAssertFalse(monitor.isUserAway)
+        XCTAssertEqual(returnedCount, 2)
+
+        // Combined lock + system sleep -> wake stays away -> unlock fires returned once
+        distributedCenter.post(name: UserPresenceMonitor.screenLockedNotification, object: nil)
+        XCTAssertTrue(monitor.isUserAway)
+        XCTAssertEqual(awayCount, 3)
+
+        workspaceCenter.post(name: NSWorkspace.willSleepNotification, object: nil)
+        XCTAssertTrue(monitor.isUserAway)
+        XCTAssertEqual(awayCount, 3)
+
+        workspaceCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        XCTAssertTrue(monitor.isUserAway)
+        XCTAssertEqual(returnedCount, 2)
+
+        workspaceCenter.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        XCTAssertTrue(monitor.isUserAway)
+        XCTAssertEqual(returnedCount, 2)
+
+        distributedCenter.post(name: UserPresenceMonitor.screenUnlockedNotification, object: nil)
+        XCTAssertFalse(monitor.isUserAway)
+        XCTAssertEqual(returnedCount, 3)
+
+        // Stop removes observers so subsequent events are ignored
+        monitor.stop()
+        XCTAssertFalse(monitor.isRunning)
+
+        distributedCenter.post(name: UserPresenceMonitor.screenLockedNotification, object: nil)
+        workspaceCenter.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        workspaceCenter.post(name: NSWorkspace.willSleepNotification, object: nil)
+        workspaceCenter.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        workspaceCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        distributedCenter.post(name: UserPresenceMonitor.screenUnlockedNotification, object: nil)
+        XCTAssertFalse(monitor.isUserAway)
+        XCTAssertEqual(awayCount, 3)
+        XCTAssertEqual(returnedCount, 3)
+    }
+
+    func testAgyHookConfigCustomTimeoutClampingAndCurrentLookup() throws {
+        let dir = try makeTempDirectory()
+        let configURL = dir.appendingPathComponent("hooks.json")
+        let manager = AgyHookConfigManager(configURL: configURL)
+        let bridgePath = "/usr/local/bin/aidi-hook-bridge"
+
+        XCTAssertNil(manager.currentApprovalTimeoutSeconds())
+
+        _ = try manager.install(hookBridgePath: bridgePath, approvalTimeoutSeconds: 300)
+        XCTAssertEqual(manager.currentApprovalTimeoutSeconds(), 300)
+
+        let data = try Data(contentsOf: configURL)
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let entry = try XCTUnwrap(root["ai-dynamic-island"] as? [String: Any])
+        let preToolUse = try XCTUnwrap(entry["PreToolUse"] as? [[String: Any]])
+        let preHooks = try XCTUnwrap(preToolUse[0]["hooks"] as? [[String: Any]])
+        XCTAssertEqual(preHooks[0]["command"] as? String, "'\(bridgePath)' agy-hook --event PreToolUse --timeout 300")
+        XCTAssertEqual(preHooks[0]["timeout"] as? Int, 305)
+
+        let clampedLowJSON = try manager.previewMergedJSON(hookBridgePath: bridgePath, approvalTimeoutSeconds: 10)
+        let clampedLowRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(clampedLowJSON.utf8)) as? [String: Any])
+        let lowEntry = try XCTUnwrap(clampedLowRoot["ai-dynamic-island"] as? [String: Any])
+        let lowPre = try XCTUnwrap(lowEntry["PreToolUse"] as? [[String: Any]])
+        let lowHooks = try XCTUnwrap(lowPre[0]["hooks"] as? [[String: Any]])
+        XCTAssertEqual(lowHooks[0]["command"] as? String, "'\(bridgePath)' agy-hook --event PreToolUse --timeout 30")
+        XCTAssertEqual(lowHooks[0]["timeout"] as? Int, 35)
+
+        let clampedHighJSON = try manager.previewMergedJSON(hookBridgePath: bridgePath, approvalTimeoutSeconds: 5000)
+        let clampedHighRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(clampedHighJSON.utf8)) as? [String: Any])
+        let highEntry = try XCTUnwrap(clampedHighRoot["ai-dynamic-island"] as? [String: Any])
+        let highPre = try XCTUnwrap(highEntry["PreToolUse"] as? [[String: Any]])
+        let highHooks = try XCTUnwrap(highPre[0]["hooks"] as? [[String: Any]])
+        XCTAssertEqual(highHooks[0]["command"] as? String, "'\(bridgePath)' agy-hook --event PreToolUse --timeout 1800")
+        XCTAssertEqual(highHooks[0]["timeout"] as? Int, 1805)
+
+        // Fallback to hook timeout - 5 when --timeout flag is absent
+        let fallbackJSON = """
+        {
+          "ai-dynamic-island": {
+            "enabled": true,
+            "PreToolUse": [
+              {
+                "matcher": "run_command",
+                "hooks": [
+                  { "type": "command", "command": "'\(bridgePath)' agy-hook --event PreToolUse", "timeout": 245 }
+                ]
+              }
+            ]
+          }
+        }
+        """
+        try fallbackJSON.write(to: configURL, atomically: true, encoding: .utf8)
+        XCTAssertEqual(manager.currentApprovalTimeoutSeconds(), 240)
+
+        // Disabled entry counts as not installed
+        let disabledJSON = """
+        {
+          "ai-dynamic-island": {
+            "enabled": false,
+            "PreToolUse": [
+              {
+                "matcher": "run_command",
+                "hooks": [
+                  { "type": "command", "command": "'\(bridgePath)' agy-hook --event PreToolUse --timeout 300", "timeout": 305 }
+                ]
+              }
+            ]
+          }
+        }
+        """
+        try disabledJSON.write(to: configURL, atomically: true, encoding: .utf8)
+        XCTAssertNil(manager.currentApprovalTimeoutSeconds())
+    }
 }

@@ -13,21 +13,29 @@ public final class AppCoordinator: NSObject {
     private let focusActivator: WindowFocusActivator
     private let hookConfigManager: AgyHookConfigManager
     private let panelController: NotchPanelController
+    private let presenceMonitor: UserPresenceMonitor
+    private let persistence: PendingTasksPersistence
 
     private var statusItem: NSStatusItem?
     private var demoAgentsLoaded = false
     private var demoAgentIDs: [String] = []
     private var demoWorkingTask: Task<Void, Never>?
+    private var demoAwayReturnTask: Task<Void, Never>?
     private var completionSoundEnabled: Bool = true
+    private var configuredApprovalTimeoutSeconds: Int = 300
     private var activeSounds: [ObjectIdentifier: NSSound] = [:]
     private let launchInDemoMode: Bool
 
     public init(
         socketPath: String = IslandPaths.defaultSocketPath,
-        launchInDemoMode: Bool = false
+        launchInDemoMode: Bool = false,
+        persistence: PendingTasksPersistence? = PendingTasksPersistence()
     ) {
-        self.store = IslandStore()
+        let resolvedPersistence = persistence ?? PendingTasksPersistence()
+        self.persistence = resolvedPersistence
+        self.store = IslandStore(persistence: resolvedPersistence)
         self.monitor = RunningMacAIMonitor()
+        self.presenceMonitor = UserPresenceMonitor()
         self.focusActivator = WindowFocusActivator()
         self.hookConfigManager = AgyHookConfigManager()
         self.launchInDemoMode = launchInDemoMode
@@ -47,6 +55,11 @@ public final class AppCoordinator: NSObject {
             onApprovalRequest: { request in
                 await MainActor.run {
                     storeRef.enqueueApproval(request)
+                }
+            },
+            onApprovalDisconnected: { requestIDs in
+                await MainActor.run {
+                    _ = storeRef.handleApprovalDisconnected(ids: requestIDs)
                 }
             },
             onExtensionNotice: { notice in
@@ -70,6 +83,24 @@ public final class AppCoordinator: NSObject {
         let callbacks = IslandActionCallbacks(
             onFocusAgent: { agent in
                 _ = activator.focus(agent: agent)
+            },
+            onFocusApproval: { request in
+                if let agent = storeRef.allAgents[request.agentID] {
+                    _ = activator.focus(agent: agent)
+                } else {
+                    let fallbackAgent = AgentInstance(
+                        id: request.agentID,
+                        name: request.agentName,
+                        company: request.company,
+                        source: .agyCLI,
+                        status: .active,
+                        subtitle: request.commandPreview,
+                        workspacePath: request.workingDirectory,
+                        isDeepIntegrated: true,
+                        quickActionLabel: "聚焦终端"
+                    )
+                    _ = activator.focus(agent: fallbackAgent)
+                }
             },
             onExtensionAction: { notice in
                 storeRef.dismissExtensionNotice(id: notice.id)
@@ -119,10 +150,19 @@ public final class AppCoordinator: NSObject {
         self.store.onExtensionAlertPresented = { [weak self] notice in
             self?.playNotificationSound(for: notice)
         }
+        self.store.onApprovalsResumed = { [weak self] outcome in
+            guard outcome != .none else { return }
+            self?.playSystemSound(named: "Ping", volume: 0.42)
+        }
     }
 
     public func start() {
         store.isAgyHookInstalled = hookConfigManager.isInstalled()
+        configuredApprovalTimeoutSeconds = hookConfigManager.currentApprovalTimeoutSeconds() ?? 300
+
+        if let snapshot = persistence.load() {
+            store.restorePersistedSnapshot(snapshot)
+        }
 
         do {
             try socketServer.start()
@@ -131,6 +171,14 @@ public final class AppCoordinator: NSObject {
             store.isAgySocketConnected = false
             fputs("AIDynamicIsland: failed to start Unix socket server: \(error)\n", stderr)
         }
+
+        presenceMonitor.onUserAway = { [weak self] in
+            self?.store.markUserAway()
+        }
+        presenceMonitor.onUserReturned = { [weak self] in
+            _ = self?.store.handleUserReturned()
+        }
+        presenceMonitor.start()
 
         monitor.onDesktopAgentsChanged = { [weak self] desktopAgents in
             self?.store.replaceDetectedAgents(fromSource: .macApp, agents: desktopAgents)
@@ -155,6 +203,9 @@ public final class AppCoordinator: NSObject {
     public func stop() {
         demoWorkingTask?.cancel()
         demoWorkingTask = nil
+        demoAwayReturnTask?.cancel()
+        demoAwayReturnTask = nil
+        presenceMonitor.stop()
         monitor.stop()
         socketServer.stop()
         panelController.hide()
@@ -223,6 +274,24 @@ public final class AppCoordinator: NSObject {
         runningHeader.isEnabled = false
         menu.addItem(runningHeader)
 
+        if store.pendingApprovalCount > 0 || store.retainedApprovalCount > 0 {
+            let approvalStatusHeader = NSMenuItem(
+                title: "待审批：\(store.pendingApprovalCount) · 离开保留：\(store.retainedApprovalCount)",
+                action: nil,
+                keyEquivalent: ""
+            )
+            approvalStatusHeader.isEnabled = false
+            menu.addItem(approvalStatusHeader)
+
+            let resumeItem = NSMenuItem(
+                title: "立即处理待审批 / 离开保留",
+                action: #selector(handleResumePendingApprovals),
+                keyEquivalent: ""
+            )
+            resumeItem.target = self
+            menu.addItem(resumeItem)
+        }
+
         menu.addItem(.separator())
 
         let toggleItem = NSMenuItem(
@@ -251,6 +320,22 @@ public final class AppCoordinator: NSObject {
         )
         demoApprovalItem.target = self
         menu.addItem(demoApprovalItem)
+
+        let demoMultiApprovalItem = NSMenuItem(
+            title: "演示：触发多条并发审批 (3 项)",
+            action: #selector(handleTriggerDemoMultiApproval),
+            keyEquivalent: ""
+        )
+        demoMultiApprovalItem.target = self
+        menu.addItem(demoMultiApprovalItem)
+
+        let demoAwayReturnItem = NSMenuItem(
+            title: "演示：模拟离开超时与回来继续处理",
+            action: #selector(handleTriggerDemoAwayReturn),
+            keyEquivalent: ""
+        )
+        demoAwayReturnItem.target = self
+        menu.addItem(demoAwayReturnItem)
 
         let demoCompletionItem = NSMenuItem(
             title: "演示：触发 Agent 完成提醒",
@@ -309,6 +394,37 @@ public final class AppCoordinator: NSObject {
         displaySubmenuItem.submenu = displayMenu
         menu.addItem(displaySubmenuItem)
 
+        let timeoutMenu = NSMenu()
+        let timeoutOptions: [(Int, String)] = [
+            (120, "2 分钟"),
+            (300, "5 分钟"),
+            (600, "10 分钟")
+        ]
+        if !timeoutOptions.contains(where: { $0.0 == configuredApprovalTimeoutSeconds }) {
+            let currentItem = NSMenuItem(
+                title: "当前配置：\(Self.formatApprovalTimeout(configuredApprovalTimeoutSeconds))",
+                action: nil,
+                keyEquivalent: ""
+            )
+            currentItem.isEnabled = false
+            timeoutMenu.addItem(currentItem)
+            timeoutMenu.addItem(.separator())
+        }
+        for (seconds, title) in timeoutOptions {
+            let timeoutItem = NSMenuItem(
+                title: title,
+                action: #selector(handleSelectApprovalTimeout(_:)),
+                keyEquivalent: ""
+            )
+            timeoutItem.target = self
+            timeoutItem.tag = seconds
+            timeoutItem.state = configuredApprovalTimeoutSeconds == seconds ? .on : .off
+            timeoutMenu.addItem(timeoutItem)
+        }
+        let timeoutSubmenuItem = NSMenuItem(title: "审批等待时长", action: nil, keyEquivalent: "")
+        timeoutSubmenuItem.submenu = timeoutMenu
+        menu.addItem(timeoutSubmenuItem)
+
         let soundToggleItem = NSMenuItem(
             title: "完成提醒提示音",
             action: #selector(handleToggleCompletionSound),
@@ -348,12 +464,24 @@ public final class AppCoordinator: NSObject {
         store.toggleExpanded()
     }
 
+    @objc private func handleResumePendingApprovals() {
+        _ = store.resumePendingApprovals()
+    }
+
     @objc private func handleRefreshNow() {
         monitor.refreshNow()
     }
 
     @objc private func handleTriggerDemoApproval() {
         triggerDemoApproval()
+    }
+
+    @objc private func handleTriggerDemoMultiApproval() {
+        triggerDemoMultiApproval()
+    }
+
+    @objc private func handleTriggerDemoAwayReturn() {
+        triggerDemoAwayReturn()
     }
 
     @objc private func handleTriggerDemoCompletion() {
@@ -400,6 +528,26 @@ public final class AppCoordinator: NSObject {
         panelController.setDisplayMode(mode)
     }
 
+    @objc private func handleSelectApprovalTimeout(_ sender: NSMenuItem) {
+        let seconds = sender.tag
+        guard seconds > 0 else { return }
+        configuredApprovalTimeoutSeconds = seconds
+
+        if hookConfigManager.isInstalled() {
+            do {
+                _ = try hookConfigManager.install(
+                    hookBridgePath: resolveHookBridgePath(),
+                    approvalTimeoutSeconds: seconds
+                )
+            } catch {
+                showAlert(
+                    title: "更新审批等待时长失败",
+                    message: error.localizedDescription
+                )
+            }
+        }
+    }
+
     @objc private func handleToggleAgyHooks() {
         if hookConfigManager.isInstalled() {
             do {
@@ -416,21 +564,25 @@ public final class AppCoordinator: NSObject {
         }
 
         let bridgePath = resolveHookBridgePath()
+        let timeoutLabel = Self.formatApprovalTimeout(configuredApprovalTimeoutSeconds)
         let alert = NSAlert()
         alert.messageText = "安装 agy CLI 深度审批钩子？"
-        alert.informativeText = "将把 ai-dynamic-island 写入 \(hookConfigManager.configURL.path)，原文件会自动备份为 .bak。\n\n桥接程序：\(bridgePath)"
+        alert.informativeText = "将把 ai-dynamic-island 写入 \(hookConfigManager.configURL.path)，原文件会自动备份为 .bak。\n\n审批等待时长：\(timeoutLabel)（\(configuredApprovalTimeoutSeconds) 秒）\n桥接程序：\(bridgePath)"
         alert.addButton(withTitle: "确认安装")
         alert.addButton(withTitle: "取消")
 
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertFirstButtonReturn {
             do {
-                let backup = try hookConfigManager.install(hookBridgePath: bridgePath)
+                let backup = try hookConfigManager.install(
+                    hookBridgePath: bridgePath,
+                    approvalTimeoutSeconds: configuredApprovalTimeoutSeconds
+                )
                 store.isAgyHookInstalled = true
                 let backupNote = backup.map { "\n已备份原配置：\($0.lastPathComponent)" } ?? ""
                 showAlert(
                     title: "安装完成",
-                    message: "下次 agy CLI 运行工具审批时将自动唤醒灵动岛。\(backupNote)"
+                    message: "下次 agy CLI 运行工具审批时将自动唤醒灵动岛（等待时长：\(timeoutLabel)）。\(backupNote)"
                 )
             } catch {
                 showAlert(title: "安装失败", message: error.localizedDescription)
@@ -459,6 +611,107 @@ public final class AppCoordinator: NSObject {
             timeoutSeconds: 115
         )
         _ = store.enqueueApproval(request)
+    }
+
+    public func triggerDemoMultiApproval() {
+        let suffix = String(UUID().uuidString.prefix(6))
+        let workspacePath = FileManager.default.currentDirectoryPath
+        let timeout = configuredApprovalTimeoutSeconds
+
+        let requests = [
+            ApprovalRequest(
+                id: "demo-multi-1-\(suffix)",
+                agentID: "agy:demo-a",
+                agentName: "agy CLI · A",
+                company: .google,
+                conversationID: "feat/approval-queue",
+                toolName: "run_command",
+                commandPreview: "git push origin feat/approval-queue",
+                workingDirectory: workspacePath,
+                reason: "并发审批 #1 · 点击同类放行将同步放行 #2",
+                riskLevel: .externalPush,
+                timeoutSeconds: timeout
+            ),
+            ApprovalRequest(
+                id: "demo-multi-2-\(suffix)",
+                agentID: "agy:demo-b",
+                agentName: "agy CLI · B",
+                company: .google,
+                conversationID: "feat/away-retention",
+                toolName: "run_command",
+                commandPreview: "git push origin feat/away-retention",
+                workingDirectory: workspacePath,
+                reason: "并发审批 #2 · 与 #1 同属 git push 前缀",
+                riskLevel: .externalPush,
+                timeoutSeconds: timeout
+            ),
+            ApprovalRequest(
+                id: "demo-multi-3-\(suffix)",
+                agentID: "agy:demo-c",
+                agentName: "agy CLI · C",
+                company: .google,
+                conversationID: "cleanup-cache",
+                toolName: "run_command",
+                commandPreview: "rm -rf ./dist/old-cache",
+                workingDirectory: workspacePath,
+                reason: "并发审批 #3 · 高风险操作需单独确认",
+                riskLevel: .destructive,
+                timeoutSeconds: timeout
+            )
+        ]
+
+        for request in requests {
+            _ = store.enqueueApproval(request)
+        }
+    }
+
+    public func triggerDemoAwayReturn() {
+        demoAwayReturnTask?.cancel()
+        demoAwayReturnTask = nil
+
+        let suffix = String(UUID().uuidString.prefix(6))
+        let workspacePath = FileManager.default.currentDirectoryPath
+
+        store.collapse()
+        store.markUserAway()
+
+        let timedOutRequest = ApprovalRequest(
+            id: "demo-away-timeout-\(suffix)",
+            agentID: "agy:demo-away-a",
+            agentName: "agy CLI · A",
+            company: .google,
+            conversationID: "away-timeout-demo",
+            toolName: "run_command",
+            commandPreview: "gh pr create --title \"feat: away-retention-demo\"",
+            workingDirectory: workspacePath,
+            reason: "模拟离开期间等待超时，已保留待回来查看",
+            riskLevel: .externalPush,
+            timeoutSeconds: 60
+        )
+        _ = store.enqueueApproval(timedOutRequest)
+        _ = store.retainApproval(id: timedOutRequest.id, reason: .timedOut)
+
+        let liveRequest = ApprovalRequest(
+            id: "demo-away-live-\(suffix)",
+            agentID: "agy:demo-away-b",
+            agentName: "agy CLI · B",
+            company: .google,
+            conversationID: "away-live-demo",
+            toolName: "run_command",
+            commandPreview: "docker push ghcr.io/lixuekaibit/ai-dynamic-island:preview",
+            workingDirectory: workspacePath,
+            reason: "模拟离开期间仍在等待的审批，回来后自动续接",
+            riskLevel: .externalPush,
+            timeoutSeconds: configuredApprovalTimeoutSeconds
+        )
+        _ = store.enqueueApproval(liveRequest)
+
+        demoAwayReturnTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled, let self else { return }
+            _ = self.store.handleUserReturned()
+            self.demoAwayReturnTask = nil
+        }
     }
 
     public func triggerDemoCompletion() {
@@ -521,26 +774,29 @@ public final class AppCoordinator: NSObject {
     }
 
     private func playNotificationSound(for notice: ExtensionNotice) {
-        guard completionSoundEnabled else { return }
-
-        let soundName: NSSound.Name
+        let soundName: String
         let volume: Float
         switch notice.style {
         case .completion:
-            soundName = NSSound.Name("Glass")
+            soundName = "Glass"
             volume = 0.45
         case .error:
-            soundName = NSSound.Name("Basso")
+            soundName = "Basso"
             volume = 0.45
         case .warning:
-            soundName = NSSound.Name("Ping")
+            soundName = "Ping"
             volume = 0.40
         case .info:
-            soundName = NSSound.Name("Pop")
+            soundName = "Pop"
             volume = 0.38
         }
 
-        guard let template = NSSound(named: soundName) else { return }
+        playSystemSound(named: soundName, volume: volume)
+    }
+
+    private func playSystemSound(named name: String, volume: Float) {
+        guard completionSoundEnabled else { return }
+        guard let template = NSSound(named: NSSound.Name(name)) else { return }
         let sound: NSSound
         if let copy = template.copy() as? NSSound {
             sound = copy
@@ -554,6 +810,13 @@ public final class AppCoordinator: NSObject {
         if !sound.play() {
             activeSounds.removeValue(forKey: ObjectIdentifier(sound))
         }
+    }
+
+    private static func formatApprovalTimeout(_ seconds: Int) -> String {
+        if seconds % 60 == 0 {
+            return "\(seconds / 60) 分钟"
+        }
+        return "\(seconds) 秒"
     }
 
     public func loadDemoRunningAgents() {

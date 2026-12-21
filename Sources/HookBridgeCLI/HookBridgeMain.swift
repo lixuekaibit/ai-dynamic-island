@@ -43,7 +43,7 @@ struct HookBridgeMain {
                          [--socket <path>] [--timeout <seconds>] [--always-ask]
           ping           [--socket <path>]
           demo-approval  [--command "..."] [--tool run_command] [--workspace "..."]
-                         [--socket <path>] [--timeout <seconds>]
+                         [--agent "..."] [--id "..."] [--socket <path>] [--timeout <seconds>]
           demo-notice    [--title "..."] [--body "..."] [--auto-expand] [--socket <path>]
           demo-complete  [--workspace "..."] [--task "..."] [--error] [--socket <path>]
           demo-working   [--workspace "..."] [--duration <seconds>] [--socket <path>]
@@ -182,7 +182,7 @@ struct HookBridgeMain {
         do {
             parsed = try parseFlags(
                 arguments,
-                valueFlags: ["--command", "--tool", "--workspace", "--socket", "--timeout"],
+                valueFlags: ["--command", "--tool", "--workspace", "--agent", "--id", "--socket", "--timeout"],
                 boolFlags: []
             )
         } catch {
@@ -194,6 +194,8 @@ struct HookBridgeMain {
         let toolName = parsed.values["--tool"] ?? "run_command"
         let command = parsed.values["--command"] ?? "git status"
         let workspace = parsed.values["--workspace"] ?? FileManager.default.currentDirectoryPath
+        let agentID = parsed.values["--agent"] ?? "agy:demo"
+        let requestID = parsed.values["--id"] ?? UUID().uuidString
         let timeout: Int
         if let rawTimeout = parsed.values["--timeout"] {
             guard let parsedTimeout = Int(rawTimeout), parsedTimeout >= 1 else {
@@ -206,8 +208,8 @@ struct HookBridgeMain {
         }
 
         let request = ApprovalRequest(
-            id: UUID().uuidString,
-            agentID: "agy:demo",
+            id: requestID,
+            agentID: agentID,
             agentName: "agy CLI",
             company: .google,
             conversationID: "demo",
@@ -219,7 +221,7 @@ struct HookBridgeMain {
         )
 
         let waitingAgent = AgentInstance(
-            id: "agy:demo",
+            id: agentID,
             name: "agy CLI",
             company: .google,
             source: .agyCLI,

@@ -41,20 +41,61 @@ public struct AgyHookConfigManager: Sendable {
         return (entry["enabled"] as? Bool) == true
     }
 
-    public func previewMergedJSON(hookBridgePath: String) throws -> String {
+    public func currentApprovalTimeoutSeconds() -> Int? {
+        guard let root = try? readExistingRootObject(),
+              let entry = root[Self.hookEntryKey] as? [String: Any],
+              (entry["enabled"] as? Bool) == true,
+              let preToolUseEntries = entry["PreToolUse"] as? [[String: Any]] else {
+            return nil
+        }
+
+        var fallbackTimeout: Int?
+        for matcherEntry in preToolUseEntries {
+            guard let hooks = matcherEntry["hooks"] as? [[String: Any]] else {
+                continue
+            }
+            for hook in hooks {
+                if let command = hook["command"] as? String,
+                   let parsed = Self.extractTimeoutFlag(from: command) {
+                    return parsed
+                }
+                if fallbackTimeout == nil,
+                   let hookTimeout = hook["timeout"] as? Int,
+                   hookTimeout > 5 {
+                    fallbackTimeout = hookTimeout - 5
+                }
+            }
+        }
+
+        return fallbackTimeout
+    }
+
+    public func previewMergedJSON(
+        hookBridgePath: String,
+        approvalTimeoutSeconds: Int = 115
+    ) throws -> String {
         let trimmedPath = hookBridgePath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPath.isEmpty else {
             throw AgyHookConfigError.invalidHookBridgePath
         }
 
         var root = try readExistingRootObject()
-        root[Self.hookEntryKey] = Self.hookConfiguration(hookBridgePath: trimmedPath)
+        root[Self.hookEntryKey] = Self.hookConfiguration(
+            hookBridgePath: trimmedPath,
+            approvalTimeoutSeconds: approvalTimeoutSeconds
+        )
         return try serializeJSON(root)
     }
 
     @discardableResult
-    public func install(hookBridgePath: String) throws -> URL? {
-        let mergedJSON = try previewMergedJSON(hookBridgePath: hookBridgePath)
+    public func install(
+        hookBridgePath: String,
+        approvalTimeoutSeconds: Int = 115
+    ) throws -> URL? {
+        let mergedJSON = try previewMergedJSON(
+            hookBridgePath: hookBridgePath,
+            approvalTimeoutSeconds: approvalTimeoutSeconds
+        )
         guard let mergedData = mergedJSON.data(using: .utf8) else {
             throw AgyHookConfigError.serializationFailed
         }
@@ -143,8 +184,12 @@ public struct AgyHookConfigManager: Sendable {
         return candidate
     }
 
-    private static func hookConfiguration(hookBridgePath: String) -> [String: Any] {
+    private static func hookConfiguration(
+        hookBridgePath: String,
+        approvalTimeoutSeconds: Int
+    ) -> [String: Any] {
         let quotedBridge = shellQuote(hookBridgePath)
+        let clampedTimeout = max(30, min(1800, approvalTimeoutSeconds))
 
         return [
             "enabled": true,
@@ -168,8 +213,8 @@ public struct AgyHookConfigManager: Sendable {
                     "hooks": [
                         [
                             "type": "command",
-                            "command": "\(quotedBridge) agy-hook --event PreToolUse --timeout 115",
-                            "timeout": 120
+                            "command": "\(quotedBridge) agy-hook --event PreToolUse --timeout \(clampedTimeout)",
+                            "timeout": clampedTimeout + 5
                         ]
                     ]
                 ]
@@ -205,5 +250,19 @@ public struct AgyHookConfigManager: Sendable {
 
     private static func shellQuote(_ path: String) -> String {
         "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func extractTimeoutFlag(from command: String) -> Int? {
+        guard let regex = try? NSRegularExpression(pattern: #"--timeout(?:=|\s+)(\d+)"#) else {
+            return nil
+        }
+        let range = NSRange(command.startIndex..<command.endIndex, in: command)
+        guard let match = regex.firstMatch(in: command, range: range),
+              let valueRange = Range(match.range(at: 1), in: command),
+              let seconds = Int(command[valueRange]),
+              seconds > 0 else {
+            return nil
+        }
+        return seconds
     }
 }

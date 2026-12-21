@@ -204,4 +204,82 @@ final class ModelsAndRiskClassifierTests: XCTestCase {
         XCTAssertEqual(decoded, completionNotice)
         XCTAssertEqual(decoded.style, .completion)
     }
+
+    func testApprovalRequestExpirationHelpers() {
+        let createdAt = Date(timeIntervalSince1970: 1_700_000_000)
+        let req = ApprovalRequest(
+            id: "exp-1",
+            agentID: "agy-1",
+            agentName: "AGY CLI",
+            company: .google,
+            conversationID: "conv-1",
+            toolName: "run_command",
+            commandPreview: "swift test",
+            createdAt: createdAt,
+            timeoutSeconds: 60
+        )
+
+        XCTAssertEqual(req.expiresAt, createdAt.addingTimeInterval(60))
+        XCTAssertEqual(req.remainingSeconds(at: createdAt), 60)
+        XCTAssertEqual(req.remainingSeconds(at: createdAt.addingTimeInterval(12.2)), 48)
+        XCTAssertFalse(req.isExpired(at: createdAt.addingTimeInterval(59.9)))
+        XCTAssertEqual(req.remainingSeconds(at: createdAt.addingTimeInterval(60)), 0)
+        XCTAssertTrue(req.isExpired(at: createdAt.addingTimeInterval(60)))
+        XCTAssertEqual(req.remainingSeconds(at: createdAt.addingTimeInterval(90)), 0)
+        XCTAssertTrue(req.isExpired(at: createdAt.addingTimeInterval(90)))
+
+        // Non-positive timeoutSeconds clamps to at least 1 second
+        let clamped = ApprovalRequest(
+            id: "exp-2",
+            agentID: "agy-1",
+            agentName: "AGY CLI",
+            company: .google,
+            conversationID: "conv-1",
+            toolName: "run_command",
+            commandPreview: "ls",
+            createdAt: createdAt,
+            timeoutSeconds: 0
+        )
+        XCTAssertEqual(clamped.expiresAt, createdAt.addingTimeInterval(1))
+        XCTAssertFalse(clamped.isExpired(at: createdAt))
+        XCTAssertTrue(clamped.isExpired(at: createdAt.addingTimeInterval(1)))
+    }
+
+    func testRetainedApprovalReasonLabelsBadgesAndTaskDefaults() throws {
+        XCTAssertEqual(RetainedApprovalReason.timedOut.localizedLabel, "等待超时 · 已交回终端")
+        XCTAssertEqual(RetainedApprovalReason.timedOut.shortBadge, "超时保留")
+
+        XCTAssertEqual(RetainedApprovalReason.clientDisconnected.localizedLabel, "终端连接已断开")
+        XCTAssertEqual(RetainedApprovalReason.clientDisconnected.shortBadge, "离线保留")
+
+        XCTAssertEqual(RetainedApprovalReason.appRestarted.localizedLabel, "上次退出前未处理")
+        XCTAssertEqual(RetainedApprovalReason.appRestarted.shortBadge, "重启保留")
+
+        let createdAt = Date(timeIntervalSince1970: 1_700_000_000)
+        let req = ApprovalRequest(
+            id: "ret-1",
+            agentID: "agy-1",
+            agentName: "AGY CLI",
+            company: .google,
+            conversationID: "conv-1",
+            toolName: "run_command",
+            commandPreview: "git push origin main",
+            createdAt: createdAt,
+            timeoutSeconds: 30
+        )
+        let task = RetainedApprovalTask(
+            request: req,
+            retainedAt: createdAt.addingTimeInterval(35),
+            reason: .timedOut
+        )
+        XCTAssertEqual(task.id, "ret-1")
+        XCTAssertFalse(task.policyPreApproved)
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let roundTripped = try decoder.decode(RetainedApprovalTask.self, from: encoder.encode(task))
+        XCTAssertEqual(roundTripped, task)
+    }
 }
