@@ -19,12 +19,58 @@ public struct IPCEnvelope: Codable, Equatable, Sendable {
     }
 }
 
+public struct ToolActivityEvent: Codable, Equatable, Sendable {
+    public enum Phase: String, Codable, Equatable, Sendable {
+        case started
+        case finished
+    }
+
+    public var toolCallID: String
+    public var agentID: String
+    public var agentName: String
+    public var company: AICompany
+    public var conversationID: String
+    public var toolName: String
+    public var preview: String
+    public var workingDirectory: String?
+    public var phase: Phase
+    public var isCommandTool: Bool
+    public var timestamp: Date
+
+    public init(
+        toolCallID: String,
+        agentID: String,
+        agentName: String,
+        company: AICompany,
+        conversationID: String,
+        toolName: String,
+        preview: String,
+        workingDirectory: String? = nil,
+        phase: Phase,
+        isCommandTool: Bool,
+        timestamp: Date = Date()
+    ) {
+        self.toolCallID = toolCallID
+        self.agentID = agentID
+        self.agentName = agentName
+        self.company = company
+        self.conversationID = conversationID
+        self.toolName = toolName
+        self.preview = preview
+        self.workingDirectory = workingDirectory
+        self.phase = phase
+        self.isCommandTool = isCommandTool
+        self.timestamp = timestamp
+    }
+}
+
 public enum IPCPayload: Codable, Equatable, Sendable {
     case agentUpsert(AgentInstance)
     case agentRemove(agentID: String)
     case approvalRequest(ApprovalRequest)
     case approvalResponse(ApprovalResponse)
     case extensionNotice(ExtensionNotice)
+    case toolActivity(ToolActivityEvent)
     case ping
     case pong(serverVersion: String)
 }

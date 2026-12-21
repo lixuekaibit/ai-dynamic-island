@@ -173,10 +173,40 @@ public struct AgentInstance: Identifiable, Hashable, Codable, Sendable {
     }
 }
 
+public enum ApprovalManagementMode: String, CaseIterable, Hashable, Codable, Sendable {
+    case smartManaged = "smart"
+    case notifyOnly = "notify-only"
+    case strict = "strict"
+
+    public var localizedTitle: String {
+        switch self {
+        case .smartManaged:
+            return "智能托管模式（推荐）"
+        case .notifyOnly:
+            return "仅兜底提醒模式"
+        case .strict:
+            return "严格全拦截模式"
+        }
+    }
+
+    public var shortTitle: String {
+        switch self {
+        case .smartManaged:
+            return "智能托管"
+        case .notifyOnly:
+            return "仅兜底提醒"
+        case .strict:
+            return "严格全拦截"
+        }
+    }
+}
+
 public enum ApprovalRiskLevel: String, Hashable, Codable, Sendable {
     case normal
+    case fileAccess
     case fileWrite
     case shellCommand
+    case externalTool
     case externalPush
     case destructive
 
@@ -184,10 +214,14 @@ public enum ApprovalRiskLevel: String, Hashable, Codable, Sendable {
         switch self {
         case .normal:
             return "常规操作"
+        case .fileAccess:
+            return "文件访问"
         case .fileWrite:
             return "文件写入"
         case .shellCommand:
             return "命令执行"
+        case .externalTool:
+            return "外部工具"
         case .externalPush:
             return "外部推送"
         case .destructive:
@@ -269,11 +303,53 @@ public enum ApprovalRiskClassifier {
         "rename_file"
     ]
 
+    private static let fileReadTools: Set<String> = [
+        "read_file",
+        "view_file",
+        "view_file_outline",
+        "view_code_item",
+        "list_dir",
+        "find_by_name",
+        "grep_search",
+        "read_resource",
+        "glob",
+        "grep",
+        "ls"
+    ]
+
+    private static let internalSafeTools: Set<String> = [
+        "update_steps",
+        "ask_question",
+        "manage_task",
+        "manage_subagents",
+        "send_message",
+        "list_resources",
+        "search_web",
+        "schedule"
+    ]
+
+    private static let mcpTools: Set<String> = [
+        "call_mcp_tool",
+        "mcp_tool",
+        "mcp_call"
+    ]
+
+    private static let urlOrBrowserTools: Set<String> = [
+        "read_url",
+        "read_url_content",
+        "fetch_url",
+        "download_url",
+        "execute_url",
+        "open_url",
+        "open_browser_url",
+        "web_fetch"
+    ]
+
     public static func classify(toolName: String, commandPreview: String) -> ApprovalRiskLevel {
         let normalizedTool = toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let normalizedCommand = commandPreview.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if destructiveTools.contains(normalizedTool)
+        if isDestructiveTool(normalizedTool)
             || matchesAny(normalizedCommand, patterns: destructiveCommandPatterns) {
             return .destructive
         }
@@ -286,10 +362,7 @@ public enum ApprovalRiskClassifier {
             return .externalPush
         }
 
-        if fileWriteTools.contains(normalizedTool)
-            || normalizedTool.contains("write")
-            || normalizedTool.contains("edit")
-            || normalizedTool.contains("patch") {
+        if isFileWriteTool(normalizedTool) {
             return .fileWrite
         }
 
@@ -300,9 +373,153 @@ public enum ApprovalRiskClassifier {
         return .normal
     }
 
-    static func isCommandTool(_ toolName: String) -> Bool {
+    public static func classify(
+        toolName: String,
+        commandPreview: String,
+        targetPath: String?,
+        workspacePaths: [String],
+        cwd: String?,
+        bypassSandbox: Bool = false
+    ) -> ApprovalRiskLevel {
+        let normalizedTool = toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedCommand = commandPreview.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if isDestructiveTool(normalizedTool)
+            || matchesAny(normalizedCommand, patterns: destructiveCommandPatterns) {
+            return .destructive
+        }
+
+        if matchesAny(normalizedCommand, patterns: externalPushCommandPatterns)
+            || normalizedTool.contains("push")
+            || normalizedTool.contains("deploy")
+            || normalizedTool.contains("publish")
+            || normalizedTool.contains("upload") {
+            return .externalPush
+        }
+
+        if isMCPTool(normalizedTool) || isURLOrBrowserTool(normalizedTool) {
+            return .externalTool
+        }
+
+        if isFileWriteTool(normalizedTool) {
+            return .fileWrite
+        }
+
+        if isCommandTool(normalizedTool) {
+            return .shellCommand
+        }
+
+        if isFileReadTool(normalizedTool) {
+            if let targetPath = targetPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !targetPath.isEmpty {
+                var roots = workspacePaths
+                if let cwd, !cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    roots.append(cwd)
+                }
+                if !roots.isEmpty && !isPathInsideRoots(targetPath, roots: roots) {
+                    return .fileAccess
+                }
+            }
+            return .normal
+        }
+
+        if isInternalSafeTool(normalizedTool) {
+            return .normal
+        }
+
+        if bypassSandbox {
+            return .shellCommand
+        }
+
+        return normalizedTool.isEmpty ? .normal : .externalTool
+    }
+
+    public static func isCommandTool(_ toolName: String) -> Bool {
         let normalized = toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return commandTools.contains(normalized)
+    }
+
+    public static func isFileReadTool(_ toolName: String) -> Bool {
+        let normalized = toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return fileReadTools.contains(normalized)
+    }
+
+    public static func isFileWriteTool(_ toolName: String) -> Bool {
+        let normalized = toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if isMCPTool(normalized) || isURLOrBrowserTool(normalized) || isFileReadTool(normalized) {
+            return false
+        }
+        return fileWriteTools.contains(normalized)
+            || normalized.contains("write")
+            || normalized.contains("edit")
+            || normalized.contains("patch")
+    }
+
+    public static func isDestructiveTool(_ toolName: String) -> Bool {
+        let normalized = toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return destructiveTools.contains(normalized)
+    }
+
+    public static func isMCPTool(_ toolName: String) -> Bool {
+        let normalized = toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return mcpTools.contains(normalized)
+            || normalized.hasPrefix("mcp__")
+            || normalized.hasPrefix("mcp_")
+            || normalized.contains("_mcp_")
+    }
+
+    public static func isURLOrBrowserTool(_ toolName: String) -> Bool {
+        let normalized = toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return urlOrBrowserTools.contains(normalized)
+            || normalized.hasPrefix("browser_")
+    }
+
+    public static func isInternalSafeTool(_ toolName: String) -> Bool {
+        let normalized = toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return internalSafeTools.contains(normalized)
+    }
+
+    public static func isPathInsideRoots(_ path: String, roots: [String]) -> Bool {
+        let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPath.isEmpty else { return true }
+
+        let cleanedRoots = roots
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !cleanedRoots.isEmpty else { return false }
+
+        let expandedPath = (trimmedPath as NSString).expandingTildeInPath
+        let normalizedTarget: String
+        if expandedPath.hasPrefix("/") {
+            normalizedTarget = URL(fileURLWithPath: expandedPath)
+                .standardizedFileURL
+                .resolvingSymlinksInPath()
+                .path
+        } else {
+            // Relative paths are resolved against the primary root and checked for traversal escapes.
+            let baseRoot = (cleanedRoots[0] as NSString).expandingTildeInPath
+            normalizedTarget = URL(fileURLWithPath: baseRoot, isDirectory: true)
+                .appendingPathComponent(expandedPath)
+                .standardizedFileURL
+                .resolvingSymlinksInPath()
+                .path
+        }
+
+        for rawRoot in cleanedRoots {
+            let expandedRoot = (rawRoot as NSString).expandingTildeInPath
+            let normalizedRoot = URL(fileURLWithPath: expandedRoot)
+                .standardizedFileURL
+                .resolvingSymlinksInPath()
+                .path
+            if normalizedTarget == normalizedRoot {
+                return true
+            }
+            let prefix = normalizedRoot == "/" ? "/" : normalizedRoot + "/"
+            if normalizedTarget.hasPrefix(prefix) {
+                return true
+            }
+        }
+        return false
     }
 
     private static func matchesAny(_ text: String, patterns: [String]) -> Bool {

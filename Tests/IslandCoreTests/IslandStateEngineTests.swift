@@ -137,7 +137,7 @@ final class IslandStateEngineTests: XCTestCase {
         let resp1 = state.resolveCurrentApproval(decision: .allowOnce, now: fixedDate)
         XCTAssertEqual(resp1?.requestID, "req-1")
         XCTAssertEqual(resp1?.decision, .allowOnce)
-        XCTAssertEqual(resp1?.permissionOverrides, [])
+        XCTAssertEqual(resp1?.permissionOverrides, ["command(git push origin main)"])
         if case .confirmation(let banner) = state.presentationMode {
             XCTAssertTrue(banner.isApproved)
         } else {
@@ -180,7 +180,7 @@ final class IslandStateEngineTests: XCTestCase {
         XCTAssertEqual(engine.permissionOverrideToken(for: gitPush1), "command(git push)")
         XCTAssertEqual(engine.permissionOverrideToken(for: swiftTest1), "command(swift test)")
         XCTAssertEqual(engine.permissionOverrideToken(for: lsCmd), "command(ls)")
-        XCTAssertEqual(engine.permissionOverrideToken(for: writeFile), "tool(write_file)")
+        XCTAssertEqual(engine.permissionOverrideToken(for: writeFile), "write_file(/tmp/*)")
 
         let rule = engine.addRule(for: gitPush1)
         XCTAssertEqual(rule, SimilarApprovalRule(toolName: "run_command", commandPrefix: "git push"))

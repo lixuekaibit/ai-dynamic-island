@@ -1,4 +1,5 @@
 import Foundation
+import IslandCore
 
 public enum AgyHookConfigError: Error, LocalizedError, Equatable, Sendable {
     case invalidExistingJSON(URL)
@@ -70,9 +71,46 @@ public struct AgyHookConfigManager: Sendable {
         return fallbackTimeout
     }
 
+    public func currentApprovalMode() -> ApprovalManagementMode? {
+        guard let root = try? readExistingRootObject(),
+              let entry = root[Self.hookEntryKey] as? [String: Any],
+              (entry["enabled"] as? Bool) == true,
+              let preToolUseEntries = entry["PreToolUse"] as? [[String: Any]] else {
+            return nil
+        }
+
+        for matcherEntry in preToolUseEntries {
+            guard let hooks = matcherEntry["hooks"] as? [[String: Any]] else {
+                continue
+            }
+            for hook in hooks {
+                if let command = hook["command"] as? String,
+                   let parsed = Self.extractModeFlag(from: command) {
+                    return parsed
+                }
+            }
+        }
+        return nil
+    }
+
+    public func hasUniversalPreToolUseMatcher() -> Bool {
+        guard let root = try? readExistingRootObject(),
+              let entry = root[Self.hookEntryKey] as? [String: Any],
+              (entry["enabled"] as? Bool) == true,
+              let preToolUseEntries = entry["PreToolUse"] as? [[String: Any]] else {
+            return false
+        }
+        return preToolUseEntries.contains { matcherEntry in
+            let matcher = (matcherEntry["matcher"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return matcher == "*" || matcher.isEmpty
+        }
+    }
+
     public func previewMergedJSON(
         hookBridgePath: String,
-        approvalTimeoutSeconds: Int = 115
+        approvalTimeoutSeconds: Int = 115,
+        approvalMode: ApprovalManagementMode = .smartManaged
     ) throws -> String {
         let trimmedPath = hookBridgePath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPath.isEmpty else {
@@ -82,7 +120,8 @@ public struct AgyHookConfigManager: Sendable {
         var root = try readExistingRootObject()
         root[Self.hookEntryKey] = Self.hookConfiguration(
             hookBridgePath: trimmedPath,
-            approvalTimeoutSeconds: approvalTimeoutSeconds
+            approvalTimeoutSeconds: approvalTimeoutSeconds,
+            approvalMode: approvalMode
         )
         return try serializeJSON(root)
     }
@@ -90,11 +129,13 @@ public struct AgyHookConfigManager: Sendable {
     @discardableResult
     public func install(
         hookBridgePath: String,
-        approvalTimeoutSeconds: Int = 115
+        approvalTimeoutSeconds: Int = 115,
+        approvalMode: ApprovalManagementMode = .smartManaged
     ) throws -> URL? {
         let mergedJSON = try previewMergedJSON(
             hookBridgePath: hookBridgePath,
-            approvalTimeoutSeconds: approvalTimeoutSeconds
+            approvalTimeoutSeconds: approvalTimeoutSeconds,
+            approvalMode: approvalMode
         )
         guard let mergedData = mergedJSON.data(using: .utf8) else {
             throw AgyHookConfigError.serializationFailed
@@ -186,7 +227,8 @@ public struct AgyHookConfigManager: Sendable {
 
     private static func hookConfiguration(
         hookBridgePath: String,
-        approvalTimeoutSeconds: Int
+        approvalTimeoutSeconds: Int,
+        approvalMode: ApprovalManagementMode
     ) -> [String: Any] {
         let quotedBridge = shellQuote(hookBridgePath)
         let clampedTimeout = max(30, min(1800, approvalTimeoutSeconds))
@@ -209,11 +251,11 @@ public struct AgyHookConfigManager: Sendable {
             ],
             "PreToolUse": [
                 [
-                    "matcher": "run_command",
+                    "matcher": "*",
                     "hooks": [
                         [
                             "type": "command",
-                            "command": "\(quotedBridge) agy-hook --event PreToolUse --timeout \(clampedTimeout)",
+                            "command": "\(quotedBridge) agy-hook --event PreToolUse --timeout \(clampedTimeout) --mode \(approvalMode.rawValue)",
                             "timeout": clampedTimeout + 5
                         ]
                     ]
@@ -264,5 +306,18 @@ public struct AgyHookConfigManager: Sendable {
             return nil
         }
         return seconds
+    }
+
+    private static func extractModeFlag(from command: String) -> ApprovalManagementMode? {
+        guard let regex = try? NSRegularExpression(pattern: #"--mode(?:=|\s+)([a-zA-Z0-9_-]+)"#) else {
+            return nil
+        }
+        let range = NSRange(command.startIndex..<command.endIndex, in: command)
+        guard let match = regex.firstMatch(in: command, range: range),
+              let valueRange = Range(match.range(at: 1), in: command) else {
+            return nil
+        }
+        let raw = String(command[valueRange]).lowercased()
+        return ApprovalManagementMode(rawValue: raw)
     }
 }

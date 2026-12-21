@@ -7,6 +7,49 @@ public enum ReturnResumeOutcome: Equatable, Sendable {
     case openedUnhandledQueue(retainedCount: Int, noticeCount: Int)
 }
 
+public struct InFlightToolRecord: Equatable, Sendable {
+    public var toolCallID: String
+    public var agentID: String
+    public var agentName: String
+    public var company: AICompany
+    public var conversationID: String
+    public var toolName: String
+    public var preview: String
+    public var workingDirectory: String?
+    public var isCommandTool: Bool
+    public var startedAt: Date
+    public var hasNotifiedStall: Bool
+    public var observedChildProcess: Bool
+
+    public init(
+        toolCallID: String,
+        agentID: String,
+        agentName: String,
+        company: AICompany,
+        conversationID: String,
+        toolName: String,
+        preview: String,
+        workingDirectory: String? = nil,
+        isCommandTool: Bool,
+        startedAt: Date,
+        hasNotifiedStall: Bool = false,
+        observedChildProcess: Bool = false
+    ) {
+        self.toolCallID = toolCallID
+        self.agentID = agentID
+        self.agentName = agentName
+        self.company = company
+        self.conversationID = conversationID
+        self.toolName = toolName
+        self.preview = preview
+        self.workingDirectory = workingDirectory
+        self.isCommandTool = isCommandTool
+        self.startedAt = startedAt
+        self.hasNotifiedStall = hasNotifiedStall
+        self.observedChildProcess = observedChildProcess
+    }
+}
+
 public struct IslandState: Equatable, Sendable {
     public static let maxStoredNotices = 50
     public static let maxRetainedApprovals = 50
@@ -22,6 +65,7 @@ public struct IslandState: Equatable, Sendable {
     public var retainedApprovals: [RetainedApprovalTask]
     public var isUserAway: Bool
     public var hasUnseenAwayTasks: Bool
+    public var inFlightTools: [String: InFlightToolRecord]
 
     public init(
         allAgents: [String: AgentInstance] = [:],
@@ -34,7 +78,8 @@ public struct IslandState: Equatable, Sendable {
         selectedTab: DockTab = .running,
         retainedApprovals: [RetainedApprovalTask] = [],
         isUserAway: Bool = false,
-        hasUnseenAwayTasks: Bool = false
+        hasUnseenAwayTasks: Bool = false,
+        inFlightTools: [String: InFlightToolRecord] = [:]
     ) {
         self.allAgents = allAgents
         self.approvalQueue = approvalQueue
@@ -47,6 +92,7 @@ public struct IslandState: Equatable, Sendable {
         self.retainedApprovals = retainedApprovals
         self.isUserAway = isUserAway
         self.hasUnseenAwayTasks = hasUnseenAwayTasks
+        self.inFlightTools = inFlightTools
     }
 
     public var visibleRunningAgents: [AgentInstance] {
@@ -194,6 +240,18 @@ public struct IslandState: Equatable, Sendable {
         !approvalQueue.isEmpty || !retainedApprovals.isEmpty
     }
 
+    public var hasInFlightCommandTool: Bool {
+        inFlightTools.values.contains { $0.isCommandTool && !$0.observedChildProcess && !$0.hasNotifiedStall }
+    }
+
+    public var savedApprovalRuleCount: Int {
+        policyEngine.rules.count
+    }
+
+    public static func terminalWaitNoticeID(for toolCallID: String) -> String {
+        "terminal-wait:\(toolCallID)"
+    }
+
     public var currentApprovalIndex: Int? {
         switch presentationMode {
         case .approval(let active), .alertPeek(let active):
@@ -231,6 +289,10 @@ public struct IslandState: Equatable, Sendable {
             }
         }
         allAgents[merged.id] = merged
+
+        if merged.status == .completed || merged.status == .error {
+            clearInFlightTools(forAgentID: merged.id)
+        }
 
         guard emitCompletionAlert,
               let previous,
@@ -473,12 +535,15 @@ public struct IslandState: Equatable, Sendable {
                 subtitle: "\(targetRequest.agentName) · \(targetRequest.toolName)",
                 isApproved: true
             )
+            let exactOverrides = policyEngine
+                .exactPermissionOverrideToken(for: targetRequest)
+                .map { [$0] } ?? []
             responses.append(
                 ApprovalResponse(
                     requestID: targetRequest.id,
                     decision: .allowOnce,
                     reason: reason,
-                    permissionOverrides: [],
+                    permissionOverrides: exactOverrides,
                     decidedAt: now
                 )
             )
@@ -749,13 +814,114 @@ public struct IslandState: Equatable, Sendable {
         return .none
     }
 
+    public mutating func handleToolActivity(_ event: ToolActivityEvent) {
+        let trimmedID = event.toolCallID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty else { return }
+
+        switch event.phase {
+        case .started:
+            inFlightTools[trimmedID] = InFlightToolRecord(
+                toolCallID: trimmedID,
+                agentID: event.agentID,
+                agentName: event.agentName,
+                company: event.company,
+                conversationID: event.conversationID,
+                toolName: event.toolName,
+                preview: event.preview,
+                workingDirectory: event.workingDirectory,
+                isCommandTool: event.isCommandTool,
+                startedAt: event.timestamp
+            )
+        case .finished:
+            inFlightTools.removeValue(forKey: trimmedID)
+            dismissExtensionNotice(id: Self.terminalWaitNoticeID(for: trimmedID))
+        }
+    }
+
+    @discardableResult
+    public mutating func detectStalledTools(
+        now: Date = Date(),
+        nonCommandThreshold: TimeInterval = 2.5,
+        commandThreshold: TimeInterval = 2.5,
+        agentHasActiveChildProcess: (String) -> Bool = { _ in false }
+    ) -> [ExtensionNotice] {
+        guard !inFlightTools.isEmpty else { return [] }
+
+        let liveApprovalIDs = Set(approvalQueue.map(\.id))
+        let sortedIDs = inFlightTools.keys.sorted()
+        var generatedNotices: [ExtensionNotice] = []
+
+        for id in sortedIDs {
+            guard var record = inFlightTools[id] else { continue }
+            if liveApprovalIDs.contains(record.toolCallID) || record.hasNotifiedStall {
+                continue
+            }
+
+            let elapsed = now.timeIntervalSince(record.startedAt)
+            if record.isCommandTool {
+                if record.observedChildProcess {
+                    continue
+                }
+                if agentHasActiveChildProcess(record.agentID) {
+                    record.observedChildProcess = true
+                    inFlightTools[id] = record
+                    continue
+                }
+                guard elapsed >= commandThreshold else { continue }
+            } else {
+                guard elapsed >= nonCommandThreshold else { continue }
+            }
+
+            record.hasNotifiedStall = true
+            inFlightTools[id] = record
+
+            let previewText = record.preview.trimmingCharacters(in: .whitespacesAndNewlines)
+            let body = previewText.isEmpty || previewText == record.toolName
+                ? record.toolName
+                : "\(record.toolName) · \(previewText)"
+            let notice = ExtensionNotice(
+                id: Self.terminalWaitNoticeID(for: record.toolCallID),
+                source: record.agentName,
+                title: "\(record.agentName) 等待终端确认",
+                body: body,
+                badgeText: "终端待确认",
+                company: record.company,
+                priority: .urgent,
+                style: .warning,
+                autoExpand: true,
+                createdAt: now,
+                actionLabel: "聚焦终端",
+                actionPayload: "focus-agent:\(record.agentID)"
+            )
+            _ = pushExtensionNotice(notice)
+            generatedNotices.append(notice)
+        }
+
+        return generatedNotices
+    }
+
+    public mutating func clearSavedApprovalRules() {
+        policyEngine = ApprovalPolicyEngine()
+    }
+
+    private mutating func clearInFlightTools(forAgentID agentID: String) {
+        let matchingIDs = inFlightTools.values
+            .filter { $0.agentID == agentID }
+            .map(\.toolCallID)
+        for toolCallID in matchingIDs {
+            inFlightTools.removeValue(forKey: toolCallID)
+            dismissExtensionNotice(id: Self.terminalWaitNoticeID(for: toolCallID))
+        }
+    }
+
     public func makePersistedSnapshot(now: Date = Date()) -> PersistedPendingTasksSnapshot {
         PersistedPendingTasksSnapshot(
             schemaVersion: 1,
             savedAt: now,
             activeApprovalsAtSave: approvalQueue,
             retainedApprovals: retainedApprovals,
-            extensionNotices: extensionNotices
+            extensionNotices: extensionNotices,
+            savedApprovalRules: policyEngine.rules
         )
     }
 
@@ -795,6 +961,15 @@ public struct IslandState: Equatable, Sendable {
             mergedNotices = Array(mergedNotices.prefix(Self.maxStoredNotices))
         }
         extensionNotices = mergedNotices
+
+        var seenRules = Set<SimilarApprovalRule>()
+        var mergedRules: [SimilarApprovalRule] = []
+        for rule in policyEngine.rules + snapshot.savedApprovalRules {
+            if seenRules.insert(rule).inserted {
+                mergedRules.append(rule)
+            }
+        }
+        policyEngine = ApprovalPolicyEngine(rules: mergedRules)
 
         if !promoted.isEmpty {
             hasUnseenAwayTasks = true
@@ -1011,6 +1186,9 @@ public final class IslandStore {
     public var unhandledNoticeCount: Int { state.unhandledNoticeCount }
     public var totalUnhandledCount: Int { state.totalUnhandledCount }
     public var hasAnyPendingOrRetainedApprovals: Bool { state.hasAnyPendingOrRetainedApprovals }
+    public var inFlightTools: [String: InFlightToolRecord] { state.inFlightTools }
+    public var hasInFlightCommandTool: Bool { state.hasInFlightCommandTool }
+    public var savedApprovalRuleCount: Int { state.savedApprovalRuleCount }
     public var currentApprovalIndex: Int? { state.currentApprovalIndex }
     public var isUserAway: Bool { state.isUserAway }
     public var hasUnseenAwayTasks: Bool { state.hasUnseenAwayTasks }
@@ -1194,6 +1372,7 @@ public final class IslandStore {
         let prevQueue = state.approvalQueue
         let prevRetained = state.retainedApprovals
         let prevNotices = state.extensionNotices
+        let prevRules = state.policyEngine.rules
 
         alertPeekTask?.cancel()
         alertPeekTask = nil
@@ -1211,7 +1390,13 @@ public final class IslandStore {
 
         pruneApprovalDeadlines()
         syncExpirationSweepTask()
-        persistIfChanged(prevQueue: prevQueue, prevRetained: prevRetained, prevNotices: prevNotices, now: now)
+        persistIfChanged(
+            prevQueue: prevQueue,
+            prevRetained: prevRetained,
+            prevNotices: prevNotices,
+            prevRules: prevRules,
+            now: now
+        )
 
         dispatchApprovalDecisions(responses)
         scheduleConfirmationCompletion()
@@ -1236,6 +1421,7 @@ public final class IslandStore {
         let prevQueue = state.approvalQueue
         let prevRetained = state.retainedApprovals
         let prevNotices = state.extensionNotices
+        let prevRules = state.policyEngine.rules
 
         alertPeekTask?.cancel()
         alertPeekTask = nil
@@ -1253,7 +1439,13 @@ public final class IslandStore {
 
         pruneApprovalDeadlines()
         syncExpirationSweepTask()
-        persistIfChanged(prevQueue: prevQueue, prevRetained: prevRetained, prevNotices: prevNotices, now: now)
+        persistIfChanged(
+            prevQueue: prevQueue,
+            prevRetained: prevRetained,
+            prevNotices: prevNotices,
+            prevRules: prevRules,
+            now: now
+        )
 
         dispatchApprovalDecisions(responses)
         scheduleConfirmationCompletion()
@@ -1334,6 +1526,7 @@ public final class IslandStore {
         let prevQueue = state.approvalQueue
         let prevRetained = state.retainedApprovals
         let prevNotices = state.extensionNotices
+        let prevRules = state.policyEngine.rules
 
         guard let result = state.preApproveSimilarForRetained(id: id, now: now) else {
             return nil
@@ -1347,7 +1540,13 @@ public final class IslandStore {
         } else {
             isApprovalCardHovered = false
         }
-        persistIfChanged(prevQueue: prevQueue, prevRetained: prevRetained, prevNotices: prevNotices, now: now)
+        persistIfChanged(
+            prevQueue: prevQueue,
+            prevRetained: prevRetained,
+            prevNotices: prevNotices,
+            prevRules: prevRules,
+            now: now
+        )
 
         dispatchApprovalDecisions(result.cascadedLiveResponses)
         return result
@@ -1413,9 +1612,88 @@ public final class IslandStore {
         let prevQueue = state.approvalQueue
         let prevRetained = state.retainedApprovals
         let prevNotices = state.extensionNotices
+        let prevRules = state.policyEngine.rules
 
         state.restorePersistedSnapshot(snapshot, now: now)
+        persistIfChanged(
+            prevQueue: prevQueue,
+            prevRetained: prevRetained,
+            prevNotices: prevNotices,
+            prevRules: prevRules,
+            now: now
+        )
+    }
+
+    public func handleToolActivity(_ event: ToolActivityEvent) {
+        let prevQueue = state.approvalQueue
+        let prevRetained = state.retainedApprovals
+        let prevNotices = state.extensionNotices
+
+        let wasShowingTarget: Bool
+        if event.phase == .finished,
+           case .extensionAlert(let active) = state.presentationMode,
+           active.id == IslandState.terminalWaitNoticeID(for: event.toolCallID) {
+            wasShowingTarget = true
+            cancelExtensionAlertTask()
+        } else {
+            wasShowingTarget = false
+        }
+
+        state.handleToolActivity(event)
+        persistIfChanged(prevQueue: prevQueue, prevRetained: prevRetained, prevNotices: prevNotices)
+        if wasShowingTarget {
+            isExtensionAlertHovered = false
+            syncApprovalAutoParkTimer()
+        }
+    }
+
+    @discardableResult
+    public func detectStalledTools(
+        now: Date = Date(),
+        nonCommandThreshold: TimeInterval = 2.5,
+        commandThreshold: TimeInterval = 2.5,
+        agentHasActiveChildProcess: (String) -> Bool = { _ in false }
+    ) -> [ExtensionNotice] {
+        let prevQueue = state.approvalQueue
+        let prevRetained = state.retainedApprovals
+        let prevNotices = state.extensionNotices
+
+        let previousAlertID: String?
+        if case .extensionAlert(let active) = state.presentationMode {
+            previousAlertID = active.id
+        } else {
+            previousAlertID = nil
+        }
+
+        let generated = state.detectStalledTools(
+            now: now,
+            nonCommandThreshold: nonCommandThreshold,
+            commandThreshold: commandThreshold,
+            agentHasActiveChildProcess: agentHasActiveChildProcess
+        )
+        guard !generated.isEmpty else { return [] }
+
         persistIfChanged(prevQueue: prevQueue, prevRetained: prevRetained, prevNotices: prevNotices, now: now)
+        if case .extensionAlert(let presented) = state.presentationMode,
+           presented.id != previousAlertID {
+            handleNewExtensionAlertPresented(presented)
+        }
+        return generated
+    }
+
+    public func clearSavedApprovalRules() {
+        let prevQueue = state.approvalQueue
+        let prevRetained = state.retainedApprovals
+        let prevNotices = state.extensionNotices
+        let prevRules = state.policyEngine.rules
+
+        state.clearSavedApprovalRules()
+        persistIfChanged(
+            prevQueue: prevQueue,
+            prevRetained: prevRetained,
+            prevNotices: prevNotices,
+            prevRules: prevRules
+        )
     }
 
     public func finishConfirmation() {
@@ -1638,12 +1916,15 @@ public final class IslandStore {
         prevQueue: [ApprovalRequest],
         prevRetained: [RetainedApprovalTask],
         prevNotices: [ExtensionNotice],
+        prevRules: [SimilarApprovalRule]? = nil,
         now: Date = Date()
     ) {
         guard persistence != nil else { return }
+        let rulesChanged = prevRules.map { $0 != state.policyEngine.rules } ?? false
         if state.approvalQueue != prevQueue
             || state.retainedApprovals != prevRetained
-            || state.extensionNotices != prevNotices {
+            || state.extensionNotices != prevNotices
+            || rulesChanged {
             persistSnapshot(now: now)
         }
     }

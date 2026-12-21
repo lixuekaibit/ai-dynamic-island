@@ -189,6 +189,46 @@ final class IslandSocketIPCTests: XCTestCase {
         XCTAssertEqual(received.first?.actionPayload, "focus-agent:agy:1")
     }
 
+    func testToolActivityDeliveryRoundTrip() async throws {
+        let socketPath = makeSocketPath()
+        let activities = AsyncRecorder<ToolActivityEvent>()
+
+        let server = IslandSocketServer(
+            socketPath: socketPath,
+            handlers: .init(
+                onToolActivity: { await activities.append($0) }
+            )
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let started = ToolActivityEvent(
+            toolCallID: "tc-99",
+            agentID: "agy:conv-99",
+            agentName: "agy CLI",
+            company: .google,
+            conversationID: "conv-99",
+            toolName: "read_file",
+            preview: "/Users/dev/.gemini/config/hooks.json",
+            workingDirectory: "/tmp/repo",
+            phase: .started,
+            isCommandTool: false
+        )
+        var finished = started
+        finished.phase = .finished
+
+        let client = IslandSocketClient(socketPath: socketPath)
+        try client.sendOneWay(.toolActivity(started))
+        try client.sendOneWay(.toolActivity(finished))
+
+        let received = try await activities.waitForCount(2)
+        XCTAssertEqual(received.count, 2)
+        XCTAssertEqual(received[0].toolCallID, "tc-99")
+        XCTAssertEqual(received[0].phase, .started)
+        XCTAssertEqual(received[1].toolCallID, "tc-99")
+        XCTAssertEqual(received[1].phase, .finished)
+    }
+
     func testBlockingApprovalDecisionsRoundTrip() async throws {
         let decisions: [(ApprovalDecisionKind, String?, [String])] = [
             (.allowOnce, nil, []),

@@ -15,14 +15,17 @@ public final class AppCoordinator: NSObject {
     private let panelController: NotchPanelController
     private let presenceMonitor: UserPresenceMonitor
     private let persistence: PendingTasksPersistence
+    private let processDetector: RunningAIDetector
 
     private var statusItem: NSStatusItem?
     private var demoAgentsLoaded = false
     private var demoAgentIDs: [String] = []
     private var demoWorkingTask: Task<Void, Never>?
     private var demoAwayReturnTask: Task<Void, Never>?
+    private var stallWatchdogTask: Task<Void, Never>?
     private var completionSoundEnabled: Bool = true
     private var configuredApprovalTimeoutSeconds: Int = 300
+    private var configuredApprovalMode: ApprovalManagementMode = .smartManaged
     private var activeSounds: [ObjectIdentifier: NSSound] = [:]
     private let launchInDemoMode: Bool
 
@@ -38,9 +41,11 @@ public final class AppCoordinator: NSObject {
         self.presenceMonitor = UserPresenceMonitor()
         self.focusActivator = WindowFocusActivator()
         self.hookConfigManager = AgyHookConfigManager()
+        self.processDetector = RunningAIDetector()
         self.launchInDemoMode = launchInDemoMode
 
         let storeRef = self.store
+        var coordinatorBox: (@MainActor (ToolActivityEvent) -> Void)?
         let handlers = IslandSocketServer.Handlers(
             onAgentUpsert: { agent in
                 await MainActor.run {
@@ -65,6 +70,15 @@ public final class AppCoordinator: NSObject {
             onExtensionNotice: { notice in
                 await MainActor.run {
                     storeRef.pushExtensionNotice(notice)
+                }
+            },
+            onToolActivity: { event in
+                await MainActor.run {
+                    if let handler = coordinatorBox {
+                        handler(event)
+                    } else {
+                        storeRef.handleToolActivity(event)
+                    }
                 }
             },
             onClientActivity: { active in
@@ -144,6 +158,10 @@ public final class AppCoordinator: NSObject {
 
         super.init()
 
+        coordinatorBox = { [weak self] event in
+            self?.handleIncomingToolActivity(event)
+        }
+
         self.store.onApprovalDecision = { response in
             _ = await server.sendApprovalResponse(response)
         }
@@ -159,6 +177,7 @@ public final class AppCoordinator: NSObject {
     public func start() {
         store.isAgyHookInstalled = hookConfigManager.isInstalled()
         configuredApprovalTimeoutSeconds = hookConfigManager.currentApprovalTimeoutSeconds() ?? 300
+        configuredApprovalMode = hookConfigManager.currentApprovalMode() ?? .smartManaged
 
         if let snapshot = persistence.load() {
             store.restorePersistedSnapshot(snapshot)
@@ -205,6 +224,8 @@ public final class AppCoordinator: NSObject {
         demoWorkingTask = nil
         demoAwayReturnTask?.cancel()
         demoAwayReturnTask = nil
+        stallWatchdogTask?.cancel()
+        stallWatchdogTask = nil
         presenceMonitor.stop()
         monitor.stop()
         socketServer.stop()
@@ -326,6 +347,22 @@ public final class AppCoordinator: NSObject {
         demoApprovalItem.target = self
         menu.addItem(demoApprovalItem)
 
+        let demoFileApprovalItem = NSMenuItem(
+            title: "演示：触发文件编辑与跨目录访问审批",
+            action: #selector(handleTriggerDemoFileApprovals),
+            keyEquivalent: ""
+        )
+        demoFileApprovalItem.target = self
+        menu.addItem(demoFileApprovalItem)
+
+        let demoStallItem = NSMenuItem(
+            title: "演示：模拟未知终端权限兜底提醒",
+            action: #selector(handleTriggerDemoStall),
+            keyEquivalent: ""
+        )
+        demoStallItem.target = self
+        menu.addItem(demoStallItem)
+
         let demoMultiApprovalItem = NSMenuItem(
             title: "演示：触发多条并发审批 (3 项)",
             action: #selector(handleTriggerDemoMultiApproval),
@@ -430,6 +467,36 @@ public final class AppCoordinator: NSObject {
         timeoutSubmenuItem.submenu = timeoutMenu
         menu.addItem(timeoutSubmenuItem)
 
+        let approvalModeMenu = NSMenu()
+        for mode in ApprovalManagementMode.allCases {
+            let modeItem = NSMenuItem(
+                title: mode.localizedTitle,
+                action: #selector(handleSelectApprovalMode(_:)),
+                keyEquivalent: ""
+            )
+            modeItem.target = self
+            modeItem.representedObject = mode.rawValue
+            modeItem.state = configuredApprovalMode == mode ? .on : .off
+            approvalModeMenu.addItem(modeItem)
+        }
+        let approvalModeSubmenuItem = NSMenuItem(
+            title: "审批托管模式（\(configuredApprovalMode.shortTitle)）",
+            action: nil,
+            keyEquivalent: ""
+        )
+        approvalModeSubmenuItem.submenu = approvalModeMenu
+        menu.addItem(approvalModeSubmenuItem)
+
+        if store.savedApprovalRuleCount > 0 {
+            let clearRulesItem = NSMenuItem(
+                title: "清除同类放行规则（\(store.savedApprovalRuleCount) 条）",
+                action: #selector(handleClearSavedApprovalRules),
+                keyEquivalent: ""
+            )
+            clearRulesItem.target = self
+            menu.addItem(clearRulesItem)
+        }
+
         let soundToggleItem = NSMenuItem(
             title: "完成提醒提示音",
             action: #selector(handleToggleCompletionSound),
@@ -441,6 +508,15 @@ public final class AppCoordinator: NSObject {
 
         // agy CLI Hooks management
         store.isAgyHookInstalled = hookConfigManager.isInstalled()
+        if store.isAgyHookInstalled && !hookConfigManager.hasUniversalPreToolUseMatcher() {
+            let upgradeHookItem = NSMenuItem(
+                title: "升级 agy CLI 钩子（支持全工具审批）",
+                action: #selector(handleUpgradeAgyHooks),
+                keyEquivalent: ""
+            )
+            upgradeHookItem.target = self
+            menu.addItem(upgradeHookItem)
+        }
         let hookTitle = store.isAgyHookInstalled
             ? "卸载 agy CLI 全局钩子"
             : "安装 agy CLI 全局钩子..."
@@ -479,6 +555,14 @@ public final class AppCoordinator: NSObject {
 
     @objc private func handleTriggerDemoApproval() {
         triggerDemoApproval()
+    }
+
+    @objc private func handleTriggerDemoFileApprovals() {
+        triggerDemoFileApprovals()
+    }
+
+    @objc private func handleTriggerDemoStall() {
+        triggerDemoStall()
     }
 
     @objc private func handleTriggerDemoMultiApproval() {
@@ -542,7 +626,8 @@ public final class AppCoordinator: NSObject {
             do {
                 _ = try hookConfigManager.install(
                     hookBridgePath: resolveHookBridgePath(),
-                    approvalTimeoutSeconds: seconds
+                    approvalTimeoutSeconds: seconds,
+                    approvalMode: configuredApprovalMode
                 )
             } catch {
                 showAlert(
@@ -550,6 +635,52 @@ public final class AppCoordinator: NSObject {
                     message: error.localizedDescription
                 )
             }
+        }
+    }
+
+    @objc private func handleSelectApprovalMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = ApprovalManagementMode(rawValue: raw) else {
+            return
+        }
+        configuredApprovalMode = mode
+
+        if hookConfigManager.isInstalled() {
+            do {
+                _ = try hookConfigManager.install(
+                    hookBridgePath: resolveHookBridgePath(),
+                    approvalTimeoutSeconds: configuredApprovalTimeoutSeconds,
+                    approvalMode: mode
+                )
+            } catch {
+                showAlert(
+                    title: "切换审批托管模式失败",
+                    message: error.localizedDescription
+                )
+            }
+        }
+    }
+
+    @objc private func handleClearSavedApprovalRules() {
+        store.clearSavedApprovalRules()
+    }
+
+    @objc private func handleUpgradeAgyHooks() {
+        let bridgePath = resolveHookBridgePath()
+        do {
+            let backup = try hookConfigManager.install(
+                hookBridgePath: bridgePath,
+                approvalTimeoutSeconds: configuredApprovalTimeoutSeconds,
+                approvalMode: configuredApprovalMode
+            )
+            store.isAgyHookInstalled = true
+            let backupNote = backup.map { "\n已备份原配置：\($0.lastPathComponent)" } ?? ""
+            showAlert(
+                title: "升级完成",
+                message: "已将 PreToolUse 升级为全工具匹配（\(configuredApprovalMode.shortTitle)）。请新开或重启 agy 会话生效。\(backupNote)"
+            )
+        } catch {
+            showAlert(title: "升级失败", message: error.localizedDescription)
         }
     }
 
@@ -572,7 +703,7 @@ public final class AppCoordinator: NSObject {
         let timeoutLabel = Self.formatApprovalTimeout(configuredApprovalTimeoutSeconds)
         let alert = NSAlert()
         alert.messageText = "安装 agy CLI 深度审批钩子？"
-        alert.informativeText = "将把 ai-dynamic-island 写入 \(hookConfigManager.configURL.path)，原文件会自动备份为 .bak。\n\n审批等待时长：\(timeoutLabel)（\(configuredApprovalTimeoutSeconds) 秒）\n桥接程序：\(bridgePath)"
+        alert.informativeText = "将把 ai-dynamic-island 写入 \(hookConfigManager.configURL.path)，原文件会自动备份为 .bak。\n\n审批托管模式：\(configuredApprovalMode.localizedTitle)\n审批等待时长：\(timeoutLabel)（\(configuredApprovalTimeoutSeconds) 秒）\n桥接程序：\(bridgePath)"
         alert.addButton(withTitle: "确认安装")
         alert.addButton(withTitle: "取消")
 
@@ -581,13 +712,14 @@ public final class AppCoordinator: NSObject {
             do {
                 let backup = try hookConfigManager.install(
                     hookBridgePath: bridgePath,
-                    approvalTimeoutSeconds: configuredApprovalTimeoutSeconds
+                    approvalTimeoutSeconds: configuredApprovalTimeoutSeconds,
+                    approvalMode: configuredApprovalMode
                 )
                 store.isAgyHookInstalled = true
                 let backupNote = backup.map { "\n已备份原配置：\($0.lastPathComponent)" } ?? ""
                 showAlert(
                     title: "安装完成",
-                    message: "下次 agy CLI 运行工具审批时将自动唤醒灵动岛（等待时长：\(timeoutLabel)）。\(backupNote)"
+                    message: "下次 agy CLI 运行工具审批时将自动唤醒灵动岛（模式：\(configuredApprovalMode.shortTitle)，等待时长：\(timeoutLabel)）。\(backupNote)"
                 )
             } catch {
                 showAlert(title: "安装失败", message: error.localizedDescription)
@@ -616,6 +748,161 @@ public final class AppCoordinator: NSObject {
             timeoutSeconds: 115
         )
         _ = store.enqueueApproval(request)
+    }
+
+    public func triggerDemoFileApprovals() {
+        let suffix = String(UUID().uuidString.prefix(6))
+        let workspacePath = FileManager.default.currentDirectoryPath
+        let fileEdit = ApprovalRequest(
+            id: "demo-file-edit-\(suffix)",
+            agentID: "agy:demo-session",
+            agentName: "agy CLI",
+            company: .google,
+            conversationID: "ai-dynamic-island",
+            toolName: "edit_file",
+            commandPreview: "\(workspacePath)/Sources/IslandCore/Models.swift",
+            workingDirectory: workspacePath,
+            reason: "文件编辑权限审批",
+            riskLevel: .fileWrite,
+            timeoutSeconds: configuredApprovalTimeoutSeconds
+        )
+        let fileAccess = ApprovalRequest(
+            id: "demo-file-access-\(suffix)",
+            agentID: "agy:demo-session",
+            agentName: "agy CLI",
+            company: .google,
+            conversationID: "ai-dynamic-island",
+            toolName: "read_file",
+            commandPreview: "\(NSHomeDirectory())/.gemini/config/hooks.json",
+            workingDirectory: workspacePath,
+            reason: "访问工作区外文件",
+            riskLevel: .fileAccess,
+            timeoutSeconds: configuredApprovalTimeoutSeconds
+        )
+        _ = store.enqueueApproval(fileEdit)
+        _ = store.enqueueApproval(fileAccess)
+    }
+
+    public func triggerDemoStall() {
+        let toolCallID = "demo-stall-\(UUID().uuidString.prefix(6))"
+        let startedEvent = ToolActivityEvent(
+            toolCallID: toolCallID,
+            agentID: "agy:demo-session",
+            agentName: "agy CLI",
+            company: .google,
+            conversationID: "ai-dynamic-island",
+            toolName: "read_file",
+            preview: "~/.gemini/config/hooks.json",
+            workingDirectory: FileManager.default.currentDirectoryPath,
+            phase: .started,
+            isCommandTool: false,
+            timestamp: Date()
+        )
+        handleIncomingToolActivity(startedEvent)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(8))
+            guard !Task.isCancelled, let self else { return }
+            var finished = startedEvent
+            finished.phase = .finished
+            finished.timestamp = Date()
+            self.handleIncomingToolActivity(finished)
+        }
+    }
+
+    private func handleIncomingToolActivity(_ event: ToolActivityEvent) {
+        store.handleToolActivity(event)
+        syncStallWatchdogTask()
+    }
+
+    private func syncStallWatchdogTask() {
+        guard !store.inFlightTools.isEmpty else {
+            stallWatchdogTask?.cancel()
+            stallWatchdogTask = nil
+            return
+        }
+        guard stallWatchdogTask == nil else {
+            return
+        }
+        stallWatchdogTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled, let self else { return }
+                guard !self.store.inFlightTools.isEmpty else {
+                    self.stallWatchdogTask = nil
+                    return
+                }
+                await self.evaluateInFlightToolStalls()
+                if self.store.inFlightTools.isEmpty {
+                    self.stallWatchdogTask = nil
+                    return
+                }
+            }
+        }
+    }
+
+    private func evaluateInFlightToolStalls() async {
+        var activeChildByAgent: [String: Bool] = [:]
+        if store.hasInFlightCommandTool {
+            let candidatePIDsByAgent = buildCandidatePIDsForInFlightCommandAgents()
+            let detector = self.processDetector
+            activeChildByAgent = await Task.detached(priority: .utility) {
+                var results: [String: Bool] = [:]
+                for (agentID, pids) in candidatePIDsByAgent {
+                    results[agentID] = detector.hasActiveChildProcess(forParentPIDs: pids)
+                }
+                return results
+            }.value
+        }
+
+        _ = store.detectStalledTools(
+            now: Date(),
+            agentHasActiveChildProcess: { agentID in
+                activeChildByAgent[agentID] ?? false
+            }
+        )
+    }
+
+    private func buildCandidatePIDsForInFlightCommandAgents() -> [String: Set<Int32>] {
+        var result: [String: Set<Int32>] = [:]
+        let allFallbackAgy = store.allAgents.values.filter {
+            $0.source == .agyCLI && !$0.isDeepIntegrated && $0.processIdentifier != nil
+        }
+
+        for record in store.inFlightTools.values where record.isCommandTool && !record.observedChildProcess && !record.hasNotifiedStall {
+            var pids = result[record.agentID] ?? []
+            if let pid = store.allAgents[record.agentID]?.processIdentifier {
+                pids.insert(pid)
+            }
+            if pids.isEmpty {
+                let targetWorkspace = record.workingDirectory ?? store.allAgents[record.agentID]?.workspacePath
+                if let targetWorkspace {
+                    let normalizedTarget = URL(fileURLWithPath: targetWorkspace)
+                        .standardizedFileURL
+                        .resolvingSymlinksInPath()
+                        .path
+                    for fallback in allFallbackAgy {
+                        guard let pid = fallback.processIdentifier,
+                              let fbWorkspace = fallback.workspacePath else { continue }
+                        let normalizedFB = URL(fileURLWithPath: fbWorkspace)
+                            .standardizedFileURL
+                            .resolvingSymlinksInPath()
+                            .path
+                        if normalizedFB == normalizedTarget {
+                            pids.insert(pid)
+                        }
+                    }
+                }
+                if pids.isEmpty {
+                    for fallback in allFallbackAgy {
+                        if let pid = fallback.processIdentifier {
+                            pids.insert(pid)
+                        }
+                    }
+                }
+            }
+            result[record.agentID] = pids
+        }
+        return result
     }
 
     public func triggerDemoMultiApproval() {

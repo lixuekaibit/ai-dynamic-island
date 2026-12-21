@@ -6,19 +6,44 @@ public struct PersistedPendingTasksSnapshot: Codable, Equatable, Sendable {
     public var activeApprovalsAtSave: [ApprovalRequest]
     public var retainedApprovals: [RetainedApprovalTask]
     public var extensionNotices: [ExtensionNotice]
+    public var savedApprovalRules: [SimilarApprovalRule]
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion
+        case savedAt
+        case activeApprovalsAtSave
+        case retainedApprovals
+        case extensionNotices
+        case savedApprovalRules
+    }
 
     public init(
         schemaVersion: Int = 1,
         savedAt: Date = Date(),
         activeApprovalsAtSave: [ApprovalRequest] = [],
         retainedApprovals: [RetainedApprovalTask] = [],
-        extensionNotices: [ExtensionNotice] = []
+        extensionNotices: [ExtensionNotice] = [],
+        savedApprovalRules: [SimilarApprovalRule] = []
     ) {
         self.schemaVersion = schemaVersion
         self.savedAt = savedAt
         self.activeApprovalsAtSave = activeApprovalsAtSave
         self.retainedApprovals = retainedApprovals
         self.extensionNotices = extensionNotices
+        self.savedApprovalRules = savedApprovalRules
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+        self.savedAt = try container.decode(Date.self, forKey: .savedAt)
+        self.activeApprovalsAtSave = try container.decode([ApprovalRequest].self, forKey: .activeApprovalsAtSave)
+        self.retainedApprovals = try container.decode([RetainedApprovalTask].self, forKey: .retainedApprovals)
+        self.extensionNotices = try container.decode([ExtensionNotice].self, forKey: .extensionNotices)
+        self.savedApprovalRules = try container.decodeIfPresent(
+            [SimilarApprovalRule].self,
+            forKey: .savedApprovalRules
+        ) ?? []
     }
 }
 

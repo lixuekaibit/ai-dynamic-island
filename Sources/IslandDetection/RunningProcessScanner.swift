@@ -24,6 +24,7 @@ public struct ObservedDesktopApp: Hashable, Sendable {
 
 public struct ObservedProcess: Hashable, Sendable {
     public let pid: Int32
+    public let parentPID: Int32?
     public let executableName: String
     public let executablePath: String
     public let arguments: [String]
@@ -31,12 +32,14 @@ public struct ObservedProcess: Hashable, Sendable {
 
     public init(
         pid: Int32,
+        parentPID: Int32? = nil,
         executableName: String,
         executablePath: String,
         arguments: [String] = [],
         workingDirectory: String? = nil
     ) {
         self.pid = pid
+        self.parentPID = parentPID
         self.executableName = executableName
         self.executablePath = executablePath
         self.arguments = arguments
@@ -125,12 +128,14 @@ public struct MacOSSystemProcessQuery: SystemProcessQuerying {
             }
 
             let shouldInspectDetails = InstalledAICatalog.matchCLIAgent(executableName: executableName) != nil
+            let parentPID = Self.readParentPID(pid: pid)
             let arguments = shouldInspectDetails ? Self.readProcessArguments(pid: pid) : []
             let workingDirectory = shouldInspectDetails ? Self.readWorkingDirectory(pid: pid) : nil
 
             processes.append(
                 ObservedProcess(
                     pid: pid,
+                    parentPID: parentPID,
                     executableName: executableName,
                     executablePath: path,
                     arguments: arguments,
@@ -140,6 +145,16 @@ public struct MacOSSystemProcessQuery: SystemProcessQuerying {
         }
 
         return processes
+    }
+
+    private static func readParentPID(pid: Int32) -> Int32? {
+        var info = proc_bsdinfo()
+        let size = MemoryLayout<proc_bsdinfo>.size
+        let result = Darwin.proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, Int32(size))
+        guard result == size else {
+            return nil
+        }
+        return Int32(info.pbi_ppid)
     }
 
     private static func readWorkingDirectory(pid: Int32) -> String? {
@@ -415,6 +430,25 @@ public struct RunningAIDetector: Sendable {
         }
 
         return (sessionAgents + serviceAgents).sorted(by: Self.sortAgents)
+    }
+
+    public func hasActiveChildProcess(forParentPIDs parentPIDs: Set<Int32>) -> Bool {
+        guard !parentPIDs.isEmpty else {
+            return false
+        }
+        for process in query.runningCLIProcesses() {
+            guard let ppid = process.parentPID, parentPIDs.contains(ppid) else {
+                continue
+            }
+            let normalizedName = process.executableName
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            if Self.excludedCLIExecutableNames.contains(normalizedName) {
+                continue
+            }
+            return true
+        }
+        return false
     }
 
     private static func isNonSessionCLIProcess(

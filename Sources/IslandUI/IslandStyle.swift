@@ -219,6 +219,18 @@ enum IslandPalette {
                 background: amber.opacity(0.16),
                 border: amber.opacity(0.38)
             )
+        case .fileAccess:
+            return (
+                foreground: Color(red: 0.990, green: 0.805, blue: 0.420),
+                background: amber.opacity(0.14),
+                border: amber.opacity(0.36)
+            )
+        case .externalTool:
+            return (
+                foreground: wavePurple,
+                background: wavePurple.opacity(0.16),
+                border: wavePurple.opacity(0.42)
+            )
         case .fileWrite:
             return (
                 foreground: skyAccent,
