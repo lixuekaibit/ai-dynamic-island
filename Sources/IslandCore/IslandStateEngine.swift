@@ -107,20 +107,6 @@ public struct IslandState: Equatable, Sendable {
     public var visibleRunningAgents: [AgentInstance] {
         let liveAgents = allAgents.values.filter { $0.status.isLiveRunning }
 
-        // Collect active deep-integrated agy socket sessions per standardized workspace path
-        // (preserving multiplicity) and count unscoped sessions without a workspace path so
-        // matching process-scanned fallback agy rows are superseded in real time without
-        // losing idle terminals after Stop or extra terminals in the same directory.
-        var deepScopedPaths: [String] = []
-        var unscopedDeepCount = 0
-        for agent in liveAgents where agent.source == .agyCLI && agent.isDeepIntegrated {
-            if let key = Self.normalizedWorkspacePath(agent.workspacePath) {
-                deepScopedPaths.append(key)
-            } else {
-                unscopedDeepCount += 1
-            }
-        }
-
         let sortedLive = liveAgents.sorted { lhs, rhs in
             if lhs.isDeepIntegrated != rhs.isDeepIntegrated {
                 return lhs.isDeepIntegrated
@@ -135,20 +121,75 @@ public struct IslandState: Equatable, Sendable {
             return lhs.id < rhs.id
         }
 
+        // Track live deep-integrated agy socket sessions so matching process-scanned
+        // fallback agy rows are superseded in real time without losing idle terminals
+        // after Stop or extra terminals in the same directory.
+        struct DeepEntry {
+            let index: Int
+            let pid: Int32?
+            let normalizedPath: String?
+        }
+
+        var deepEntries: [DeepEntry] = []
+        for (index, agent) in sortedLive.enumerated()
+        where agent.source == .agyCLI && agent.isDeepIntegrated {
+            deepEntries.append(
+                DeepEntry(
+                    index: index,
+                    pid: agent.processIdentifier,
+                    normalizedPath: Self.normalizedWorkspacePath(agent.workspacePath)
+                )
+            )
+        }
+
+        var matchedDeepIndices = Set<Int>()
         var supersededIndices = Set<Int>()
-        var unmatchedFallbackEntries: [(index: Int, path: String?)] = []
+        var enrichedDeepTerminalByIndex: [Int: TerminalSessionInfo] = [:]
+        var stage1aCandidates: [(index: Int, path: String?)] = []
+
+        // Stage 0: Exact PID match takes top priority and enriches terminal info with the
+        // freshest scanned metadata (e.g. renamed Zellij pane titles).
+        for (index, agent) in sortedLive.enumerated()
+        where agent.source == .agyCLI && !agent.isDeepIntegrated {
+            if let fallbackPID = agent.processIdentifier,
+               let deepEntry = deepEntries.first(where: {
+                   !matchedDeepIndices.contains($0.index) && $0.pid == fallbackPID
+               }) {
+                matchedDeepIndices.insert(deepEntry.index)
+                supersededIndices.insert(index)
+                if let scannedTerm = agent.terminalInfo {
+                    let current = enrichedDeepTerminalByIndex[deepEntry.index]
+                        ?? sortedLive[deepEntry.index].terminalInfo
+                    enrichedDeepTerminalByIndex[deepEntry.index] = current?.enriched(with: scannedTerm)
+                        ?? scannedTerm
+                }
+            } else {
+                stage1aCandidates.append(
+                    (index: index, path: Self.normalizedWorkspacePath(agent.workspacePath))
+                )
+            }
+        }
 
         // Stage 1a: Prefer exact workspace matches before prefix matches so nested/sibling
         // workspaces stay accurate regardless of process sort order.
-        for (index, agent) in sortedLive.enumerated()
-        where agent.source == .agyCLI && !agent.isDeepIntegrated {
-            let fallbackPath = Self.normalizedWorkspacePath(agent.workspacePath)
-            if let fallbackPath,
-               let exactIndex = deepScopedPaths.firstIndex(of: fallbackPath) {
-                deepScopedPaths.remove(at: exactIndex)
-                supersededIndices.insert(index)
+        var unmatchedFallbackEntries: [(index: Int, path: String?)] = []
+        for entry in stage1aCandidates {
+            if let fallbackPath = entry.path,
+               let deepEntry = deepEntries.first(where: {
+                   !matchedDeepIndices.contains($0.index) && $0.normalizedPath == fallbackPath
+               }) {
+                matchedDeepIndices.insert(deepEntry.index)
+                supersededIndices.insert(entry.index)
+                if let scannedTerm = sortedLive[entry.index].terminalInfo {
+                    let current = enrichedDeepTerminalByIndex[deepEntry.index]
+                        ?? sortedLive[deepEntry.index].terminalInfo
+                    if current == nil || TerminalSessionInfo.nonEmpty(current?.paneTitle) == nil {
+                        enrichedDeepTerminalByIndex[deepEntry.index] = current?.enriched(with: scannedTerm)
+                            ?? scannedTerm
+                    }
+                }
             } else {
-                unmatchedFallbackEntries.append((index: index, path: fallbackPath))
+                unmatchedFallbackEntries.append(entry)
             }
         }
 
@@ -157,9 +198,23 @@ public struct IslandState: Equatable, Sendable {
         stillUnmatchedIndices.reserveCapacity(unmatchedFallbackEntries.count)
         for entry in unmatchedFallbackEntries {
             if let fallbackPath = entry.path,
-               let prefixIndex = deepScopedPaths.firstIndex(where: { Self.pathsAreRelated($0, fallbackPath) }) {
-                deepScopedPaths.remove(at: prefixIndex)
+               let deepEntry = deepEntries.first(where: {
+                   guard !matchedDeepIndices.contains($0.index),
+                         let deepPath = $0.normalizedPath else {
+                       return false
+                   }
+                   return Self.pathsAreRelated(deepPath, fallbackPath)
+               }) {
+                matchedDeepIndices.insert(deepEntry.index)
                 supersededIndices.insert(entry.index)
+                if let scannedTerm = sortedLive[entry.index].terminalInfo {
+                    let current = enrichedDeepTerminalByIndex[deepEntry.index]
+                        ?? sortedLive[deepEntry.index].terminalInfo
+                    if current == nil || TerminalSessionInfo.nonEmpty(current?.paneTitle) == nil {
+                        enrichedDeepTerminalByIndex[deepEntry.index] = current?.enriched(with: scannedTerm)
+                            ?? scannedTerm
+                    }
+                }
             } else {
                 stillUnmatchedIndices.append(entry.index)
             }
@@ -167,7 +222,7 @@ public struct IslandState: Equatable, Sendable {
 
         // Stage 2: Supersede remaining unmatched fallback rows using unmatched deep sessions
         // (including cross-workspace resumed conversations) and unscoped deep sessions.
-        let remainingUnmatchedDeepCount = deepScopedPaths.count + unscopedDeepCount
+        let remainingUnmatchedDeepCount = deepEntries.count - matchedDeepIndices.count
         if remainingUnmatchedDeepCount > 0 && !stillUnmatchedIndices.isEmpty {
             for index in stillUnmatchedIndices.prefix(remainingUnmatchedDeepCount) {
                 supersededIndices.insert(index)
@@ -177,7 +232,13 @@ public struct IslandState: Equatable, Sendable {
         var result: [AgentInstance] = []
         result.reserveCapacity(sortedLive.count - supersededIndices.count)
         for (index, agent) in sortedLive.enumerated() where !supersededIndices.contains(index) {
-            result.append(agent)
+            if let enrichedTerminal = enrichedDeepTerminalByIndex[index] {
+                var enrichedAgent = agent
+                enrichedAgent.terminalInfo = enrichedTerminal
+                result.append(enrichedAgent)
+            } else {
+                result.append(agent)
+            }
         }
         return result
     }
@@ -296,10 +357,18 @@ public struct IslandState: Equatable, Sendable {
             if merged.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
                 merged.bundleIdentifier = previous.bundleIdentifier
             }
+            if let incomingTerm = merged.terminalInfo {
+                if let prevTerm = previous.terminalInfo,
+                   incomingTerm.canInheritMetadata(from: prevTerm) {
+                    merged.terminalInfo = prevTerm.enriched(with: incomingTerm)
+                }
+            } else {
+                merged.terminalInfo = previous.terminalInfo
+            }
         }
         allAgents[merged.id] = merged
 
-        if merged.status == .completed || merged.status == .error {
+        if merged.status == .completed || merged.status == .error || merged.status == .idle {
             clearInFlightTools(forAgentID: merged.id)
         }
 
@@ -345,25 +414,136 @@ public struct IslandState: Equatable, Sendable {
         allAgents.removeValue(forKey: id)
     }
 
+    @discardableResult
+    public mutating func markAgentInterrupted(id: String, now: Date = Date()) -> Bool {
+        guard var agent = allAgents[id], agent.status.isWorking else {
+            return false
+        }
+        agent.status = .idle
+        agent.lastUpdated = now
+        allAgents[id] = agent
+        clearInFlightTools(forAgentID: id)
+        return true
+    }
+
+    public mutating func enrichDeepAgentTerminalInfo(from fallbackAgents: [AgentInstance]) {
+        guard !fallbackAgents.isEmpty else { return }
+
+        let deepIDs = allAgents.compactMap { id, agent -> String? in
+            guard agent.source == .agyCLI,
+                  agent.isDeepIntegrated,
+                  agent.status.isLiveRunning else {
+                return nil
+            }
+            return id
+        }.sorted()
+        guard !deepIDs.isEmpty else { return }
+
+        var matchedDeepIDs = Set<String>()
+        var matchedFallbackIndices = Set<Int>()
+
+        func applyEnrichment(deepID: String, from fallback: AgentInstance) {
+            guard var deepAgent = allAgents[deepID] else { return }
+            var changed = false
+            if let scannedTerm = fallback.terminalInfo {
+                let mergedTerm = deepAgent.terminalInfo?.enriched(with: scannedTerm) ?? scannedTerm
+                if mergedTerm != deepAgent.terminalInfo {
+                    deepAgent.terminalInfo = mergedTerm
+                    changed = true
+                }
+            }
+            if deepAgent.processIdentifier == nil, let pid = fallback.processIdentifier {
+                deepAgent.processIdentifier = pid
+                changed = true
+            }
+            if changed {
+                allAgents[deepID] = deepAgent
+            }
+            matchedDeepIDs.insert(deepID)
+        }
+
+        // Priority 1: Exact processIdentifier match.
+        for deepID in deepIDs {
+            guard let pid = allAgents[deepID]?.processIdentifier else { continue }
+            if let fallbackIndex = fallbackAgents.indices.first(where: {
+                !matchedFallbackIndices.contains($0) && fallbackAgents[$0].processIdentifier == pid
+            }) {
+                matchedFallbackIndices.insert(fallbackIndex)
+                applyEnrichment(deepID: deepID, from: fallbackAgents[fallbackIndex])
+            }
+        }
+
+        // Priority 2: Matching non-empty (multiplexer, multiplexerSession, paneID).
+        for deepID in deepIDs where !matchedDeepIDs.contains(deepID) {
+            guard let deepTerm = allAgents[deepID]?.terminalInfo,
+                  TerminalSessionInfo.nonEmpty(deepTerm.paneID) != nil else {
+                continue
+            }
+            if let fallbackIndex = fallbackAgents.indices.first(where: { idx in
+                guard !matchedFallbackIndices.contains(idx),
+                      let fbTerm = fallbackAgents[idx].terminalInfo else {
+                    return false
+                }
+                return deepTerm.matchesPane(of: fbTerm)
+            }) {
+                matchedFallbackIndices.insert(fallbackIndex)
+                applyEnrichment(deepID: deepID, from: fallbackAgents[fallbackIndex])
+            }
+        }
+
+        // Priority 3: Unique standardized workspacePath match across remaining unmatched rows.
+        var unmatchedDeepByPath: [String: [String]] = [:]
+        for deepID in deepIDs where !matchedDeepIDs.contains(deepID) {
+            if let path = Self.normalizedWorkspacePath(allAgents[deepID]?.workspacePath) {
+                unmatchedDeepByPath[path, default: []].append(deepID)
+            }
+        }
+
+        var unmatchedFallbackByPath: [String: [Int]] = [:]
+        for idx in fallbackAgents.indices where !matchedFallbackIndices.contains(idx) {
+            if let path = Self.normalizedWorkspacePath(fallbackAgents[idx].workspacePath) {
+                unmatchedFallbackByPath[path, default: []].append(idx)
+            }
+        }
+
+        for (path, matchingDeepIDs) in unmatchedDeepByPath where matchingDeepIDs.count == 1 {
+            guard let matchingFallbacks = unmatchedFallbackByPath[path],
+                  matchingFallbacks.count == 1 else {
+                continue
+            }
+            let fallbackIndex = matchingFallbacks[0]
+            matchedFallbackIndices.insert(fallbackIndex)
+            applyEnrichment(deepID: matchingDeepIDs[0], from: fallbackAgents[fallbackIndex])
+        }
+    }
+
     public mutating func pruneOrphanedDeepAgySessions(
         liveFallbackAgyAgents: [AgentInstance],
         excludingIDs: Set<String> = [],
         now: Date = Date(),
         graceInterval: TimeInterval = 5.0
     ) {
-        // Only prune when no interactive agy OS processes exist at all.
-        // A live terminal can host a resumed conversation from another workspace,
-        // so workspace mismatch against process CWDs must not prune deep sessions.
-        guard liveFallbackAgyAgents.isEmpty else {
-            return
-        }
+        let liveFallbackPIDs = Set(liveFallbackAgyAgents.compactMap(\.processIdentifier))
+        let pendingApprovalAgentIDs = Set(approvalQueue.map(\.agentID))
 
         let staleIDs = allAgents.compactMap { id, agent -> String? in
             guard agent.source == .agyCLI,
                   agent.isDeepIntegrated,
                   !excludingIDs.contains(id),
-                  agent.status.isLiveRunning,
+                  agent.status.isLiveRunning else {
+                return nil
+            }
+            if let pid = agent.processIdentifier {
+                if !liveFallbackPIDs.contains(pid) && !pendingApprovalAgentIDs.contains(id) {
+                    return id
+                }
+                return nil
+            }
+            // Without a PID, only prune when no interactive agy OS processes exist at all,
+            // so a cross-workspace resumed conversation is never falsely pruned.
+            guard liveFallbackAgyAgents.isEmpty,
                   agent.status != .waitingApproval,
+                  !pendingApprovalAgentIDs.contains(id),
                   now.timeIntervalSince(agent.lastUpdated) >= graceInterval else {
                 return nil
             }
@@ -371,6 +551,7 @@ public struct IslandState: Equatable, Sendable {
         }
         for id in staleIDs {
             allAgents.removeValue(forKey: id)
+            clearInFlightTools(forAgentID: id)
         }
     }
 
@@ -1282,18 +1463,77 @@ public final class IslandStore {
         state.removeAgent(id: id)
     }
 
+    @discardableResult
+    public func markAgentInterrupted(id: String, now: Date = Date()) -> Bool {
+        let prevQueue = state.approvalQueue
+        let prevRetained = state.retainedApprovals
+        let prevNotices = state.extensionNotices
+        let previousAlertID: String?
+        if case .extensionAlert(let active) = state.presentationMode {
+            previousAlertID = active.id
+        } else {
+            previousAlertID = nil
+        }
+
+        let changed = state.markAgentInterrupted(id: id, now: now)
+        guard changed else { return false }
+
+        let currentAlertID: String?
+        if case .extensionAlert(let active) = state.presentationMode {
+            currentAlertID = active.id
+        } else {
+            currentAlertID = nil
+        }
+        if previousAlertID != nil && currentAlertID == nil {
+            cancelExtensionAlertTask()
+            isExtensionAlertHovered = false
+            syncApprovalAutoParkTimer()
+        }
+
+        persistIfChanged(prevQueue: prevQueue, prevRetained: prevRetained, prevNotices: prevNotices, now: now)
+        return true
+    }
+
+    public func enrichDeepAgentTerminalInfo(from fallbackAgents: [AgentInstance]) {
+        state.enrichDeepAgentTerminalInfo(from: fallbackAgents)
+    }
+
     public func pruneOrphanedDeepAgySessions(
         liveFallbackAgyAgents: [AgentInstance],
         excludingIDs: Set<String> = [],
         now: Date = Date(),
         graceInterval: TimeInterval = 5.0
     ) {
+        let prevQueue = state.approvalQueue
+        let prevRetained = state.retainedApprovals
+        let prevNotices = state.extensionNotices
+        let previousAlertID: String?
+        if case .extensionAlert(let active) = state.presentationMode {
+            previousAlertID = active.id
+        } else {
+            previousAlertID = nil
+        }
+
         state.pruneOrphanedDeepAgySessions(
             liveFallbackAgyAgents: liveFallbackAgyAgents,
             excludingIDs: excludingIDs,
             now: now,
             graceInterval: graceInterval
         )
+
+        let currentAlertID: String?
+        if case .extensionAlert(let active) = state.presentationMode {
+            currentAlertID = active.id
+        } else {
+            currentAlertID = nil
+        }
+        if previousAlertID != nil && currentAlertID == nil {
+            cancelExtensionAlertTask()
+            isExtensionAlertHovered = false
+            syncApprovalAutoParkTimer()
+        }
+
+        persistIfChanged(prevQueue: prevQueue, prevRetained: prevRetained, prevNotices: prevNotices, now: now)
     }
 
     public func replaceDetectedAgents(

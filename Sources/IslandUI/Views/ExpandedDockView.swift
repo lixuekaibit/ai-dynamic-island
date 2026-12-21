@@ -508,8 +508,10 @@ private struct AgentRowTile: View {
 
                     if agent.status.isWorking {
                         MiniWorkingPulseView(isAnimating: true)
+                            .fixedSize()
                     } else {
                         statusDot(for: agent.status)
+                            .fixedSize()
                     }
                 }
 
@@ -522,13 +524,17 @@ private struct AgentRowTile: View {
             Spacer(minLength: 6)
 
             Button(action: onFocus) {
-                Text(agent.quickActionLabel)
+                Text(actionButtonTitle)
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(IslandPalette.skyAccent)
-                    .padding(.horizontal, 10)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 5)
+                    .frame(width: 80)
             }
             .buttonStyle(IslandPillButtonStyle(isHighlighted: isHovered))
+            .accessibilityLabel(actionButtonTitle)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
@@ -543,6 +549,13 @@ private struct AgentRowTile: View {
         .onHover { hovering in
             isHovered = hovering
         }
+    }
+
+    private var actionButtonTitle: String {
+        if let badge = agent.terminalInfo?.displayBadge {
+            return badge
+        }
+        return agent.quickActionLabel
     }
 
     private var rowBorderColor: Color {

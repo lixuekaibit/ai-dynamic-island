@@ -230,6 +230,38 @@ final class IslandSocketIPCTests: XCTestCase {
         XCTAssertEqual(received[1].phase, .finished)
     }
 
+    func testSessionRuntimeInfoDeliveryRoundTrip() async throws {
+        let socketPath = makeSocketPath()
+        let runtimeInfos = AsyncRecorder<AgentSessionRuntimeInfo>()
+
+        let server = IslandSocketServer(
+            socketPath: socketPath,
+            handlers: .init(
+                onSessionRuntimeInfo: { await runtimeInfos.append($0) }
+            )
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let observedAt = Date(timeIntervalSince1970: 1_735_000_000.25)
+        let info = AgentSessionRuntimeInfo(
+            agentID: "agy:conv-rt-1",
+            conversationID: "conv-rt-1",
+            transcriptPath: "/Users/dev/.agy/conv-rt-1.jsonl",
+            lsAddress: "127.0.0.1:43210",
+            csrfToken: "csrf-xyz",
+            agentPID: 5678,
+            observedAt: observedAt
+        )
+
+        let client = IslandSocketClient(socketPath: socketPath)
+        try client.sendOneWay(.sessionRuntimeInfo(info))
+
+        let received = try await runtimeInfos.waitForCount(1)
+        XCTAssertEqual(received.count, 1)
+        XCTAssertEqual(received.first, info)
+    }
+
     func testBlockingApprovalDecisionsRoundTrip() async throws {
         let decisions: [(ApprovalDecisionKind, String?, [String])] = [
             (.allowOnce, nil, []),

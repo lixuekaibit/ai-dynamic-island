@@ -114,11 +114,20 @@ struct HookBridgeMain {
             mode = .notifyOnly
         }
 
+        let environment = ProcessInfo.processInfo.environment
         let ancestorAgyPID = resolveAncestorAgyPID()
+        let tty = ancestorAgyPID.flatMap(resolveControllingTTY(for:)) ?? resolveControllingTTY(for: Darwin.getpid())
+        let terminalInfo = TerminalSessionInfo.fromEnvironment(environment, tty: tty)
         let client = IslandSocketClient(socketPath: socketPath)
         var agent = AgyHookTranslator.makeAgentInstance(
             from: input,
             event: event,
+            agentPID: ancestorAgyPID,
+            terminalInfo: terminalInfo
+        )
+        let runtimeInfo = AgyHookTranslator.makeSessionRuntimeInfo(
+            from: input,
+            environment: environment,
             agentPID: ancestorAgyPID
         )
 
@@ -133,6 +142,9 @@ struct HookBridgeMain {
                     try client.sendOneWay(.toolActivity(finishedEvent), connectTimeout: 0.5)
                 }
                 try client.sendOneWay(.agentUpsert(agent), connectTimeout: 0.5)
+                if event != .Stop, let runtimeInfo {
+                    try? client.sendOneWay(.sessionRuntimeInfo(runtimeInfo), connectTimeout: 0.5)
+                }
                 if event == .Stop, let notice = AgyHookTranslator.makeCompletionNotice(from: input) {
                     try client.sendOneWay(.extensionNotice(notice), connectTimeout: 0.5)
                 }
@@ -157,6 +169,9 @@ struct HookBridgeMain {
             agent.status = .running
             do {
                 try client.sendOneWay(.agentUpsert(agent), connectTimeout: 0.5)
+                if let runtimeInfo {
+                    try? client.sendOneWay(.sessionRuntimeInfo(runtimeInfo), connectTimeout: 0.5)
+                }
                 if let startedEvent = AgyHookTranslator.makeToolActivityEvent(
                     from: input,
                     phase: .started,
@@ -185,6 +200,9 @@ struct HookBridgeMain {
         var waitingAgent = agent
         waitingAgent.status = .waitingApproval
         try? client.sendOneWay(.agentUpsert(waitingAgent), connectTimeout: 0.5)
+        if let runtimeInfo {
+            try? client.sendOneWay(.sessionRuntimeInfo(runtimeInfo), connectTimeout: 0.5)
+        }
 
         do {
             let response = try client.requestApproval(request, timeout: TimeInterval(timeout))
@@ -206,12 +224,20 @@ struct HookBridgeMain {
             writeStdout(output)
         } catch {
             writeStderr("[aidi-hook-bridge] PreToolUse fail-open: \(error.localizedDescription)\n")
-            if let startedEvent = AgyHookTranslator.makeToolActivityEvent(
-                from: input,
-                phase: .started,
-                agentPID: ancestorAgyPID
-            ) {
-                try? client.sendOneWay(.toolActivity(startedEvent), connectTimeout: 0.5)
+            if shouldEmitToolStartedAfterApprovalError(error) {
+                if let startedEvent = AgyHookTranslator.makeToolActivityEvent(
+                    from: input,
+                    phase: .started,
+                    agentPID: ancestorAgyPID
+                ) {
+                    try? client.sendOneWay(.toolActivity(startedEvent), connectTimeout: 0.5)
+                }
+            } else if isConnectionClosedError(error) {
+                var idleAgent = waitingAgent
+                idleAgent.status = .idle
+                idleAgent.subtitle = "已中断"
+                idleAgent.lastUpdated = Date()
+                try? client.sendOneWay(.agentUpsert(idleAgent), connectTimeout: 0.5)
             }
             writeStdout(AgyHookTranslator.encodePassThroughOutput())
         }
@@ -590,11 +616,52 @@ struct HookBridgeMain {
         return result
     }
 
+    private static let nonSessionDaemonFlags: Set<String> = [
+        "--daemon",
+        "--managed-daemon"
+    ]
+
+    private static let nonSessionAgySubcommands: Set<String> = [
+        "server",
+        "agentview",
+        "acp",
+        "daemon",
+        "mcp",
+        "help",
+        "version",
+        "remote-control",
+        "mic-serve"
+    ]
+
+    private static func shouldEmitToolStartedAfterApprovalError(_ error: Error) -> Bool {
+        guard let socketError = error as? IslandSocketError else {
+            return false
+        }
+        switch socketError {
+        case .timedOut, .connectionFailed, .socketPathTooLong:
+            return true
+        case .writeFailed, .readFailed, .unexpectedResponse, .invalidPayload:
+            return false
+        }
+    }
+
+    private static func isConnectionClosedError(_ error: Error) -> Bool {
+        guard let socketError = error as? IslandSocketError else {
+            return false
+        }
+        switch socketError {
+        case .readFailed, .writeFailed, .unexpectedResponse:
+            return true
+        case .timedOut, .connectionFailed, .socketPathTooLong, .invalidPayload:
+            return false
+        }
+    }
+
     private static func resolveAncestorAgyPID() -> Int32? {
         var currentPID = Darwin.getppid()
         var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
 
-        for _ in 0..<5 {
+        for _ in 0..<8 {
             guard currentPID > 1 else { break }
             let pathLen = pathBuffer.withUnsafeMutableBytes { rawBuffer -> Int32 in
                 guard let base = rawBuffer.baseAddress else { return 0 }
@@ -604,7 +671,7 @@ struct HookBridgeMain {
                 let bytes = pathBuffer.prefix(Int(pathLen)).map { UInt8(bitPattern: $0) }
                 let path = String(decoding: bytes, as: UTF8.self)
                 let exeName = (path as NSString).lastPathComponent.lowercased()
-                if exeName == "agy" {
+                if exeName == "agy", !isNonSessionAgyProcess(pid: currentPID) {
                     return currentPID
                 }
             }
@@ -621,6 +688,94 @@ struct HookBridgeMain {
             currentPID = parent
         }
         return nil
+    }
+
+    private static func isNonSessionAgyProcess(pid: Int32) -> Bool {
+        let arguments = readProcessArguments(pid: pid)
+        guard arguments.count > 1 else {
+            return false
+        }
+        let tail = arguments.dropFirst()
+        if tail.contains(where: { nonSessionDaemonFlags.contains($0.lowercased()) }) {
+            return true
+        }
+        for arg in tail {
+            if arg.hasPrefix("-") {
+                continue
+            }
+            return nonSessionAgySubcommands.contains(arg.lowercased())
+        }
+        return false
+    }
+
+    private static func readProcessArguments(pid: Int32) -> [String] {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size: Int = 0
+        guard Darwin.sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
+            return []
+        }
+
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard Darwin.sysctl(&mib, 3, &buffer, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
+            return []
+        }
+
+        let argc = buffer.withUnsafeBytes { rawBuffer -> Int32 in
+            rawBuffer.load(as: Int32.self)
+        }
+        guard argc > 0 else {
+            return []
+        }
+
+        var index = MemoryLayout<Int32>.size
+        while index < size && buffer[index] != 0 {
+            index += 1
+        }
+        while index < size && buffer[index] == 0 {
+            index += 1
+        }
+
+        var args: [String] = []
+        args.reserveCapacity(min(Int(argc), 16))
+        while index < size && args.count < Int(argc) {
+            let start = index
+            while index < size && buffer[index] != 0 {
+                index += 1
+            }
+            args.append(String(decoding: buffer[start..<index], as: UTF8.self))
+            index += 1
+        }
+        return args
+    }
+
+    private static func resolveControllingTTY(for pid: Int32) -> String? {
+        guard pid > 0 else { return nil }
+        var bsdInfo = proc_bsdinfo()
+        let size = MemoryLayout<proc_bsdinfo>.size
+        guard Darwin.proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsdInfo, Int32(size)) == size else {
+            return nil
+        }
+        let tdev = bsdInfo.e_tdev
+        guard tdev != 0, tdev != UInt32.max else {
+            return nil
+        }
+        if ((tdev >> 24) & 0xff) == 16 {
+            return String(format: "ttys%03d", tdev & 0xffffff)
+        }
+        var nameBuffer = [CChar](repeating: 0, count: 64)
+        let dev = dev_t(bitPattern: tdev)
+        guard Darwin.devname_r(dev, mode_t(S_IFCHR), &nameBuffer, Int32(nameBuffer.count)) != nil else {
+            return nil
+        }
+        let rawName = nameBuffer.withUnsafeBufferPointer { buffer -> String in
+            guard let base = buffer.baseAddress else { return "" }
+            return String(cString: base)
+        }
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "?", trimmed != "??" else {
+            return nil
+        }
+        return trimmed
     }
 
     private static func writeStdout(_ data: Data) {

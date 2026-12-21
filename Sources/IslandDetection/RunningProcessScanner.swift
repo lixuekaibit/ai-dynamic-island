@@ -29,6 +29,8 @@ public struct ObservedProcess: Hashable, Sendable {
     public let executablePath: String
     public let arguments: [String]
     public let workingDirectory: String?
+    public let environment: [String: String]
+    public let controllingTTY: String?
 
     public init(
         pid: Int32,
@@ -36,7 +38,9 @@ public struct ObservedProcess: Hashable, Sendable {
         executableName: String,
         executablePath: String,
         arguments: [String] = [],
-        workingDirectory: String? = nil
+        workingDirectory: String? = nil,
+        environment: [String: String] = [:],
+        controllingTTY: String? = nil
     ) {
         self.pid = pid
         self.parentPID = parentPID
@@ -44,6 +48,8 @@ public struct ObservedProcess: Hashable, Sendable {
         self.executablePath = executablePath
         self.arguments = arguments
         self.workingDirectory = workingDirectory
+        self.environment = environment
+        self.controllingTTY = controllingTTY
     }
 }
 
@@ -54,6 +60,25 @@ public protocol SystemProcessQuerying: Sendable {
 
 public struct MacOSSystemProcessQuery: SystemProcessQuerying {
     private static let maxPIDPathLength = Int(MAXPATHLEN) * 4
+    private static let capturedEnvironmentKeys: Set<String> = [
+        "TERM_PROGRAM",
+        "TERM_PROGRAM_VERSION",
+        "TERMINAL",
+        "__CFBundleIdentifier",
+        "GHOSTTY_SURFACE_ID",
+        "ZELLIJ",
+        "ZELLIJ_PANE_ID",
+        "ZELLIJ_SESSION_NAME",
+        "ZELLIJ_SESSION_ID",
+        "TMUX",
+        "TMUX_PANE",
+        "ITERM_SESSION_ID",
+        "TERM_SESSION_ID",
+        "WEZTERM_PANE",
+        "KITTY_WINDOW_ID",
+        "WARP_SESSION_ID",
+        "VSCODE_IPC_HOOK_CLI"
+    ]
 
     public init() {}
 
@@ -128,18 +153,20 @@ public struct MacOSSystemProcessQuery: SystemProcessQuerying {
             }
 
             let shouldInspectDetails = InstalledAICatalog.matchCLIAgent(executableName: executableName) != nil
-            let parentPID = Self.readParentPID(pid: pid)
-            let arguments = shouldInspectDetails ? Self.readProcessArguments(pid: pid) : []
+            let bsdInfo = Self.readBSDInfo(pid: pid, includeTTY: shouldInspectDetails)
+            let procArgs = shouldInspectDetails ? Self.readProcessArgumentsAndEnvironment(pid: pid) : (arguments: [], environment: [:])
             let workingDirectory = shouldInspectDetails ? Self.readWorkingDirectory(pid: pid) : nil
 
             processes.append(
                 ObservedProcess(
                     pid: pid,
-                    parentPID: parentPID,
+                    parentPID: bsdInfo.parentPID,
                     executableName: executableName,
                     executablePath: path,
-                    arguments: arguments,
-                    workingDirectory: workingDirectory
+                    arguments: procArgs.arguments,
+                    workingDirectory: workingDirectory,
+                    environment: procArgs.environment,
+                    controllingTTY: bsdInfo.tty
                 )
             )
         }
@@ -147,14 +174,46 @@ public struct MacOSSystemProcessQuery: SystemProcessQuerying {
         return processes
     }
 
-    private static func readParentPID(pid: Int32) -> Int32? {
+    private static func readBSDInfo(pid: Int32, includeTTY: Bool) -> (parentPID: Int32?, tty: String?) {
         var info = proc_bsdinfo()
         let size = MemoryLayout<proc_bsdinfo>.size
         let result = Darwin.proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, Int32(size))
         guard result == size else {
-            return nil
+            return (nil, nil)
         }
-        return Int32(info.pbi_ppid)
+
+        let parentPID = Int32(info.pbi_ppid)
+        guard includeTTY else {
+            return (parentPID, nil)
+        }
+
+        let rawDevice = info.e_tdev
+        guard rawDevice != 0 && rawDevice != UInt32.max else {
+            return (parentPID, nil)
+        }
+
+        let major = (rawDevice >> 24) & 0xff
+        let minor = rawDevice & 0xffffff
+        let tty: String?
+        if major == 16 {
+            tty = String(format: "ttys%03d", minor)
+        } else {
+            var nameBuffer = [CChar](repeating: 0, count: 64)
+            let device = dev_t(bitPattern: rawDevice)
+            if Darwin.devname_r(device, mode_t(S_IFCHR), &nameBuffer, Int32(nameBuffer.count)) != nil {
+                let decoded = nameBuffer.withUnsafeBufferPointer { bufferPointer -> String in
+                    guard let baseAddress = bufferPointer.baseAddress else {
+                        return ""
+                    }
+                    return String(cString: baseAddress)
+                }
+                tty = (decoded.isEmpty || decoded == "??") ? nil : decoded
+            } else {
+                tty = nil
+            }
+        }
+
+        return (parentPID, tty)
     }
 
     private static func readWorkingDirectory(pid: Int32) -> String? {
@@ -172,46 +231,70 @@ public struct MacOSSystemProcessQuery: SystemProcessQuerying {
         }
     }
 
-    private static func readProcessArguments(pid: Int32) -> [String] {
+    private static func readProcessArgumentsAndEnvironment(pid: Int32) -> (arguments: [String], environment: [String: String]) {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var size: Int = 0
         guard Darwin.sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
-            return []
+            return ([], [:])
         }
 
         var buffer = [UInt8](repeating: 0, count: size)
         guard Darwin.sysctl(&mib, 3, &buffer, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
-            return []
+            return ([], [:])
         }
 
+        let actualSize = min(size, buffer.count)
         let argc = buffer.withUnsafeBytes { rawBuffer -> Int32 in
             rawBuffer.load(as: Int32.self)
         }
         guard argc > 0 else {
-            return []
+            return ([], [:])
         }
 
         var index = MemoryLayout<Int32>.size
         // Skip executable path stored before argv[0].
-        while index < size && buffer[index] != 0 {
+        while index < actualSize && buffer[index] != 0 {
             index += 1
         }
-        while index < size && buffer[index] == 0 {
+        while index < actualSize && buffer[index] == 0 {
             index += 1
         }
 
         var args: [String] = []
         args.reserveCapacity(min(Int(argc), 16))
-        while index < size && args.count < Int(argc) {
+        while index < actualSize && args.count < Int(argc) {
             let start = index
-            while index < size && buffer[index] != 0 {
+            while index < actualSize && buffer[index] != 0 {
                 index += 1
             }
-            let slice = Array(buffer[start..<index])
-            args.append(String(decoding: slice, as: UTF8.self))
+            args.append(String(decoding: buffer[start..<index], as: UTF8.self))
             index += 1
         }
-        return args
+
+        var environment: [String: String] = [:]
+        while index < actualSize && buffer[index] == 0 {
+            index += 1
+        }
+
+        while index < actualSize {
+            let start = index
+            while index < actualSize && buffer[index] != 0 {
+                index += 1
+            }
+            if index == start {
+                break
+            }
+            let entry = String(decoding: buffer[start..<index], as: UTF8.self)
+            if let equalsIndex = entry.firstIndex(of: "=") {
+                let key = String(entry[..<equalsIndex])
+                if Self.capturedEnvironmentKeys.contains(key) {
+                    environment[key] = String(entry[entry.index(after: equalsIndex)...])
+                }
+            }
+            index += 1
+        }
+
+        return (args, environment)
     }
 }
 
@@ -222,9 +305,14 @@ public struct RunningAIDetector: Sendable {
     ]
 
     public let query: any SystemProcessQuerying
+    public let terminalMetadataResolver: any TerminalMetadataResolving
 
-    public init(query: any SystemProcessQuerying = MacOSSystemProcessQuery()) {
+    public init(
+        query: any SystemProcessQuerying = MacOSSystemProcessQuery(),
+        terminalMetadataResolver: any TerminalMetadataResolving = LiveTerminalMetadataResolver()
+    ) {
         self.query = query
+        self.terminalMetadataResolver = terminalMetadataResolver
     }
 
     public func detectRunningDesktopAgents(now: Date = Date()) -> [AgentInstance] {
@@ -342,10 +430,27 @@ public struct RunningAIDetector: Sendable {
     ]
 
     public func detectRunningCLIAgents(now: Date = Date()) -> [AgentInstance] {
+        let allProcesses = query.runningCLIProcesses()
+        var zellijExecutableHint: String?
+        var tmuxExecutableHint: String?
+
+        for process in allProcesses {
+            let loweredName = process.executableName
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            if loweredName == "zellij", zellijExecutableHint == nil {
+                zellijExecutableHint = process.executablePath
+            } else if loweredName == "tmux", tmuxExecutableHint == nil {
+                tmuxExecutableHint = process.executablePath
+            }
+        }
+
+        var zellijPaneCache: [String: [String: ResolvedMultiplexerPane]] = [:]
+        var tmuxPaneCache: [String: [String: ResolvedMultiplexerPane]] = [:]
         var singleServiceMatches: [String: (entry: KnownCLIAgent, representativePID: Int32, count: Int)] = [:]
         var sessionAgents: [AgentInstance] = []
 
-        for process in query.runningCLIProcesses() {
+        for process in allProcesses {
             let normalizedName = process.executableName
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
@@ -389,6 +494,65 @@ public struct RunningAIDetector: Sendable {
             // Emit one AgentInstance per running interactive CLI session so multi-terminal workflows are counted accurately.
             let source: AgentSourceKind = entry.id == "agy" ? .agyCLI : .cliProcess
             let subtitle = Self.sessionSubtitle(for: entry, workingDirectory: process.workingDirectory)
+            var terminalInfo = TerminalSessionInfo.fromEnvironment(
+                process.environment,
+                tty: process.controllingTTY
+            )
+
+            if var info = terminalInfo {
+                let mux = info.multiplexer?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let paneID = info.paneID?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                if mux == "zellij",
+                   let sessionName = info.multiplexerSession?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !sessionName.isEmpty {
+                    let panes: [String: ResolvedMultiplexerPane]
+                    if let cached = zellijPaneCache[sessionName] {
+                        panes = cached
+                    } else {
+                        let resolved = terminalMetadataResolver.resolveZellijPanes(
+                            sessionName: sessionName,
+                            zellijExecutableHint: zellijExecutableHint
+                        )
+                        zellijPaneCache[sessionName] = resolved
+                        panes = resolved
+                    }
+
+                    if let paneID, !paneID.isEmpty, let matchedPane = panes[paneID] {
+                        info.paneTitle = matchedPane.paneTitle
+                        info.tabName = matchedPane.tabName
+                        if let resolvedSession = matchedPane.sessionName, !resolvedSession.isEmpty {
+                            info.multiplexerSession = resolvedSession
+                        }
+                        info.isSplitPane = matchedPane.isSplitPane
+                    }
+                } else if mux == "tmux" {
+                    let socketPath = TerminalMetadataParser.extractTmuxSocketPath(from: process.environment["TMUX"])
+                    let cacheKey = socketPath ?? ""
+                    let panes: [String: ResolvedMultiplexerPane]
+                    if let cached = tmuxPaneCache[cacheKey] {
+                        panes = cached
+                    } else {
+                        let resolved = terminalMetadataResolver.resolveTmuxPanes(
+                            socketPath: socketPath,
+                            tmuxExecutableHint: tmuxExecutableHint
+                        )
+                        tmuxPaneCache[cacheKey] = resolved
+                        panes = resolved
+                    }
+
+                    if let paneID, !paneID.isEmpty, let matchedPane = panes[paneID] {
+                        info.paneTitle = matchedPane.paneTitle
+                        info.tabName = matchedPane.tabName
+                        if let resolvedSession = matchedPane.sessionName, !resolvedSession.isEmpty {
+                            info.multiplexerSession = resolvedSession
+                        }
+                        info.isSplitPane = matchedPane.isSplitPane
+                    }
+                }
+
+                terminalInfo = info
+            }
 
             sessionAgents.append(
                 AgentInstance(
@@ -401,6 +565,7 @@ public struct RunningAIDetector: Sendable {
                     workspacePath: process.workingDirectory,
                     processIdentifier: process.pid,
                     bundleIdentifier: nil,
+                    terminalInfo: terminalInfo,
                     lastUpdated: now,
                     isDeepIntegrated: false,
                     quickActionLabel: entry.quickActionLabel

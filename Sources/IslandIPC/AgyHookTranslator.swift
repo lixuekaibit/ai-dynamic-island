@@ -312,10 +312,73 @@ public enum AgyHookTranslator {
         )
     }
 
+    private static let cancelTerminationReasons: Set<String> = [
+        "USER_CANCELED",
+        "USER_CANCELLED",
+        "CANCELED",
+        "CANCELLED",
+        "INTERRUPTED",
+        "SIGINT"
+    ]
+
+    private static let cancelErrorSubstrings: [String] = [
+        "user_canceled",
+        "user_cancelled",
+        "user canceled",
+        "user cancelled",
+        "context canceled",
+        "context.canceled",
+        "canceled by user",
+        "cancelled by user",
+        "interrupted by user",
+        "operation was canceled",
+        "operation was cancelled",
+        "sigint"
+    ]
+
+    public static func isUserCanceled(_ input: AgyHookInput) -> Bool {
+        if let reason = normalizedTerminationReason(input),
+           cancelTerminationReasons.contains(reason) {
+            return true
+        }
+        if let error = nonEmpty(input.error)?.lowercased(),
+           cancelErrorSubstrings.contains(where: { error.contains($0) }) {
+            return true
+        }
+        return false
+    }
+
+    public static func makeSessionRuntimeInfo(
+        from input: AgyHookInput,
+        environment: [String: String] = [:],
+        agentPID: Int32? = nil,
+        now: Date = Date()
+    ) -> AgentSessionRuntimeInfo? {
+        let conversationID = nonEmpty(input.conversationId) ?? "default"
+        let transcriptPath = nonEmpty(input.transcriptPath)
+        let lsAddress = nonEmpty(environment["ANTIGRAVITY_LS_ADDRESS"])
+        let csrfToken = nonEmpty(environment["ANTIGRAVITY_CSRF_TOKEN"])
+
+        guard transcriptPath != nil || lsAddress != nil || agentPID != nil else {
+            return nil
+        }
+
+        return AgentSessionRuntimeInfo(
+            agentID: "agy:\(conversationID)",
+            conversationID: conversationID,
+            transcriptPath: transcriptPath,
+            lsAddress: lsAddress,
+            csrfToken: csrfToken,
+            agentPID: agentPID,
+            observedAt: now
+        )
+    }
+
     public static func makeAgentInstance(
         from input: AgyHookInput,
         event: AgyHookEvent,
         agentPID: Int32? = nil,
+        terminalInfo: TerminalSessionInfo? = nil,
         now: Date = Date()
     ) -> AgentInstance {
         let conversationID = nonEmpty(input.conversationId) ?? "default"
@@ -329,11 +392,17 @@ public enum AgyHookTranslator {
         case .PreToolUse:
             status = requiresInteractiveApproval(input: input) ? .waitingApproval : .running
         case .PostToolUse:
-            status = .running
+            status = isUserCanceled(input) ? .idle : .running
         case .PostInvocation:
-            status = .running
+            status = isUserCanceled(input) ? .idle : .running
         case .Stop:
-            status = isStopError(input) ? .error : .completed
+            if isUserCanceled(input) {
+                status = .idle
+            } else if isStopError(input) {
+                status = .error
+            } else {
+                status = .completed
+            }
         }
 
         let subtitle = makeSubtitle(from: input, event: event, workspacePath: workspacePath)
@@ -347,6 +416,7 @@ public enum AgyHookTranslator {
             subtitle: subtitle,
             workspacePath: workspacePath,
             processIdentifier: agentPID,
+            terminalInfo: terminalInfo,
             lastUpdated: now,
             isDeepIntegrated: true,
             quickActionLabel: "聚焦终端"
@@ -407,7 +477,7 @@ public enum AgyHookTranslator {
         from input: AgyHookInput,
         now: Date = Date()
     ) -> ExtensionNotice? {
-        if normalizedTerminationReason(input) == "USER_CANCELED" {
+        if isUserCanceled(input) {
             return nil
         }
         if input.fullyIdle == false && normalizedTerminationReason(input) != "ERROR" {
@@ -522,6 +592,9 @@ public enum AgyHookTranslator {
             }
             return "等待工具审批"
         case .PostToolUse:
+            if isUserCanceled(input) {
+                return "已中断"
+            }
             if let error = nonEmpty(input.error) {
                 return "工具错误: \(truncate(error, limit: 64))"
             }
@@ -530,11 +603,17 @@ public enum AgyHookTranslator {
             }
             return "工具执行完成"
         case .PostInvocation:
+            if isUserCanceled(input) {
+                return "已中断"
+            }
             if let num = input.invocationNum {
                 return "第 \(num) 轮调用完成"
             }
             return "调用已完成"
         case .Stop:
+            if isUserCanceled(input) {
+                return "已中断"
+            }
             if let reason = nonEmpty(input.terminationReason) {
                 return truncate(reason, limit: 80)
             }
