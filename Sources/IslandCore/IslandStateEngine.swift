@@ -110,6 +110,18 @@ public struct IslandState: Equatable, Sendable {
         approvalQueue.count
     }
 
+    public var unhandledNotices: [ExtensionNotice] {
+        extensionNotices
+    }
+
+    public var unhandledNoticeCount: Int {
+        extensionNotices.count
+    }
+
+    public var totalUnhandledCount: Int {
+        approvalQueue.count + extensionNotices.count
+    }
+
     public var isApprovalPresentationActive: Bool {
         switch presentationMode {
         case .alertPeek, .approval, .confirmation:
@@ -233,6 +245,15 @@ public struct IslandState: Equatable, Sendable {
     }
 
     @discardableResult
+    public mutating func openApproval(id requestID: String) -> Bool {
+        guard let target = approvalQueue.first(where: { $0.id == requestID }) else {
+            return false
+        }
+        presentationMode = .approval(target)
+        return true
+    }
+
+    @discardableResult
     public mutating func resolveCurrentApproval(
         decision: ApprovalDecisionKind,
         reason: String? = nil,
@@ -347,6 +368,17 @@ public struct IslandState: Equatable, Sendable {
         }
     }
 
+    public mutating func clearUnhandledNotices() {
+        extensionNotices.removeAll()
+        if case .extensionAlert = presentationMode {
+            if let next = approvalQueue.first {
+                presentationMode = .approval(next)
+            } else {
+                presentationMode = .collapsed
+            }
+        }
+    }
+
     public mutating func toggleExpanded() {
         switch presentationMode {
         case .expanded:
@@ -413,6 +445,9 @@ public final class IslandStore {
     public var collapsedRunningCompanies: [AICompany] { state.collapsedRunningCompanies }
     public var hasWorkingAgent: Bool { state.hasWorkingAgent }
     public var pendingApprovalCount: Int { state.pendingApprovalCount }
+    public var unhandledNotices: [ExtensionNotice] { state.unhandledNotices }
+    public var unhandledNoticeCount: Int { state.unhandledNoticeCount }
+    public var totalUnhandledCount: Int { state.totalUnhandledCount }
 
     public var isAgySocketConnected: Bool {
         get { state.isAgySocketConnected }
@@ -478,6 +513,15 @@ public final class IslandStore {
         alertPeekTask?.cancel()
         alertPeekTask = nil
         return state.advanceAlertPeekToApproval(requestID: requestID)
+    }
+
+    @discardableResult
+    public func openApproval(id requestID: String) -> Bool {
+        alertPeekTask?.cancel()
+        alertPeekTask = nil
+        cancelExtensionAlertTask()
+        isExtensionAlertHovered = false
+        return state.openApproval(id: requestID)
     }
 
     @discardableResult
@@ -552,6 +596,14 @@ public final class IslandStore {
         if wasShowingTarget {
             isExtensionAlertHovered = false
         }
+    }
+
+    public func clearUnhandledNotices() {
+        if case .extensionAlert = state.presentationMode {
+            cancelExtensionAlertTask()
+            isExtensionAlertHovered = false
+        }
+        state.clearUnhandledNotices()
     }
 
     public func toggleExpanded() {

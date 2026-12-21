@@ -479,17 +479,17 @@ public struct ExtensionNotice: Identifiable, Hashable, Codable, Sendable {
 
 public enum DockTab: String, CaseIterable, Hashable, Codable, Sendable {
     case running
-    case approvals
-    case extensions
+    case translate
+    case unhandled
 
     public var localizedTitle: String {
         switch self {
         case .running:
             return "运行中"
-        case .approvals:
-            return "审批"
-        case .extensions:
-            return "扩展"
+        case .translate:
+            return "实时翻译"
+        case .unhandled:
+            return "未处理"
         }
     }
 }

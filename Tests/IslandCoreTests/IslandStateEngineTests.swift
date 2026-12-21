@@ -253,23 +253,52 @@ final class IslandStateEngineTests: XCTestCase {
 
     func testToggleExpandedSelectTabAndCollapse() {
         var state = IslandState()
+        XCTAssertEqual(DockTab.allCases, [.running, .translate, .unhandled])
+
         state.toggleExpanded()
         XCTAssertEqual(state.presentationMode, .expanded(.running))
 
-        state.selectTab(.approvals)
-        XCTAssertEqual(state.selectedTab, .approvals)
-        XCTAssertEqual(state.presentationMode, .expanded(.approvals))
+        state.selectTab(.translate)
+        XCTAssertEqual(state.selectedTab, .translate)
+        XCTAssertEqual(state.presentationMode, .expanded(.translate))
 
         state.toggleExpanded()
         XCTAssertEqual(state.presentationMode, .collapsed)
 
-        state.selectTab(.extensions)
+        state.selectTab(.unhandled)
         XCTAssertEqual(state.presentationMode, .collapsed)
         state.toggleExpanded()
-        XCTAssertEqual(state.presentationMode, .expanded(.extensions))
+        XCTAssertEqual(state.presentationMode, .expanded(.unhandled))
 
         state.collapse()
         XCTAssertEqual(state.presentationMode, .collapsed)
+    }
+
+    func testMergedUnhandledQueueCountsOpenApprovalAndClearNotices() {
+        var state = IslandState()
+        let req = makeApproval(id: "req-merge-1")
+        let n1 = makeNotice(id: "notice-merge-1", autoExpand: false, title: "Notice 1")
+        let n2 = makeNotice(id: "notice-merge-2", autoExpand: false, title: "Notice 2")
+
+        _ = state.enqueueApproval(req, now: fixedDate)
+        state.pushExtensionNotice(n1)
+        state.pushExtensionNotice(n2)
+
+        XCTAssertEqual(state.pendingApprovalCount, 1)
+        XCTAssertEqual(state.unhandledNoticeCount, 2)
+        XCTAssertEqual(state.totalUnhandledCount, 3)
+
+        // Clearing unhandled notices must not clear pending approvals.
+        state.clearUnhandledNotices()
+        XCTAssertEqual(state.unhandledNoticeCount, 0)
+        XCTAssertEqual(state.pendingApprovalCount, 1)
+        XCTAssertEqual(state.totalUnhandledCount, 1)
+
+        // Opening a queued approval from the merged tab transitions directly into approval mode.
+        state.collapse()
+        XCTAssertTrue(state.openApproval(id: req.id))
+        XCTAssertEqual(state.presentationMode, .approval(req))
+        XCTAssertFalse(state.openApproval(id: "missing-id"))
     }
 
     @MainActor

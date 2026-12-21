@@ -79,7 +79,7 @@ public enum IslandGeometryCalculator {
         case .alertPeek:
             return CGSize(width: 340, height: 36)
         case .expanded:
-            return CGSize(width: 436, height: 244)
+            return CGSize(width: 452, height: 264)
         case .approval:
             return CGSize(width: 444, height: 206)
         case .confirmation:
@@ -176,5 +176,78 @@ public enum IslandGeometryCalculator {
         case .confirmation, .extensionAlert:
             return 20
         }
+    }
+
+    public static func activeLocalHitRect(
+        for layout: IslandLayoutFrame,
+        in bounds: CGRect,
+        isFlipped: Bool,
+        padX: CGFloat = 6,
+        padBottom: CGFloat = 6,
+        topEdgeOvershoot: CGFloat = 0
+    ) -> CGRect {
+        let earRadius: CGFloat
+        let topMargin: CGFloat
+        switch layout.attachmentStyle {
+        case .notchMerged(let radius):
+            earRadius = radius
+            topMargin = 0
+        case .floatingCapsule(let margin):
+            earRadius = 0
+            topMargin = margin
+        }
+
+        let topPad: CGFloat = topMargin == 0 ? topEdgeOvershoot : 0
+        let totalWidth = layout.contentSize.width + earRadius * 2
+        let totalHeight = layout.contentSize.height
+        let minX = (bounds.width - totalWidth) / 2 - padX
+        let minY = isFlipped
+            ? (topMargin - topPad)
+            : (bounds.height - topMargin - totalHeight - padBottom)
+
+        return CGRect(
+            x: minX,
+            y: minY,
+            width: totalWidth + padX * 2,
+            height: totalHeight + padBottom + topPad
+        )
+    }
+
+    public static func activeScreenHitRect(
+        for layout: IslandLayoutFrame,
+        panelFrame: CGRect,
+        padX: CGFloat = 6,
+        padBottom: CGFloat = 6,
+        topEdgeOvershoot: CGFloat = 2
+    ) -> CGRect {
+        let localRect = activeLocalHitRect(
+            for: layout,
+            in: CGRect(origin: .zero, size: panelFrame.size),
+            isFlipped: false,
+            padX: padX,
+            padBottom: padBottom,
+            topEdgeOvershoot: topEdgeOvershoot
+        )
+        return CGRect(
+            x: panelFrame.minX + localRect.minX,
+            y: panelFrame.minY + localRect.minY,
+            width: localRect.width,
+            height: localRect.height
+        )
+    }
+
+    public static func shouldIgnoreMouseEvents(
+        mouseLocation: CGPoint,
+        activeScreenRect: CGRect,
+        currentlyIgnoringMouseEvents: Bool,
+        pressedMouseButtons: Int
+    ) -> Bool {
+        if pressedMouseButtons != 0 {
+            return currentlyIgnoringMouseEvents
+        }
+        guard !activeScreenRect.isEmpty else {
+            return true
+        }
+        return !activeScreenRect.contains(mouseLocation)
     }
 }

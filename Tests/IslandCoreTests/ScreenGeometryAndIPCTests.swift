@@ -86,7 +86,7 @@ final class ScreenGeometryAndIPCTests: XCTestCase {
             screen: screen
         )
         XCTAssertEqual(expanded.attachmentStyle, .notchMerged(earRadius: 14))
-        XCTAssertEqual(expanded.contentSize, CGSize(width: 436, height: 244))
+        XCTAssertEqual(expanded.contentSize, CGSize(width: 452, height: 264))
         XCTAssertEqual(expanded.windowFrame.maxY, screen.frame.maxY, accuracy: 0.001)
     }
 
@@ -280,6 +280,104 @@ final class ScreenGeometryAndIPCTests: XCTestCase {
         XCTAssertEqual(
             IslandPaths.defaultSocketPath,
             "\(home)/Library/Application Support/AIDynamicIsland/island.sock"
+        )
+    }
+
+    func testActiveScreenHitRectDoesNotBlockWindowsBelowCollapsedIsland() {
+        let screen = ScreenMetrics(
+            frame: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1920, height: 1050),
+            safeAreaTop: 0,
+            auxiliaryTopLeftWidth: 0,
+            auxiliaryTopRightWidth: 0,
+            backingScaleFactor: 2.0
+        )
+        let panelFrame = CGRect(x: 700, y: 760, width: 520, height: 320)
+
+        let collapsedLayout = IslandGeometryCalculator.layoutFrame(
+            for: .collapsed,
+            runningCompanyCount: 1,
+            screen: screen,
+            hasWorkingAgent: false
+        )
+        let collapsedHitRect = IslandGeometryCalculator.activeScreenHitRect(
+            for: collapsedLayout,
+            panelFrame: panelFrame
+        )
+
+        // System Settings traffic lights at X=720, Y_cg=270 (Y_appkit=810) lie inside panelFrame
+        // but well outside the collapsed island's active hit rect.
+        let systemSettingsTopLeft = CGPoint(x: 720, y: 810)
+        XCTAssertTrue(panelFrame.contains(systemSettingsTopLeft))
+        XCTAssertFalse(collapsedHitRect.contains(systemSettingsTopLeft))
+        XCTAssertTrue(
+            IslandGeometryCalculator.shouldIgnoreMouseEvents(
+                mouseLocation: systemSettingsTopLeft,
+                activeScreenRect: collapsedHitRect,
+                currentlyIgnoringMouseEvents: false,
+                pressedMouseButtons: 0
+            )
+        )
+
+        // Point inside the collapsed pill and point at the exact top edge of the screen hit the island.
+        let insidePill = CGPoint(x: 960, y: 1065)
+        let exactTopEdge = CGPoint(x: 960, y: 1080)
+        XCTAssertTrue(collapsedHitRect.contains(insidePill))
+        XCTAssertTrue(collapsedHitRect.contains(exactTopEdge))
+        XCTAssertFalse(
+            IslandGeometryCalculator.shouldIgnoreMouseEvents(
+                mouseLocation: insidePill,
+                activeScreenRect: collapsedHitRect,
+                currentlyIgnoringMouseEvents: true,
+                pressedMouseButtons: 0
+            )
+        )
+
+        // Expanded dock hit rect covers card contents while leaving transparent area below pass-through.
+        let expandedLayout = IslandGeometryCalculator.layoutFrame(
+            for: .expanded(.running),
+            runningCompanyCount: 1,
+            screen: screen
+        )
+        let expandedHitRect = IslandGeometryCalculator.activeScreenHitRect(
+            for: expandedLayout,
+            panelFrame: panelFrame
+        )
+        XCTAssertTrue(expandedHitRect.contains(CGPoint(x: 960, y: 920)))
+        XCTAssertFalse(expandedHitRect.contains(CGPoint(x: 960, y: 790)))
+    }
+
+    func testShouldIgnoreMouseEventsPreservesStateDuringActiveDrags() {
+        let hitRect = CGRect(x: 825, y: 1042, width: 270, height: 40)
+
+        // Dragging another app window across the notch keeps pass-through enabled.
+        XCTAssertTrue(
+            IslandGeometryCalculator.shouldIgnoreMouseEvents(
+                mouseLocation: CGPoint(x: 960, y: 1060),
+                activeScreenRect: hitRect,
+                currentlyIgnoringMouseEvents: true,
+                pressedMouseButtons: 1
+            )
+        )
+
+        // Pressing inside the island and dragging slightly outside keeps delivery active until mouseUp.
+        XCTAssertFalse(
+            IslandGeometryCalculator.shouldIgnoreMouseEvents(
+                mouseLocation: CGPoint(x: 960, y: 900),
+                activeScreenRect: hitRect,
+                currentlyIgnoringMouseEvents: false,
+                pressedMouseButtons: 1
+            )
+        )
+
+        // Empty hit rect always passes through when idle.
+        XCTAssertTrue(
+            IslandGeometryCalculator.shouldIgnoreMouseEvents(
+                mouseLocation: CGPoint(x: 960, y: 1060),
+                activeScreenRect: .zero,
+                currentlyIgnoringMouseEvents: false,
+                pressedMouseButtons: 0
+            )
         )
     }
 }

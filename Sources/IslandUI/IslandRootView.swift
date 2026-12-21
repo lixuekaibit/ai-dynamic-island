@@ -26,6 +26,8 @@ public struct IslandRootView: View {
     public let callbacks: IslandActionCallbacks
     public let displayContext: IslandDisplayContext
 
+    @State private var translationViewModel = TranslationViewModel()
+
     public init(
         store: IslandStore,
         callbacks: IslandActionCallbacks = IslandActionCallbacks(),
@@ -75,30 +77,54 @@ public struct IslandRootView: View {
 
         ZStack(alignment: .top) {
             ZStack {
-                // Native macOS transparent frosted glass silhouette + specular sheen + refractive rim
+                // Deep obsidian-navy layered gradient silhouette inspired by Reference Image 1
                 ZStack {
                     FrostedGlassBackdrop(
                         material: .hudWindow,
                         blendingMode: .behindWindow,
                         appearanceName: .vibrantDark
                     )
+                    .opacity(0.45)
 
-                    // Subtle translucent dark-smoke glass veil for crisp readability on light & dark wallpapers
-                    Color(red: 0.06, green: 0.07, blue: 0.11)
-                        .opacity(glassTintOpacity(for: mode))
+                    // Primary deep-sea navy vertical gradient (#0C111A -> #080B16 -> #05060E)
+                    IslandPalette.panelBaseGradient
+                        .opacity(panelGradientOpacity(for: mode))
 
-                    // Status-tinted translucent glass aura during approval / confirmation
+                    // Top-right cool cyan-blue radial aura (matching Reference Image 1's SSL Active glow)
+                    RadialGradient(
+                        stops: [
+                            .init(color: IslandPalette.panelTopRightGlowCore.opacity(showSpecular ? 0.34 : 0.22), location: 0.0),
+                            .init(color: IslandPalette.panelTopRightGlowMid.opacity(showSpecular ? 0.28 : 0.16), location: 0.42),
+                            .init(color: Color.clear, location: 1.0)
+                        ],
+                        center: UnitPoint(x: 0.78, y: 0.16),
+                        startRadius: 4,
+                        endRadius: showSpecular ? 190 : 120
+                    )
+
+                    // Subtle top-left sapphire ambient depth
+                    RadialGradient(
+                        stops: [
+                            .init(color: IslandPalette.panelTopLeftGlow.opacity(showSpecular ? 0.22 : 0.14), location: 0.0),
+                            .init(color: Color.clear, location: 1.0)
+                        ],
+                        center: UnitPoint(x: 0.16, y: 0.14),
+                        startRadius: 2,
+                        endRadius: showSpecular ? 140 : 90
+                    )
+
+                    // Status-tinted translucent aura during approval / confirmation / alert
                     if let statusTint = statusGlassTint(for: mode) {
                         statusTint
                     }
 
-                    // Liquid frosted glass top-to-bottom specular refraction sheen
+                    // Top subtle specular rim highlight
                     LinearGradient(
                         stops: [
-                            .init(color: Color.white.opacity(showSpecular ? 0.20 : 0.14), location: 0.0),
-                            .init(color: Color.white.opacity(showSpecular ? 0.06 : 0.04), location: 0.24),
-                            .init(color: Color.clear, location: 0.58),
-                            .init(color: Color.white.opacity(0.05), location: 1.0)
+                            .init(color: IslandPalette.skyAccent.opacity(showSpecular ? 0.11 : 0.08), location: 0.0),
+                            .init(color: Color.white.opacity(showSpecular ? 0.03 : 0.02), location: 0.16),
+                            .init(color: Color.clear, location: 0.55),
+                            .init(color: IslandPalette.cardBottomGlow.opacity(showSpecular ? 0.08 : 0.04), location: 1.0)
                         ],
                         startPoint: .top,
                         endPoint: .bottom
@@ -122,15 +148,7 @@ public struct IslandRootView: View {
                     if Self.usesDefaultGlassBorder(for: mode) {
                         strokeShape
                             .stroke(
-                                LinearGradient(
-                                    colors: [
-                                        Color.white.opacity(0.36),
-                                        Color.white.opacity(0.16),
-                                        Color.white.opacity(0.24)
-                                    ],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                ),
+                                IslandPalette.panelBorderGradient,
                                 lineWidth: borderLineWidth(for: mode)
                             )
                     } else {
@@ -179,7 +197,8 @@ public struct IslandRootView: View {
             ExpandedDockView(
                 store: store,
                 activeTab: tab,
-                callbacks: callbacks
+                callbacks: callbacks,
+                translationViewModel: translationViewModel
             )
         case .approval(let request):
             ApprovalCardView(
@@ -234,12 +253,12 @@ public struct IslandRootView: View {
         }
     }
 
-    private func glassTintOpacity(for mode: IslandPresentationMode) -> Double {
+    private func panelGradientOpacity(for mode: IslandPresentationMode) -> Double {
         switch mode {
         case .collapsed, .alertPeek:
-            return 0.18
+            return 0.90
         case .expanded, .approval, .confirmation, .extensionAlert:
-            return 0.24
+            return 0.95
         }
     }
 
@@ -323,17 +342,21 @@ public struct IslandRootView: View {
                 }
                 return .clear
             }
-        case .collapsed, .expanded:
-            return .clear
+        case .collapsed:
+            return IslandPalette.panelTopRightGlowCore.opacity(0.10)
+        case .expanded:
+            return IslandPalette.panelTopRightGlowCore.opacity(0.22)
         }
     }
 
     private func ambientGlowRadius(for mode: IslandPresentationMode) -> CGFloat {
         switch mode {
         case .alertPeek, .approval, .confirmation, .extensionAlert:
-            return 10
-        case .collapsed, .expanded:
-            return 0
+            return 11
+        case .expanded:
+            return 14
+        case .collapsed:
+            return 6
         }
     }
 

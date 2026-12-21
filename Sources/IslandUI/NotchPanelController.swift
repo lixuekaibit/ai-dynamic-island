@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 import IslandCore
+import Observation
 import SwiftUI
 
 public enum DisplaySelectionMode: String, CaseIterable, Sendable {
@@ -22,8 +23,10 @@ public final class NotchPanelController {
     private let displayContext: IslandDisplayContext
     private var panel: IslandPanel?
     private var hostingView: PassThroughHostingView<IslandRootView>?
+    private var isObservingState: Bool = false
     nonisolated(unsafe) private var screenParametersObserver: NSObjectProtocol?
-    nonisolated(unsafe) private var globalClickMonitor: Any?
+    nonisolated(unsafe) private var globalEventMonitor: Any?
+    nonisolated(unsafe) private var localEventMonitor: Any?
 
     public init(
         store: IslandStore,
@@ -52,7 +55,10 @@ public final class NotchPanelController {
         if let observer = screenParametersObserver {
             NotificationCenter.default.removeObserver(observer)
         }
-        if let monitor = globalClickMonitor {
+        if let monitor = globalEventMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+        if let monitor = localEventMonitor {
             NSEvent.removeMonitor(monitor)
         }
     }
@@ -60,13 +66,21 @@ public final class NotchPanelController {
     public func show() {
         ensurePanelCreated()
         reposition()
-        installGlobalClickMonitorIfNeeded()
+        installEventMonitorsIfNeeded()
+        startObservingStateIfNeeded()
+        syncKeyFocusHandling()
+        syncMouseEventHandling()
         panel?.orderFrontRegardless()
         isVisible = true
     }
 
     public func hide() {
-        removeGlobalClickMonitor()
+        isObservingState = false
+        removeEventMonitors()
+        panel?.allowsKeyFocus = false
+        panel?.resignKey()
+        panel?.ignoresMouseEvents = true
+        store.setExtensionAlertHovered(false)
         panel?.orderOut(nil)
         isVisible = false
     }
@@ -88,6 +102,8 @@ public final class NotchPanelController {
         if panel.frame != frame {
             panel.setFrame(frame, display: true)
         }
+        syncKeyFocusHandling()
+        syncMouseEventHandling()
     }
 
     public static func screenMetrics(for screen: NSScreen) -> ScreenMetrics {
@@ -171,63 +187,191 @@ public final class NotchPanelController {
         self.panel = newPanel
     }
 
-    private func activeHitRect(in bounds: CGRect, isFlipped: Bool) -> CGRect {
-        let layout = IslandGeometryCalculator.layoutFrame(
+    private func currentLayoutFrame() -> IslandLayoutFrame {
+        IslandGeometryCalculator.layoutFrame(
             for: store.presentationMode,
             runningCompanyCount: store.collapsedRunningCompanies.count,
             screen: displayContext.screenMetrics,
             hasWorkingAgent: store.hasWorkingAgent
         )
-        let earRadius = IslandRootView.earRadius(for: layout.attachmentStyle)
-        let topMargin = IslandRootView.topMargin(for: layout.attachmentStyle)
-        let padX: CGFloat = 6
-        let padBottom: CGFloat = 6
+    }
 
-        let totalWidth = layout.contentSize.width + earRadius * 2
-        let totalHeight = layout.contentSize.height
-        let minX = (bounds.width - totalWidth) / 2 - padX
-        let minY = isFlipped
-            ? topMargin
-            : (bounds.height - topMargin - totalHeight - padBottom)
-
-        return CGRect(
-            x: minX,
-            y: minY,
-            width: totalWidth + padX * 2,
-            height: totalHeight + padBottom
+    private func activeHitRect(in bounds: CGRect, isFlipped: Bool) -> CGRect {
+        IslandGeometryCalculator.activeLocalHitRect(
+            for: currentLayoutFrame(),
+            in: bounds,
+            isFlipped: isFlipped
         )
     }
 
     private func activeScreenRect() -> CGRect {
         guard let panel else { return .zero }
-        let localRect = activeHitRect(in: CGRect(origin: .zero, size: panel.frame.size), isFlipped: false)
-        return CGRect(
-            x: panel.frame.minX + localRect.minX,
-            y: panel.frame.minY + localRect.minY,
-            width: localRect.width,
-            height: localRect.height
+        return IslandGeometryCalculator.activeScreenHitRect(
+            for: currentLayoutFrame(),
+            panelFrame: panel.frame
         )
     }
 
-    private func installGlobalClickMonitorIfNeeded() {
-        guard globalClickMonitor == nil else { return }
-        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown]
-        ) { [weak self] _ in
+    private func startObservingStateIfNeeded() {
+        guard !isObservingState else { return }
+        isObservingState = true
+        observeLayoutChanges()
+    }
+
+    private func observeLayoutChanges() {
+        guard isObservingState else { return }
+        withObservationTracking {
+            _ = store.presentationMode
+            _ = store.collapsedRunningCompanies.count
+            _ = store.hasWorkingAgent
+            _ = displayContext.screenMetrics
+        } onChange: { [weak self] in
             Task { @MainActor [weak self] in
-                self?.handleGlobalMouseDown()
+                guard let self, self.isObservingState else { return }
+                self.syncKeyFocusHandling()
+                self.syncMouseEventHandling()
+                self.observeLayoutChanges()
             }
         }
     }
 
-    private func removeGlobalClickMonitor() {
-        if let monitor = globalClickMonitor {
-            NSEvent.removeMonitor(monitor)
-            globalClickMonitor = nil
+    private func installEventMonitorsIfNeeded() {
+        let pointerMask: NSEvent.EventTypeMask = [
+            .mouseMoved,
+            .leftMouseDown,
+            .leftMouseUp,
+            .leftMouseDragged,
+            .rightMouseDown,
+            .rightMouseUp,
+            .rightMouseDragged,
+            .otherMouseDragged
+        ]
+
+        if globalEventMonitor == nil {
+            globalEventMonitor = NSEvent.addGlobalMonitorForEvents(
+                matching: pointerMask
+            ) { [weak self] event in
+                let eventType = event.type
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.handlePointerEvent(type: eventType, isGlobal: true)
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.handlePointerEvent(type: eventType, isGlobal: true)
+                    }
+                }
+            }
+        }
+
+        if localEventMonitor == nil {
+            localEventMonitor = NSEvent.addLocalMonitorForEvents(
+                matching: pointerMask
+            ) { [weak self] event in
+                let eventType = event.type
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.handlePointerEvent(type: eventType, isGlobal: false)
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.handlePointerEvent(type: eventType, isGlobal: false)
+                    }
+                }
+                return event
+            }
         }
     }
 
-    private func handleGlobalMouseDown() {
+    private func removeEventMonitors() {
+        if let monitor = globalEventMonitor {
+            NSEvent.removeMonitor(monitor)
+            globalEventMonitor = nil
+        }
+        if let monitor = localEventMonitor {
+            NSEvent.removeMonitor(monitor)
+            localEventMonitor = nil
+        }
+    }
+
+    private func handlePointerEvent(type: NSEvent.EventType, isGlobal: Bool) {
+        switch type {
+        case .leftMouseDown, .rightMouseDown:
+            if isGlobal || !activeScreenRect().contains(NSEvent.mouseLocation) {
+                handleOutsideMouseDown()
+            } else {
+                syncKeyFocusHandling()
+            }
+            syncMouseEventHandling()
+        case .leftMouseUp:
+            let remainingButtons = NSEvent.pressedMouseButtons & ~1
+            if isGlobal {
+                syncMouseEventHandling(pressedMouseButtons: remainingButtons)
+            } else {
+                // Allow AppKit to finish delivering mouseUp to buttons before toggling pass-through.
+                DispatchQueue.main.async { [weak self] in
+                    self?.syncMouseEventHandling(pressedMouseButtons: remainingButtons)
+                }
+            }
+        case .rightMouseUp:
+            let remainingButtons = NSEvent.pressedMouseButtons & ~2
+            if isGlobal {
+                syncMouseEventHandling(pressedMouseButtons: remainingButtons)
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.syncMouseEventHandling(pressedMouseButtons: remainingButtons)
+                }
+            }
+        case .mouseMoved:
+            syncMouseEventHandling(pressedMouseButtons: 0)
+        case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            syncMouseEventHandling()
+        default:
+            syncMouseEventHandling()
+        }
+    }
+
+    private func syncKeyFocusHandling() {
+        guard let panel else { return }
+        let needsKeyboardInput: Bool
+        if case .expanded(.translate) = store.presentationMode {
+            needsKeyboardInput = true
+        } else {
+            needsKeyboardInput = false
+        }
+
+        if panel.allowsKeyFocus != needsKeyboardInput {
+            panel.allowsKeyFocus = needsKeyboardInput
+        }
+        if needsKeyboardInput {
+            if !panel.isKeyWindow {
+                panel.makeKey()
+            }
+        } else if panel.isKeyWindow {
+            panel.resignKey()
+        }
+    }
+
+    private func syncMouseEventHandling(
+        mouseLocation: CGPoint = NSEvent.mouseLocation,
+        pressedMouseButtons: Int = NSEvent.pressedMouseButtons
+    ) {
+        guard let panel else { return }
+        let shouldIgnore = IslandGeometryCalculator.shouldIgnoreMouseEvents(
+            mouseLocation: mouseLocation,
+            activeScreenRect: activeScreenRect(),
+            currentlyIgnoringMouseEvents: panel.ignoresMouseEvents,
+            pressedMouseButtons: pressedMouseButtons
+        )
+        if panel.ignoresMouseEvents != shouldIgnore {
+            panel.ignoresMouseEvents = shouldIgnore
+            if shouldIgnore {
+                store.setExtensionAlertHovered(false)
+            }
+        }
+    }
+
+    private func handleOutsideMouseDown() {
         switch store.presentationMode {
         case .expanded, .extensionAlert:
             let location = NSEvent.mouseLocation
@@ -241,6 +385,8 @@ public final class NotchPanelController {
 }
 
 private final class IslandPanel: NSPanel {
+    var allowsKeyFocus: Bool = false
+
     init(contentRect: CGRect) {
         super.init(
             contentRect: contentRect,
@@ -255,7 +401,7 @@ private final class IslandPanel: NSPanel {
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
-        ignoresMouseEvents = false
+        ignoresMouseEvents = true
         isMovable = false
         isMovableByWindowBackground = false
         hidesOnDeactivate = false
@@ -265,8 +411,40 @@ private final class IslandPanel: NSPanel {
         animationBehavior = .none
     }
 
-    override var canBecomeKey: Bool { false }
+    override var canBecomeKey: Bool { allowsKeyFocus }
     override var canBecomeMain: Bool { false }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if allowsKeyFocus,
+           event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+           let chars = event.charactersIgnoringModifiers?.lowercased() {
+            switch chars {
+            case "v":
+                if NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: self) {
+                    return true
+                }
+            case "c":
+                if NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: self) {
+                    return true
+                }
+            case "x":
+                if NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: self) {
+                    return true
+                }
+            case "a":
+                if NSApp.sendAction(#selector(NSResponder.selectAll(_:)), to: nil, from: self) {
+                    return true
+                }
+            case "z":
+                if NSApp.sendAction(Selector(("undo:")), to: nil, from: self) {
+                    return true
+                }
+            default:
+                break
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 
     // Prevent AppKit from pushing the panel down below the macOS menu bar.
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {

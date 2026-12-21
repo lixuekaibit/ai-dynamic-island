@@ -45,11 +45,11 @@ struct CollapsedIslandView: View {
     private var idleContent: some View {
         HStack(spacing: 6) {
             Circle()
-                .fill(Color.white.opacity(0.50))
+                .fill(IslandPalette.skyAccent.opacity(0.70))
                 .frame(width: 5, height: 5)
             Text("待机")
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.78))
+                .foregroundStyle(IslandPalette.textPrimary.opacity(0.84))
         }
         .padding(.horizontal, 14)
     }
@@ -71,22 +71,23 @@ struct CollapsedIslandView: View {
 
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(IslandPalette.emeraldDot)
+                        .fill(hasWorking ? IslandPalette.skyAccent : IslandPalette.emeraldDot)
                         .frame(width: 5.5, height: 5.5)
+                        .shadow(color: (hasWorking ? IslandPalette.skyAccent : IslandPalette.emeraldDot).opacity(0.60), radius: 2.5)
                     Text("\(runningCount) 活跃")
                         .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.92))
+                        .foregroundStyle(IslandPalette.textPrimary)
                         .monospacedDigit()
                 }
                 .padding(.horizontal, 9)
                 .padding(.vertical, 3.5)
                 .background(
                     Capsule()
-                        .fill(Color.white.opacity(0.16))
+                        .fill(IslandPalette.secondaryCobaltGradient)
                 )
                 .overlay(
                     Capsule()
-                        .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.65)
+                        .strokeBorder(IslandPalette.cobaltPillBorder.opacity(0.58), lineWidth: 0.7)
                 )
             }
 
