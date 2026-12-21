@@ -105,6 +105,7 @@ public enum IPCPayload: Codable, Equatable, Sendable {
     case approvalResponse(ApprovalResponse)
     case extensionNotice(ExtensionNotice)
     case toolActivity(ToolActivityEvent)
+    case sessionRuntimeInfo(AgentSessionRuntimeInfo)
     case ping
     case pong(serverVersion: String)
 }

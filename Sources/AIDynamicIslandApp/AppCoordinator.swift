@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import IslandCore
 import IslandDetection
@@ -23,6 +24,9 @@ public final class AppCoordinator: NSObject {
     private var demoWorkingTask: Task<Void, Never>?
     private var demoAwayReturnTask: Task<Void, Never>?
     private var stallWatchdogTask: Task<Void, Never>?
+    private var workingWatchdogTask: Task<Void, Never>?
+    private var sessionRuntimeInfoByAgentID: [String: AgentSessionRuntimeInfo] = [:]
+    private var workingSinceByAgentID: [String: Date] = [:]
     private var completionSoundEnabled: Bool = true
     private var configuredApprovalTimeoutSeconds: Int = 300
     private var configuredApprovalMode: ApprovalManagementMode = .notifyOnly
@@ -46,15 +50,26 @@ public final class AppCoordinator: NSObject {
 
         let storeRef = self.store
         var coordinatorBox: (@MainActor (ToolActivityEvent) -> Void)?
+        var agentUpsertBox: (@MainActor (AgentInstance) -> Void)?
+        var agentRemoveBox: (@MainActor (String) -> Void)?
+        var runtimeInfoBox: (@MainActor (AgentSessionRuntimeInfo) -> Void)?
         let handlers = IslandSocketServer.Handlers(
             onAgentUpsert: { agent in
                 await MainActor.run {
-                    storeRef.upsertAgent(agent)
+                    if let handler = agentUpsertBox {
+                        handler(agent)
+                    } else {
+                        storeRef.upsertAgent(agent)
+                    }
                 }
             },
             onAgentRemove: { agentID in
                 await MainActor.run {
-                    storeRef.removeAgent(id: agentID)
+                    if let handler = agentRemoveBox {
+                        handler(agentID)
+                    } else {
+                        storeRef.removeAgent(id: agentID)
+                    }
                 }
             },
             onApprovalRequest: { request in
@@ -78,6 +93,13 @@ public final class AppCoordinator: NSObject {
                         handler(event)
                     } else {
                         storeRef.handleToolActivity(event)
+                    }
+                }
+            },
+            onSessionRuntimeInfo: { info in
+                await MainActor.run {
+                    if let handler = runtimeInfoBox {
+                        handler(info)
                     }
                 }
             },
@@ -161,6 +183,15 @@ public final class AppCoordinator: NSObject {
         coordinatorBox = { [weak self] event in
             self?.handleIncomingToolActivity(event)
         }
+        agentUpsertBox = { [weak self] agent in
+            self?.handleIncomingAgentUpsert(agent)
+        }
+        agentRemoveBox = { [weak self] agentID in
+            self?.handleIncomingAgentRemove(agentID)
+        }
+        runtimeInfoBox = { [weak self] info in
+            self?.handleIncomingSessionRuntimeInfo(info)
+        }
 
         self.store.onApprovalDecision = { response in
             _ = await server.sendApprovalResponse(response)
@@ -226,6 +257,8 @@ public final class AppCoordinator: NSObject {
         demoAwayReturnTask = nil
         stallWatchdogTask?.cancel()
         stallWatchdogTask = nil
+        workingWatchdogTask?.cancel()
+        workingWatchdogTask = nil
         presenceMonitor.stop()
         monitor.stop()
         socketServer.stop()
@@ -235,10 +268,18 @@ public final class AppCoordinator: NSObject {
 
     private func reconcileDetectedCLIAgents(_ detected: [AgentInstance]) {
         let genericCLIAgents = detected.filter { $0.source == .cliProcess }
+        let genericCLIIDs = Set(genericCLIAgents.map(\.id))
+        let demoIDs = Set(demoAgentIDs)
+        let preservedDemoCLIAgents = store.allAgents.values.filter {
+            $0.source == .cliProcess && demoIDs.contains($0.id) && !genericCLIIDs.contains($0.id)
+        }
         let fallbackAgyAgents = detected.filter { $0.source == .agyCLI && !$0.isDeepIntegrated }
         let fallbackIDs = Set(fallbackAgyAgents.map(\.id))
 
-        store.replaceDetectedAgents(fromSource: .cliProcess, agents: genericCLIAgents)
+        store.replaceDetectedAgents(
+            fromSource: .cliProcess,
+            agents: genericCLIAgents + preservedDemoCLIAgents
+        )
 
         // Remove stale non-deep-integrated agy fallback entries while preserving live socket sessions.
         let staleFallbackIDs = store.allAgents.values
@@ -255,10 +296,20 @@ public final class AppCoordinator: NSObject {
             store.upsertAgent(agent)
         }
 
+        store.enrichDeepAgentTerminalInfo(from: fallbackAgyAgents)
+
         store.pruneOrphanedDeepAgySessions(
             liveFallbackAgyAgents: fallbackAgyAgents,
-            excludingIDs: Set(demoAgentIDs)
+            excludingIDs: demoIDs
         )
+
+        let liveAgentIDs = Set(store.allAgents.keys)
+        let now = Date()
+        workingSinceByAgentID = workingSinceByAgentID.filter { liveAgentIDs.contains($0.key) }
+        sessionRuntimeInfoByAgentID = sessionRuntimeInfoByAgentID.filter { id, info in
+            liveAgentIDs.contains(id) || now.timeIntervalSince(info.observedAt) < 5.0
+        }
+        syncWorkingWatchdogTask()
     }
 
     // MARK: - Menu Bar Companion Controls
@@ -809,6 +860,140 @@ public final class AppCoordinator: NSObject {
         }
     }
 
+    private func handleIncomingAgentUpsert(_ agent: AgentInstance) {
+        let now = Date()
+        store.upsertAgent(agent, now: now)
+
+        if agent.source == .agyCLI && agent.isDeepIntegrated {
+            let currentFallbackAgyAgents = store.allAgents.values.filter {
+                $0.source == .agyCLI && !$0.isDeepIntegrated
+            }
+            store.enrichDeepAgentTerminalInfo(from: currentFallbackAgyAgents)
+        }
+
+        if agent.status.isWorking {
+            workingSinceByAgentID[agent.id] = now
+        } else {
+            workingSinceByAgentID.removeValue(forKey: agent.id)
+        }
+        syncWorkingWatchdogTask()
+    }
+
+    private func handleIncomingAgentRemove(_ agentID: String) {
+        store.removeAgent(id: agentID)
+        workingSinceByAgentID.removeValue(forKey: agentID)
+        sessionRuntimeInfoByAgentID.removeValue(forKey: agentID)
+        syncWorkingWatchdogTask()
+    }
+
+    private func handleIncomingSessionRuntimeInfo(_ info: AgentSessionRuntimeInfo) {
+        if var existing = sessionRuntimeInfoByAgentID[info.agentID] {
+            let trimmedConversationID = info.conversationID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedConversationID.isEmpty {
+                existing.conversationID = trimmedConversationID
+            }
+            if let path = info.transcriptPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !path.isEmpty {
+                existing.transcriptPath = path
+            }
+            if let address = info.lsAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !address.isEmpty {
+                existing.lsAddress = address
+            }
+            if let token = info.csrfToken?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !token.isEmpty {
+                existing.csrfToken = token
+            }
+            if let pid = info.agentPID, pid > 1 {
+                existing.agentPID = pid
+            }
+            if info.observedAt >= existing.observedAt {
+                existing.observedAt = info.observedAt
+            }
+            sessionRuntimeInfoByAgentID[info.agentID] = existing
+        } else {
+            sessionRuntimeInfoByAgentID[info.agentID] = info
+        }
+        syncWorkingWatchdogTask()
+    }
+
+    private func activeWorkingDeepAgyAgents() -> [AgentInstance] {
+        let excluded = Set(demoAgentIDs)
+        return store.allAgents.values.filter {
+            $0.source == .agyCLI
+                && $0.isDeepIntegrated
+                && $0.status.isWorking
+                && !excluded.contains($0.id)
+        }
+    }
+
+    private func syncWorkingWatchdogTask() {
+        guard !activeWorkingDeepAgyAgents().isEmpty else {
+            workingWatchdogTask?.cancel()
+            workingWatchdogTask = nil
+            return
+        }
+        guard workingWatchdogTask == nil else {
+            return
+        }
+        workingWatchdogTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(1500))
+                guard !Task.isCancelled, let self else { return }
+                if self.activeWorkingDeepAgyAgents().isEmpty {
+                    self.workingWatchdogTask = nil
+                    return
+                }
+                await self.evaluateWorkingSessions()
+                if self.activeWorkingDeepAgyAgents().isEmpty {
+                    self.workingWatchdogTask = nil
+                    return
+                }
+            }
+        }
+    }
+
+    private func evaluateWorkingSessions() async {
+        let candidates = activeWorkingDeepAgyAgents()
+        for agent in candidates {
+            guard !Task.isCancelled else { return }
+            if let pid = agent.processIdentifier ?? sessionRuntimeInfoByAgentID[agent.id]?.agentPID,
+               pid > 1,
+               Darwin.kill(pid, 0) != 0,
+               errno == ESRCH {
+                store.removeAgent(id: agent.id)
+                sessionRuntimeInfoByAgentID.removeValue(forKey: agent.id)
+                workingSinceByAgentID.removeValue(forKey: agent.id)
+                continue
+            }
+
+            guard let runtimeInfo = sessionRuntimeInfoByAgentID[agent.id] else {
+                continue
+            }
+            let workingSince = workingSinceByAgentID[agent.id] ?? agent.lastUpdated
+            let outcome = await Task.detached(priority: .utility) {
+                await WorkingSessionProbe.probe(
+                    runtimeInfo: runtimeInfo,
+                    workingSince: workingSince
+                )
+            }.value
+
+            guard !Task.isCancelled else { return }
+            guard let currentAgent = store.allAgents[agent.id],
+                  currentAgent.status.isWorking else {
+                continue
+            }
+            let currentWorkingSince = workingSinceByAgentID[agent.id] ?? currentAgent.lastUpdated
+            guard currentWorkingSince == workingSince else {
+                continue
+            }
+            if outcome == .interruptedOrIdle {
+                _ = store.markAgentInterrupted(id: agent.id)
+                workingSinceByAgentID.removeValue(forKey: agent.id)
+            }
+        }
+    }
+
     private func handleIncomingToolActivity(_ event: ToolActivityEvent) {
         var baselineChildPIDs: Set<Int32> = []
         if event.phase == .started && event.isCommandTool {
@@ -1146,7 +1331,39 @@ public final class AppCoordinator: NSObject {
                 status: .running,
                 subtitle: "ai-dynamic-island · 正在执行任务",
                 workspacePath: FileManager.default.currentDirectoryPath,
+                terminalInfo: TerminalSessionInfo(
+                    terminalApp: "Ghostty",
+                    terminalID: "0x828ef966bbff3312",
+                    multiplexer: "Zellij",
+                    multiplexerSession: "arcadian-oboe",
+                    tabName: "01:CORE",
+                    paneID: "0",
+                    paneTitle: "agy 1",
+                    tty: "ttys025",
+                    isSplitPane: true
+                ),
                 isDeepIntegrated: true,
+                quickActionLabel: "聚焦终端"
+            ),
+            AgentInstance(
+                id: "demo:codex",
+                name: "Codex CLI",
+                company: .openai,
+                source: .cliProcess,
+                status: .active,
+                subtitle: "video-cratch · 终端会话",
+                terminalInfo: TerminalSessionInfo(
+                    terminalApp: "Ghostty",
+                    terminalID: "0x828ef966bbff3312",
+                    multiplexer: "Zellij",
+                    multiplexerSession: "arcadian-oboe",
+                    tabName: "01:CORE",
+                    paneID: "3",
+                    paneTitle: "agy 2",
+                    tty: "ttys000",
+                    isSplitPane: true
+                ),
+                isDeepIntegrated: false,
                 quickActionLabel: "聚焦终端"
             ),
             AgentInstance(
@@ -1157,6 +1374,7 @@ public final class AppCoordinator: NSObject {
                 status: .active,
                 subtitle: "macOS 原生桌面应用",
                 bundleIdentifier: "com.openai.chat",
+                terminalInfo: nil,
                 isDeepIntegrated: false,
                 quickActionLabel: "切换窗口"
             ),
@@ -1167,6 +1385,7 @@ public final class AppCoordinator: NSObject {
                 source: .externalPlugin("demo"),
                 status: .running,
                 subtitle: "本地模型服务 · 推理中",
+                terminalInfo: nil,
                 isDeepIntegrated: false,
                 quickActionLabel: "查看"
             )
@@ -1183,9 +1402,12 @@ public final class AppCoordinator: NSObject {
         demoWorkingTask = nil
         for id in demoAgentIDs {
             store.removeAgent(id: id)
+            workingSinceByAgentID.removeValue(forKey: id)
+            sessionRuntimeInfoByAgentID.removeValue(forKey: id)
         }
         demoAgentIDs = []
         demoAgentsLoaded = false
+        syncWorkingWatchdogTask()
     }
 
     private func resolveHookBridgePath() -> String {

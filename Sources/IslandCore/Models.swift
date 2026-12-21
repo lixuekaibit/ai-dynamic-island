@@ -130,6 +130,403 @@ public enum AgentSourceKind: Hashable, Codable, Sendable {
     case externalPlugin(String)
 }
 
+public struct TerminalSessionInfo: Hashable, Codable, Sendable {
+    public var terminalApp: String?
+    public var terminalID: String?
+    public var multiplexer: String?
+    public var multiplexerSession: String?
+    public var tabName: String?
+    public var paneID: String?
+    public var paneTitle: String?
+    public var tty: String?
+    public var isSplitPane: Bool
+
+    public init(
+        terminalApp: String? = nil,
+        terminalID: String? = nil,
+        multiplexer: String? = nil,
+        multiplexerSession: String? = nil,
+        tabName: String? = nil,
+        paneID: String? = nil,
+        paneTitle: String? = nil,
+        tty: String? = nil,
+        isSplitPane: Bool = false
+    ) {
+        self.terminalApp = terminalApp
+        self.terminalID = terminalID
+        self.multiplexer = multiplexer
+        self.multiplexerSession = multiplexerSession
+        self.tabName = tabName
+        self.paneID = paneID
+        self.paneTitle = paneTitle
+        self.tty = tty
+        self.isSplitPane = isSplitPane
+    }
+
+    public static func fromEnvironment(
+        _ environment: [String: String],
+        tty: String? = nil
+    ) -> TerminalSessionInfo? {
+        var terminalApp = resolveTerminalApp(from: environment)
+        var terminalID = nonEmpty(environment["GHOSTTY_SURFACE_ID"])
+            ?? nonEmpty(environment["TERM_SESSION_ID"])
+            ?? nonEmpty(environment["WARP_SESSION_ID"])
+        var multiplexer: String?
+        var multiplexerSession: String?
+        var paneID: String?
+        var isSplitPane = false
+
+        let zellijPaneID = nonEmpty(environment["ZELLIJ_PANE_ID"])
+        let zellijSession = nonEmpty(environment["ZELLIJ_SESSION_NAME"])
+            ?? nonEmpty(environment["ZELLIJ_SESSION_ID"])
+        let zellijMarker = nonEmpty(environment["ZELLIJ"])
+
+        if let zellijPaneID {
+            multiplexer = "Zellij"
+            multiplexerSession = zellijSession
+            paneID = zellijPaneID
+            isSplitPane = true
+        } else if zellijSession != nil || zellijMarker != nil {
+            multiplexer = "Zellij"
+            multiplexerSession = zellijSession
+        }
+
+        let tmuxPaneID = nonEmpty(environment["TMUX_PANE"])
+        let tmuxSession = extractTmuxSession(from: environment["TMUX"])
+        let tmuxMarker = nonEmpty(environment["TMUX"])
+        if multiplexer == nil {
+            if let tmuxPaneID {
+                multiplexer = "tmux"
+                multiplexerSession = tmuxSession
+                paneID = tmuxPaneID
+                isSplitPane = true
+            } else if tmuxMarker != nil {
+                multiplexer = "tmux"
+                multiplexerSession = tmuxSession
+            }
+        }
+
+        if let rawITerm = nonEmpty(environment["ITERM_SESSION_ID"]) {
+            if let colonIndex = rawITerm.firstIndex(of: ":") {
+                let prefix = nonEmpty(String(rawITerm[..<colonIndex]))
+                let uuid = nonEmpty(String(rawITerm[rawITerm.index(after: colonIndex)...]))
+                if let prefix, multiplexer == nil {
+                    paneID = prefix
+                    isSplitPane = prefix.range(of: #"p[1-9]\d*"#, options: .regularExpression) != nil
+                }
+                if terminalID == nil, let uuid {
+                    terminalID = uuid
+                }
+            } else if terminalID == nil {
+                terminalID = rawITerm
+            }
+        }
+
+        if multiplexer == nil, paneID == nil {
+            if let wezPane = nonEmpty(environment["WEZTERM_PANE"]) {
+                paneID = wezPane
+                isSplitPane = true
+            } else if let kittyWindow = nonEmpty(environment["KITTY_WINDOW_ID"]) {
+                paneID = kittyWindow
+                isSplitPane = true
+            }
+        }
+
+        if terminalApp == nil, let rawTermProgram = nonEmpty(environment["TERM_PROGRAM"]) {
+            let lowered = rawTermProgram.lowercased()
+            if lowered != "tmux" && lowered != "zellij" && lowered != "screen" {
+                terminalApp = rawTermProgram
+            }
+        }
+
+        let cleanTTY = cleanedTTY(tty)
+
+        guard terminalApp != nil
+            || terminalID != nil
+            || multiplexer != nil
+            || multiplexerSession != nil
+            || paneID != nil
+            || cleanTTY != nil else {
+            return nil
+        }
+
+        return TerminalSessionInfo(
+            terminalApp: terminalApp,
+            terminalID: terminalID,
+            multiplexer: multiplexer,
+            multiplexerSession: multiplexerSession,
+            tabName: nil,
+            paneID: paneID,
+            paneTitle: nil,
+            tty: cleanTTY,
+            isSplitPane: isSplitPane
+        )
+    }
+
+    public var displayBadge: String? {
+        if let title = Self.nonEmpty(paneTitle) {
+            return title
+        }
+        if let pane = Self.nonEmpty(paneID) {
+            let mux = Self.nonEmpty(multiplexer)?.lowercased()
+            if mux == "tmux" {
+                return "tmux \(pane)"
+            }
+            if mux == "zellij" {
+                return "分屏 #\(pane)"
+            }
+            let loweredPane = pane.lowercased()
+            if loweredPane.hasPrefix("w") && loweredPane.contains("p") {
+                return pane
+            }
+            if let app = Self.nonEmpty(terminalApp) {
+                return "\(app) #\(pane)"
+            }
+            return "分屏 #\(pane)"
+        }
+        if let termID = Self.nonEmpty(terminalID) {
+            let shortID = Self.shortenedTerminalID(termID)
+            if let app = Self.nonEmpty(terminalApp) {
+                return "\(app) · \(shortID)"
+            }
+            return "终端 \(shortID)"
+        }
+        if let cleanTTY = Self.cleanedTTY(tty) {
+            if let app = Self.nonEmpty(terminalApp) {
+                return "\(app) · \(cleanTTY)"
+            }
+            return cleanTTY
+        }
+        return nil
+    }
+
+    public var usesSplitIcon: Bool {
+        isSplitPane || Self.nonEmpty(paneTitle) != nil || Self.nonEmpty(paneID) != nil
+    }
+
+    public var detailTooltip: String {
+        var parts: [String] = []
+        if let title = Self.nonEmpty(paneTitle) {
+            parts.append("分屏: \(title)")
+        }
+        if let tab = Self.nonEmpty(tabName) {
+            parts.append("标签: \(tab)")
+        }
+        if let pane = Self.nonEmpty(paneID) {
+            parts.append("分屏 ID: \(pane)")
+        }
+        let mux = Self.nonEmpty(multiplexer)
+        let session = Self.nonEmpty(multiplexerSession)
+        if let mux, let session {
+            parts.append("\(mux): \(session)")
+        } else if let mux {
+            parts.append(mux)
+        } else if let session {
+            parts.append("会话: \(session)")
+        }
+        let app = Self.nonEmpty(terminalApp)
+        let termID = Self.nonEmpty(terminalID)
+        if let app, let termID {
+            parts.append("终端: \(app) (\(termID))")
+        } else if let app {
+            parts.append("终端: \(app)")
+        } else if let termID {
+            parts.append("终端 ID: \(termID)")
+        }
+        if let cleanTTY = Self.cleanedTTY(tty) {
+            parts.append("TTY: \(cleanTTY)")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    public func merged(preferring fresher: TerminalSessionInfo?) -> TerminalSessionInfo {
+        guard let fresher else { return self }
+        return enriched(with: fresher)
+    }
+
+    public func enriched(with scanned: TerminalSessionInfo) -> TerminalSessionInfo {
+        TerminalSessionInfo(
+            terminalApp: Self.nonEmpty(scanned.terminalApp) ?? Self.nonEmpty(terminalApp),
+            terminalID: Self.nonEmpty(scanned.terminalID) ?? Self.nonEmpty(terminalID),
+            multiplexer: Self.nonEmpty(scanned.multiplexer) ?? Self.nonEmpty(multiplexer),
+            multiplexerSession: Self.nonEmpty(scanned.multiplexerSession) ?? Self.nonEmpty(multiplexerSession),
+            tabName: Self.nonEmpty(scanned.tabName) ?? Self.nonEmpty(tabName),
+            paneID: Self.nonEmpty(scanned.paneID) ?? Self.nonEmpty(paneID),
+            paneTitle: Self.nonEmpty(scanned.paneTitle) ?? Self.nonEmpty(paneTitle),
+            tty: Self.cleanedTTY(scanned.tty) ?? Self.cleanedTTY(tty),
+            isSplitPane: isSplitPane || scanned.isSplitPane
+        )
+    }
+
+    public func matchesPane(of other: TerminalSessionInfo) -> Bool {
+        guard let lhsPane = Self.nonEmpty(paneID),
+              let rhsPane = Self.nonEmpty(other.paneID),
+              lhsPane == rhsPane else {
+            return false
+        }
+        if let lhsMux = Self.nonEmpty(multiplexer)?.lowercased(),
+           let rhsMux = Self.nonEmpty(other.multiplexer)?.lowercased(),
+           lhsMux != rhsMux {
+            return false
+        }
+        if let lhsSession = Self.nonEmpty(multiplexerSession),
+           let rhsSession = Self.nonEmpty(other.multiplexerSession),
+           lhsSession != rhsSession {
+            return false
+        }
+        return true
+    }
+
+    func canInheritMetadata(from previous: TerminalSessionInfo) -> Bool {
+        if let incomingPane = Self.nonEmpty(paneID),
+           let previousPane = Self.nonEmpty(previous.paneID) {
+            if incomingPane != previousPane {
+                return false
+            }
+            if let lhsMux = Self.nonEmpty(multiplexer)?.lowercased(),
+               let rhsMux = Self.nonEmpty(previous.multiplexer)?.lowercased(),
+               lhsMux != rhsMux {
+                return false
+            }
+            if let lhsSession = Self.nonEmpty(multiplexerSession),
+               let rhsSession = Self.nonEmpty(previous.multiplexerSession),
+               lhsSession != rhsSession {
+                return false
+            }
+            return true
+        }
+        if Self.nonEmpty(paneID) == nil,
+           let incomingTermID = Self.nonEmpty(terminalID),
+           let previousTermID = Self.nonEmpty(previous.terminalID) {
+            return incomingTermID == previousTermID
+        }
+        return true
+    }
+
+    private static func resolveTerminalApp(from environment: [String: String]) -> String? {
+        if let termProgram = nonEmpty(environment["TERM_PROGRAM"]),
+           let known = normalizedTerminalName(termProgram) {
+            return known
+        }
+        if let bundleID = nonEmpty(environment["__CFBundleIdentifier"]),
+           let known = normalizedTerminalName(bundleID) {
+            return known
+        }
+        if let terminalVar = nonEmpty(environment["TERMINAL"]),
+           let known = normalizedTerminalName(terminalVar) {
+            return known
+        }
+        if nonEmpty(environment["GHOSTTY_SURFACE_ID"]) != nil {
+            return "Ghostty"
+        }
+        if nonEmpty(environment["ITERM_SESSION_ID"]) != nil {
+            return "iTerm2"
+        }
+        if nonEmpty(environment["WEZTERM_PANE"]) != nil {
+            return "WezTerm"
+        }
+        if nonEmpty(environment["KITTY_WINDOW_ID"]) != nil {
+            return "Kitty"
+        }
+        if nonEmpty(environment["WARP_SESSION_ID"]) != nil {
+            return "Warp"
+        }
+        return nil
+    }
+
+    private static func normalizedTerminalName(_ raw: String) -> String? {
+        switch raw.lowercased() {
+        case "ghostty", "com.mitchellh.ghostty":
+            return "Ghostty"
+        case "iterm.app", "iterm2", "iterm", "com.googlecode.iterm2":
+            return "iTerm2"
+        case "apple_terminal", "terminal", "terminal.app", "com.apple.terminal":
+            return "Terminal"
+        case "wezterm", "com.github.wez.wezterm":
+            return "WezTerm"
+        case "kitty", "net.kovidgoyal.kitty":
+            return "Kitty"
+        case "warpterminal", "warp", "dev.warp.warp-stable", "dev.warp.warp-preview":
+            return "Warp"
+        case "vscode", "visual studio code", "com.microsoft.vscode", "com.microsoft.vscodeinsiders":
+            return "VS Code"
+        default:
+            return nil
+        }
+    }
+
+    private static func extractTmuxSession(from raw: String?) -> String? {
+        guard let raw = nonEmpty(raw) else { return nil }
+        guard let socketPart = raw.split(separator: ",", maxSplits: 1).first else {
+            return nil
+        }
+        let socketName = URL(fileURLWithPath: String(socketPart)).lastPathComponent
+        return nonEmpty(socketName)
+    }
+
+    private static func shortenedTerminalID(_ id: String) -> String {
+        if id.count <= 10 {
+            return id
+        }
+        if id.lowercased().hasPrefix("0x") {
+            return String(id.suffix(6))
+        }
+        if id.contains("-"),
+           let first = id.split(separator: "-", maxSplits: 1).first,
+           first.count >= 4 && first.count <= 10 {
+            return String(first)
+        }
+        return String(id.suffix(6))
+    }
+
+    static func nonEmpty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    static func cleanedTTY(_ value: String?) -> String? {
+        guard var trimmed = nonEmpty(value) else { return nil }
+        if trimmed == "?" || trimmed == "??" || trimmed.lowercased() == "not a tty" {
+            return nil
+        }
+        if trimmed.hasPrefix("/dev/") {
+            trimmed = String(trimmed.dropFirst("/dev/".count))
+        }
+        return nonEmpty(trimmed)
+    }
+}
+
+public struct AgentSessionRuntimeInfo: Hashable, Codable, Sendable {
+    public var agentID: String
+    public var conversationID: String
+    public var transcriptPath: String?
+    public var lsAddress: String?
+    public var csrfToken: String?
+    public var agentPID: Int32?
+    public var observedAt: Date
+
+    public init(
+        agentID: String,
+        conversationID: String,
+        transcriptPath: String? = nil,
+        lsAddress: String? = nil,
+        csrfToken: String? = nil,
+        agentPID: Int32? = nil,
+        observedAt: Date = Date()
+    ) {
+        self.agentID = agentID
+        self.conversationID = conversationID
+        self.transcriptPath = transcriptPath
+        self.lsAddress = lsAddress
+        self.csrfToken = csrfToken
+        self.agentPID = agentPID
+        self.observedAt = observedAt
+    }
+}
+
 public struct AgentInstance: Identifiable, Hashable, Codable, Sendable {
     public var id: String
     public var name: String
@@ -140,9 +537,26 @@ public struct AgentInstance: Identifiable, Hashable, Codable, Sendable {
     public var workspacePath: String?
     public var processIdentifier: Int32?
     public var bundleIdentifier: String?
+    public var terminalInfo: TerminalSessionInfo?
     public var lastUpdated: Date
     public var isDeepIntegrated: Bool
     public var quickActionLabel: String
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case company
+        case source
+        case status
+        case subtitle
+        case workspacePath
+        case processIdentifier
+        case bundleIdentifier
+        case terminalInfo
+        case lastUpdated
+        case isDeepIntegrated
+        case quickActionLabel
+    }
 
     public init(
         id: String,
@@ -154,6 +568,7 @@ public struct AgentInstance: Identifiable, Hashable, Codable, Sendable {
         workspacePath: String? = nil,
         processIdentifier: Int32? = nil,
         bundleIdentifier: String? = nil,
+        terminalInfo: TerminalSessionInfo? = nil,
         lastUpdated: Date = Date(),
         isDeepIntegrated: Bool = false,
         quickActionLabel: String = "打开"
@@ -167,9 +582,27 @@ public struct AgentInstance: Identifiable, Hashable, Codable, Sendable {
         self.workspacePath = workspacePath
         self.processIdentifier = processIdentifier
         self.bundleIdentifier = bundleIdentifier
+        self.terminalInfo = terminalInfo
         self.lastUpdated = lastUpdated
         self.isDeepIntegrated = isDeepIntegrated
         self.quickActionLabel = quickActionLabel
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.company = try container.decode(AICompany.self, forKey: .company)
+        self.source = try container.decode(AgentSourceKind.self, forKey: .source)
+        self.status = try container.decode(AgentRunStatus.self, forKey: .status)
+        self.subtitle = try container.decode(String.self, forKey: .subtitle)
+        self.workspacePath = try container.decodeIfPresent(String.self, forKey: .workspacePath)
+        self.processIdentifier = try container.decodeIfPresent(Int32.self, forKey: .processIdentifier)
+        self.bundleIdentifier = try container.decodeIfPresent(String.self, forKey: .bundleIdentifier)
+        self.terminalInfo = try container.decodeIfPresent(TerminalSessionInfo.self, forKey: .terminalInfo)
+        self.lastUpdated = try container.decode(Date.self, forKey: .lastUpdated)
+        self.isDeepIntegrated = try container.decode(Bool.self, forKey: .isDeepIntegrated)
+        self.quickActionLabel = try container.decode(String.self, forKey: .quickActionLabel)
     }
 }
 

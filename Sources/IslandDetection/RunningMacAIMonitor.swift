@@ -213,6 +213,7 @@ private struct AgentSignature: Equatable {
     let workspacePath: String?
     let processIdentifier: Int32?
     let bundleIdentifier: String?
+    let terminalInfo: TerminalSessionInfo?
     let isDeepIntegrated: Bool
     let quickActionLabel: String
 
@@ -226,6 +227,7 @@ private struct AgentSignature: Equatable {
         self.workspacePath = agent.workspacePath
         self.processIdentifier = agent.processIdentifier
         self.bundleIdentifier = agent.bundleIdentifier
+        self.terminalInfo = agent.terminalInfo
         self.isDeepIntegrated = agent.isDeepIntegrated
         self.quickActionLabel = agent.quickActionLabel
     }

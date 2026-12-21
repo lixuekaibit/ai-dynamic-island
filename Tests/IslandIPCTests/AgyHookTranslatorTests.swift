@@ -260,8 +260,12 @@ final class AgyHookTranslatorTests: XCTestCase {
             lastUserInput: "Never mind",
             terminationReason: "USER_CANCELED"
         )
+        let canceledAgent = AgyHookTranslator.makeAgentInstance(from: canceledInput, event: .Stop, now: fixedDate)
+        XCTAssertEqual(canceledAgent.status, .idle)
+        XCTAssertEqual(canceledAgent.subtitle, "已中断")
         XCTAssertNil(AgyHookTranslator.makeCompletionNotice(from: canceledInput, now: fixedDate))
         let canceledLowerInput = AgyHookInput(terminationReason: "  user_canceled ")
+        XCTAssertEqual(AgyHookTranslator.makeAgentInstance(from: canceledLowerInput, event: .Stop, now: fixedDate).status, .idle)
         XCTAssertNil(AgyHookTranslator.makeCompletionNotice(from: canceledLowerInput, now: fixedDate))
 
         let nonIdleStopInput = AgyHookInput(
@@ -376,5 +380,167 @@ final class AgyHookTranslatorTests: XCTestCase {
         let emptyTool = AgyHookInput(conversationId: "c-empty")
         XCTAssertFalse(AgyHookTranslator.requiresInteractiveApproval(input: emptyTool))
         XCTAssertEqual(AgyHookTranslator.makeAgentInstance(from: emptyTool, event: .PreToolUse, now: fixedDate).status, .running)
+    }
+
+    func testUserCanceledDetectionAcrossEventsAndErrors() {
+        let fixedDate = Date(timeIntervalSince1970: 1_735_000_000)
+
+        let reasons = ["USER_CANCELED", "USER_CANCELLED", "CANCELED", "CANCELLED", "INTERRUPTED", "SIGINT", " user_cancelled "]
+        for reason in reasons {
+            let input = AgyHookInput(
+                conversationId: "conv-reason",
+                terminationReason: reason
+            )
+            XCTAssertTrue(AgyHookTranslator.isUserCanceled(input), "Expected canceled for reason \(reason)")
+            let agent = AgyHookTranslator.makeAgentInstance(from: input, event: .Stop, now: fixedDate)
+            XCTAssertEqual(agent.status, .idle)
+            XCTAssertEqual(agent.subtitle, "已中断")
+            XCTAssertNil(AgyHookTranslator.makeCompletionNotice(from: input, now: fixedDate))
+        }
+
+        let errors = [
+            "user_canceled",
+            "user_cancelled",
+            "User canceled the operation",
+            "user cancelled",
+            "rpc error: context canceled",
+            "context.canceled",
+            "canceled by user",
+            "cancelled by user",
+            "interrupted by user",
+            "Operation was canceled",
+            "operation was cancelled",
+            "process exited with SIGINT"
+        ]
+        for error in errors {
+            let input = AgyHookInput(
+                conversationId: "conv-err-cancel",
+                error: error,
+                terminationReason: "ERROR"
+            )
+            XCTAssertTrue(AgyHookTranslator.isUserCanceled(input), "Expected canceled for error \(error)")
+            let stopAgent = AgyHookTranslator.makeAgentInstance(from: input, event: .Stop, now: fixedDate)
+            XCTAssertEqual(stopAgent.status, .idle)
+            XCTAssertEqual(stopAgent.subtitle, "已中断")
+            XCTAssertNil(AgyHookTranslator.makeCompletionNotice(from: input, now: fixedDate))
+        }
+
+        let postToolCanceled = AgyHookInput(
+            conversationId: "conv-post-tool",
+            toolCall: AgyToolCall(id: "tc-1", name: "run_command"),
+            error: "context canceled"
+        )
+        let postToolAgent = AgyHookTranslator.makeAgentInstance(from: postToolCanceled, event: .PostToolUse, now: fixedDate)
+        XCTAssertEqual(postToolAgent.status, .idle)
+        XCTAssertEqual(postToolAgent.subtitle, "已中断")
+
+        let postInvocationCanceled = AgyHookInput(
+            conversationId: "conv-post-inv",
+            error: "context canceled",
+            invocationNum: 3
+        )
+        let postInvocationAgent = AgyHookTranslator.makeAgentInstance(from: postInvocationCanceled, event: .PostInvocation, now: fixedDate)
+        XCTAssertEqual(postInvocationAgent.status, .idle)
+        XCTAssertEqual(postInvocationAgent.subtitle, "已中断")
+
+        let normalError = AgyHookInput(
+            conversationId: "conv-normal-err",
+            error: "Build failed with exit code 1",
+            terminationReason: "ERROR"
+        )
+        XCTAssertFalse(AgyHookTranslator.isUserCanceled(normalError))
+        XCTAssertEqual(AgyHookTranslator.makeAgentInstance(from: normalError, event: .Stop, now: fixedDate).status, .error)
+        XCTAssertNotNil(AgyHookTranslator.makeCompletionNotice(from: normalError, now: fixedDate))
+    }
+
+    func testMakeAgentInstancePreservesTerminalInfo() {
+        let fixedDate = Date(timeIntervalSince1970: 1_735_000_000)
+        let terminalInfo = TerminalSessionInfo(
+            terminalApp: "Ghostty",
+            terminalID: "surface-123",
+            multiplexer: "Zellij",
+            multiplexerSession: "work",
+            tabName: "main",
+            paneID: "7",
+            paneTitle: "Pane 7",
+            tty: "ttys004",
+            isSplitPane: true
+        )
+        let input = AgyHookInput(
+            conversationId: "conv-term",
+            workspacePaths: ["/repo/app"]
+        )
+        let agent = AgyHookTranslator.makeAgentInstance(
+            from: input,
+            event: .SessionStart,
+            agentPID: 4242,
+            terminalInfo: terminalInfo,
+            now: fixedDate
+        )
+        XCTAssertEqual(agent.processIdentifier, 4242)
+        XCTAssertEqual(agent.terminalInfo, terminalInfo)
+    }
+
+    func testMakeSessionRuntimeInfo() {
+        let fixedDate = Date(timeIntervalSince1970: 1_735_000_000)
+
+        let fullInput = AgyHookInput(
+            conversationId: "conv-rt",
+            transcriptPath: "  /Users/dev/.agy/transcript.jsonl  "
+        )
+        let fullEnv = [
+            "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:54321",
+            "ANTIGRAVITY_CSRF_TOKEN": "secret-token"
+        ]
+        let fullInfo = AgyHookTranslator.makeSessionRuntimeInfo(
+            from: fullInput,
+            environment: fullEnv,
+            agentPID: 9001,
+            now: fixedDate
+        )
+        XCTAssertEqual(
+            fullInfo,
+            AgentSessionRuntimeInfo(
+                agentID: "agy:conv-rt",
+                conversationID: "conv-rt",
+                transcriptPath: "/Users/dev/.agy/transcript.jsonl",
+                lsAddress: "127.0.0.1:54321",
+                csrfToken: "secret-token",
+                agentPID: 9001,
+                observedAt: fixedDate
+            )
+        )
+
+        let emptyInput = AgyHookInput(conversationId: "conv-empty", transcriptPath: "   ")
+        XCTAssertNil(
+            AgyHookTranslator.makeSessionRuntimeInfo(
+                from: emptyInput,
+                environment: ["ANTIGRAVITY_CSRF_TOKEN": "orphan-token"],
+                agentPID: nil,
+                now: fixedDate
+            )
+        )
+
+        let pidOnly = AgyHookTranslator.makeSessionRuntimeInfo(
+            from: AgyHookInput(),
+            environment: [:],
+            agentPID: 1234,
+            now: fixedDate
+        )
+        XCTAssertEqual(pidOnly?.agentID, "agy:default")
+        XCTAssertEqual(pidOnly?.conversationID, "default")
+        XCTAssertEqual(pidOnly?.agentPID, 1234)
+        XCTAssertNil(pidOnly?.transcriptPath)
+        XCTAssertNil(pidOnly?.lsAddress)
+        XCTAssertNil(pidOnly?.csrfToken)
+
+        let lsOnly = AgyHookTranslator.makeSessionRuntimeInfo(
+            from: AgyHookInput(conversationId: "conv-ls"),
+            environment: ["ANTIGRAVITY_LS_ADDRESS": "localhost:9999"],
+            agentPID: nil,
+            now: fixedDate
+        )
+        XCTAssertEqual(lsOnly?.lsAddress, "localhost:9999")
+        XCTAssertNil(lsOnly?.agentPID)
     }
 }
