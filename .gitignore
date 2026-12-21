@@ -7,3 +7,5 @@ DerivedData/
 *.xcodeproj
 *.xcworkspace
 dist/
+AGENTS.md
+agent.md
