@@ -156,10 +156,10 @@ final class ModelsAndRiskClassifierTests: XCTestCase {
     }
 
     func testDockTabTitles() {
-        XCTAssertEqual(DockTab.allCases, [.running, .approvals, .extensions])
+        XCTAssertEqual(DockTab.allCases, [.running, .translate, .unhandled])
         XCTAssertEqual(DockTab.running.localizedTitle, "运行中")
-        XCTAssertEqual(DockTab.approvals.localizedTitle, "审批")
-        XCTAssertEqual(DockTab.extensions.localizedTitle, "扩展")
+        XCTAssertEqual(DockTab.translate.localizedTitle, "实时翻译")
+        XCTAssertEqual(DockTab.unhandled.localizedTitle, "未处理")
     }
 
     func testExtensionNoticeStyleDefaultsToInfoForLegacyJSON() throws {

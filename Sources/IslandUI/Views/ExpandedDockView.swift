@@ -5,12 +5,18 @@ struct ExpandedDockView: View {
     let store: IslandStore
     let activeTab: DockTab
     let callbacks: IslandActionCallbacks
+    let translationViewModel: TranslationViewModel
 
     @Namespace private var tabNamespace
+    @State private var selectedNoticeID: String?
 
     var body: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 9) {
             headerBar
+
+            Rectangle()
+                .fill(IslandPalette.separatorGradient)
+                .frame(height: 0.75)
 
             tabBody
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -19,8 +25,19 @@ struct ExpandedDockView: View {
         }
         .padding(.horizontal, 14)
         .padding(.top, 11)
-        .padding(.bottom, 10)
+        .padding(.bottom, 9)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: activeTab) { _, newTab in
+            if newTab != .unhandled {
+                selectedNoticeID = nil
+            }
+        }
+        .onChange(of: store.unhandledNotices) { _, notices in
+            if let currentID = selectedNoticeID,
+               !notices.contains(where: { $0.id == currentID }) {
+                selectedNoticeID = nil
+            }
+        }
     }
 
     private var headerBar: some View {
@@ -33,25 +50,48 @@ struct ExpandedDockView: View {
             .padding(2.5)
             .background(
                 Capsule()
-                    .fill(Color.white.opacity(0.12))
+                    .fill(IslandPalette.panelBottom.opacity(0.85))
             )
             .overlay(
                 Capsule()
-                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.65)
+                    .strokeBorder(IslandPalette.cardBorder.opacity(0.55), lineWidth: 0.7)
             )
 
             Spacer(minLength: 6)
 
-            HStack(spacing: 4) {
-                Text(store.isAgySocketConnected ? "agy Socket 已连接" : "等待 agy 连接")
-                    .font(.system(size: 10.5, weight: .semibold))
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(store.isAgySocketConnected ? IslandPalette.skyAccent : IslandPalette.textTertiary)
+                    .frame(width: 5.5, height: 5.5)
+                    .shadow(
+                        color: store.isAgySocketConnected ? IslandPalette.skyAccent.opacity(0.75) : .clear,
+                        radius: 3
+                    )
+
+                Text(store.isAgySocketConnected ? "agy 已连接" : "等待 agy")
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(
                         store.isAgySocketConnected
-                            ? IslandPalette.emerald
-                            : Color.white.opacity(0.42)
+                            ? IslandPalette.skyAccent
+                            : IslandPalette.textTertiary
                     )
                     .lineLimit(1)
             }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(
+                Capsule()
+                    .fill(IslandPalette.badgeFillBottom.opacity(0.92))
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        store.isAgySocketConnected
+                            ? IslandPalette.badgeBorder.opacity(0.72)
+                            : IslandPalette.cardBorder.opacity(0.45),
+                        lineWidth: 0.7
+                    )
+            )
         }
     }
 
@@ -65,16 +105,12 @@ struct ExpandedDockView: View {
             HStack(spacing: 4) {
                 Text(tabTitle(for: tab))
                     .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected ? Color.white : Color.white.opacity(0.62))
+                    .foregroundStyle(isSelected ? IslandPalette.textPrimary : IslandPalette.textSecondary)
                     .lineLimit(1)
 
-                if tab == .approvals && store.pendingApprovalCount > 0 && !isSelected {
+                if tab == .unhandled && store.totalUnhandledCount > 0 && !isSelected {
                     Circle()
-                        .fill(IslandPalette.amber)
-                        .frame(width: 5, height: 5)
-                } else if tab == .extensions && !store.extensionNotices.isEmpty && !isSelected {
-                    Circle()
-                        .fill(IslandPalette.geminiBlue)
+                        .fill(store.pendingApprovalCount > 0 ? IslandPalette.amber : IslandPalette.skyAccent)
                         .frame(width: 5, height: 5)
                 }
             }
@@ -83,11 +119,12 @@ struct ExpandedDockView: View {
             .background {
                 if isSelected {
                     Capsule()
-                        .fill(Color.white.opacity(0.20))
+                        .fill(IslandPalette.primaryGlowButtonGradient)
                         .overlay(
                             Capsule()
-                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.6)
+                                .strokeBorder(IslandPalette.primaryGlowButtonBorder, lineWidth: 0.75)
                         )
+                        .shadow(color: IslandPalette.panelTopRightGlowCore.opacity(0.35), radius: 5, y: 1)
                         .matchedGeometryEffect(id: "dock-tab-pill", in: tabNamespace)
                 }
             }
@@ -100,10 +137,11 @@ struct ExpandedDockView: View {
         switch tab {
         case .running:
             return "运行中 \(store.visibleRunningAgents.count)"
-        case .approvals:
-            return "审批 \(store.pendingApprovalCount)"
-        case .extensions:
-            return "提醒扩展"
+        case .translate:
+            return "实时翻译"
+        case .unhandled:
+            let count = store.totalUnhandledCount
+            return count > 0 ? "未处理 \(count)" : "未处理"
         }
     }
 
@@ -112,10 +150,10 @@ struct ExpandedDockView: View {
         switch activeTab {
         case .running:
             runningTabContent
-        case .approvals:
-            approvalsTabContent
-        case .extensions:
-            extensionsTabContent
+        case .translate:
+            RealtimeTranslateView(viewModel: translationViewModel)
+        case .unhandled:
+            unhandledTabContent
         }
     }
 
@@ -125,7 +163,8 @@ struct ExpandedDockView: View {
             if agents.isEmpty {
                 emptyState(
                     symbol: "sparkles",
-                    text: "当前没有运行中的 AI 或 Agent"
+                    title: "当前没有运行中的 AI 或 Agent",
+                    subtitle: "检测到本地 AI 应用或 agy 会话后自动显示"
                 )
             } else {
                 ScrollView {
@@ -143,80 +182,176 @@ struct ExpandedDockView: View {
         }
     }
 
-    private var approvalsTabContent: some View {
+    private var unhandledTabContent: some View {
         let queue = store.approvalQueue
+        let notices = store.unhandledNotices
+        let selectedNotice = selectedNoticeID.flatMap { id in
+            notices.first(where: { $0.id == id })
+        }
+
         return Group {
-            if queue.isEmpty {
+            if let detailNotice = selectedNotice {
+                UnhandledNoticeDetailView(
+                    notice: detailNotice,
+                    onBack: {
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+                            selectedNoticeID = nil
+                        }
+                    },
+                    onAction: {
+                        callbacks.onExtensionAction(detailNotice)
+                        store.dismissExtensionNotice(id: detailNotice.id)
+                        selectedNoticeID = nil
+                    },
+                    onMarkHandled: {
+                        callbacks.onDismissNotice(detailNotice.id)
+                        store.dismissExtensionNotice(id: detailNotice.id)
+                        selectedNoticeID = nil
+                    }
+                )
+                .transition(.opacity.combined(with: .move(edge: .trailing)))
+            } else if queue.isEmpty && notices.isEmpty {
                 emptyState(
-                    symbol: "checkmark.shield",
-                    text: "暂无待审批任务"
+                    symbol: "checkmark.seal",
+                    title: "暂无未处理事项",
+                    subtitle: "待审批请求与 5 秒未处理的提醒将汇总在此"
                 )
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 7) {
-                        ForEach(queue) { request in
-                            QueuedApprovalRowTile(request: request) {
-                                _ = store.enqueueApproval(request)
-                                _ = store.advanceAlertPeekToApproval(requestID: request.id)
+                    LazyVStack(alignment: .leading, spacing: 7) {
+                        if !queue.isEmpty {
+                            sectionHeader(
+                                title: "待审批 · \(queue.count)",
+                                accent: IslandPalette.amber,
+                                trailingActionTitle: nil,
+                                onTrailingAction: nil
+                            )
+
+                            ForEach(queue) { request in
+                                QueuedApprovalRowTile(request: request) {
+                                    _ = store.openApproval(id: request.id)
+                                }
+                            }
+                        }
+
+                        if !notices.isEmpty {
+                            sectionHeader(
+                                title: "5 秒未处理提醒 · \(notices.count)",
+                                accent: IslandPalette.skyAccent,
+                                trailingActionTitle: "清空提醒",
+                                onTrailingAction: {
+                                    withAnimation(.easeOut(duration: 0.2)) {
+                                        store.clearUnhandledNotices()
+                                        selectedNoticeID = nil
+                                    }
+                                }
+                            )
+                            .padding(.top, queue.isEmpty ? 0 : 4)
+
+                            ForEach(notices) { notice in
+                                UnhandledNoticeRowTile(
+                                    notice: notice,
+                                    onSelect: {
+                                        withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+                                            selectedNoticeID = notice.id
+                                        }
+                                    },
+                                    onDismiss: {
+                                        callbacks.onDismissNotice(notice.id)
+                                        store.dismissExtensionNotice(id: notice.id)
+                                    }
+                                )
                             }
                         }
                     }
                     .padding(.vertical, 1)
                 }
                 .scrollIndicators(.hidden)
+                .transition(.opacity)
             }
         }
     }
 
-    private var extensionsTabContent: some View {
-        let notices = store.extensionNotices
-        return Group {
-            if notices.isEmpty {
-                emptyState(
-                    symbol: "puzzlepiece.extension",
-                    text: "预留提醒扩展槽位 · 可通过本地 Socket 接入"
-                )
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 7) {
-                        ForEach(notices) { notice in
-                            ExtensionNoticeRowTile(
-                                notice: notice,
-                                onAction: {
-                                    callbacks.onExtensionAction(notice)
-                                },
-                                onDismiss: {
-                                    callbacks.onDismissNotice(notice.id)
-                                    store.dismissExtensionNotice(id: notice.id)
-                                }
-                            )
-                        }
-                    }
-                    .padding(.vertical, 1)
+    private func sectionHeader(
+        title: String,
+        accent: Color,
+        trailingActionTitle: String?,
+        onTrailingAction: (() -> Void)?
+    ) -> some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(accent)
+                .frame(width: 5, height: 5)
+            Text(title)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(accent.opacity(0.92))
+
+            Spacer()
+
+            if let trailingActionTitle, let onTrailingAction {
+                Button(action: onTrailingAction) {
+                    Text(trailingActionTitle)
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(IslandPalette.textSecondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
                 }
-                .scrollIndicators(.hidden)
+                .buttonStyle(IslandPillButtonStyle(borderColor: IslandPalette.cardBorder.opacity(0.5)))
             }
         }
+        .padding(.horizontal, 2)
     }
 
-    private func emptyState(symbol: String, text: String) -> some View {
-        VStack(spacing: 7) {
+    private func emptyState(symbol: String, title: String, subtitle: String) -> some View {
+        VStack(spacing: 6) {
             Image(systemName: symbol)
-                .font(.system(size: 17, weight: .regular))
-                .foregroundStyle(Color.white.opacity(0.32))
-            Text(text)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.48))
+                .font(.system(size: 18, weight: .regular))
+                .foregroundStyle(IslandPalette.skyAccent.opacity(0.55))
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(IslandPalette.textPrimary.opacity(0.84))
+            Text(subtitle)
+                .font(.system(size: 10.5, weight: .regular))
+                .foregroundStyle(IslandPalette.textTertiary)
                 .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var footerBar: some View {
-        Text("仅展示当前运行实例 · agy 深度集成")
-            .font(.system(size: 10, weight: .medium))
-            .foregroundStyle(Color.white.opacity(0.58))
-            .lineLimit(1)
+        HStack {
+            Text(footerStatusText)
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(IslandPalette.textTertiary)
+                .lineLimit(1)
+            Spacer()
+            Text(footerRightTag)
+                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(IslandPalette.cyanMuted.opacity(0.85))
+                .lineLimit(1)
+        }
+    }
+
+    private var footerStatusText: String {
+        switch activeTab {
+        case .running:
+            return "仅展示当前运行实例 · agy 深度集成"
+        case .translate:
+            return "Google 翻译 · 中英双向实时互译"
+        case .unhandled:
+            return selectedNoticeID != nil ? "未处理信息详情" : "点击条目查看详情或直接审批"
+        }
+    }
+
+    private var footerRightTag: String {
+        switch activeTab {
+        case .running:
+            return "LIVE · \(store.visibleRunningAgents.count)"
+        case .translate:
+            return "EN ⇄ ZH"
+        case .unhandled:
+            return "QUEUE · \(store.totalUnhandledCount)"
+        }
     }
 }
 
@@ -234,19 +369,23 @@ private struct AgentRowTile: View {
                 showActiveRing: agent.isDeepIntegrated && agent.status.isLiveRunning
             )
 
-            VStack(alignment: .leading, spacing: 1.5) {
+            VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(agent.name)
                         .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.95))
+                        .foregroundStyle(IslandPalette.textPrimary)
                         .lineLimit(1)
 
-                    statusDot(for: agent.status)
+                    if agent.status.isWorking {
+                        MiniWorkingPulseView(isAnimating: true)
+                    } else {
+                        statusDot(for: agent.status)
+                    }
                 }
 
                 Text(agent.subtitle)
                     .font(.system(size: 10.5, weight: .regular))
-                    .foregroundStyle(Color.white.opacity(0.70))
+                    .foregroundStyle(IslandPalette.textSecondary)
                     .lineLimit(1)
             }
 
@@ -254,28 +393,22 @@ private struct AgentRowTile: View {
 
             Button(action: onFocus) {
                 Text(agent.quickActionLabel)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.90))
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(IslandPalette.skyAccent)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
             }
-            .buttonStyle(
-                IslandPillButtonStyle(
-                    normalFill: Color.white.opacity(isHovered ? 0.14 : 0.10),
-                    pressedFill: Color.white.opacity(0.22),
-                    borderColor: Color.white.opacity(0.14)
-                )
-            )
+            .buttonStyle(IslandPillButtonStyle(isHighlighted: isHovered))
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .background(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .fill(Color.white.opacity(isHovered ? 0.14 : 0.095))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(rowBorderColor, lineWidth: 0.75)
+            OceanCardSurface(
+                cornerRadius: 13,
+                isHovered: isHovered,
+                showBottomGlow: agent.status.isWorking || isHovered,
+                accentBorder: rowBorderColor
+            )
         )
         .onHover { hovering in
             isHovered = hovering
@@ -284,15 +417,15 @@ private struct AgentRowTile: View {
 
     private var rowBorderColor: Color {
         if agent.status.isWorking {
-            return IslandPalette.geminiBlue.opacity(isHovered ? 0.46 : 0.32)
+            return IslandPalette.skyAccent.opacity(isHovered ? 0.65 : 0.42)
         }
-        return Color.white.opacity(isHovered ? 0.22 : 0.15)
+        return IslandPalette.cardBorder.opacity(isHovered ? 0.72 : 0.48)
     }
 
     @ViewBuilder
     private func statusDot(for status: AgentRunStatus) -> some View {
         let color = IslandPalette.statusDotColor(for: status)
-        let hasHalo = status.isWorking || status == .waitingApproval
+        let hasHalo = status == .waitingApproval || status == .active
 
         ZStack {
             if hasHalo {
@@ -330,7 +463,7 @@ private struct QueuedApprovalRowTile: View {
                     HStack(spacing: 6) {
                         Text("\(request.agentName) · \(request.toolName)")
                             .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(Color.white.opacity(0.94))
+                            .foregroundStyle(IslandPalette.textPrimary)
                             .lineLimit(1)
 
                         Text(request.riskLevel.localizedBadge)
@@ -339,30 +472,40 @@ private struct QueuedApprovalRowTile: View {
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(Capsule().fill(riskStyle.background))
+                            .overlay(Capsule().strokeBorder(riskStyle.border, lineWidth: 0.6))
                     }
 
                     Text("$ \(request.commandPreview)")
                         .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(Color.white.opacity(0.58))
+                        .foregroundStyle(IslandPalette.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
 
                 Spacer(minLength: 4)
 
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(IslandPalette.amber.opacity(0.85))
+                HStack(spacing: 3) {
+                    Text("审批")
+                        .font(.system(size: 10, weight: .semibold))
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                }
+                .foregroundStyle(IslandPalette.amber)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .background(
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .fill(IslandPalette.amber.opacity(isHovered ? 0.12 : 0.075))
+                OceanCardSurface(
+                    cornerRadius: 13,
+                    isHovered: isHovered,
+                    showBottomGlow: false,
+                    accentBorder: IslandPalette.amber.opacity(isHovered ? 0.62 : 0.36)
+                )
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .strokeBorder(IslandPalette.amber.opacity(isHovered ? 0.42 : 0.25), lineWidth: 0.75)
+                    .fill(IslandPalette.amber.opacity(isHovered ? 0.08 : 0.04))
+                    .allowsHitTesting(false)
             )
         }
         .buttonStyle(.plain)
@@ -372,105 +515,210 @@ private struct QueuedApprovalRowTile: View {
     }
 }
 
-private struct ExtensionNoticeRowTile: View {
+private struct UnhandledNoticeRowTile: View {
     let notice: ExtensionNotice
-    let onAction: () -> Void
+    let onSelect: () -> Void
     let onDismiss: () -> Void
+    @State private var isHovered = false
+
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
 
     var body: some View {
         let badgeStyle = IslandPalette.noticeBadgeStyle(for: notice.style, priority: notice.priority)
 
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                CompanyLogoBadgeView(
-                    size: 24,
-                    company: notice.company,
-                    amberAlert: notice.style == .warning || (notice.style == .info && notice.priority == .urgent)
-                )
+        HStack(spacing: 8) {
+            Button(action: onSelect) {
+                HStack(spacing: 8) {
+                    CompanyLogoBadgeView(
+                        size: 26,
+                        company: notice.company,
+                        amberAlert: notice.style == .warning || (notice.style == .info && notice.priority == .urgent)
+                    )
 
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 5) {
-                        Text(notice.badgeText ?? notice.source)
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(badgeStyle.foreground)
-                            .padding(.horizontal, 5.5)
-                            .padding(.vertical, 1.5)
-                            .background(Capsule().fill(badgeStyle.background))
-                            .overlay(Capsule().strokeBorder(badgeStyle.border, lineWidth: 0.6))
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            Text(notice.badgeText ?? notice.source)
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(badgeStyle.foreground)
+                                .padding(.horizontal, 5.5)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(badgeStyle.background))
+                                .overlay(Capsule().strokeBorder(badgeStyle.border, lineWidth: 0.6))
 
-                        Text(notice.title)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(Color.white.opacity(0.94))
+                            Text(notice.title)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(IslandPalette.textPrimary)
+                                .lineLimit(1)
+
+                            Spacer(minLength: 4)
+
+                            Text(Self.timeFormatter.string(from: notice.createdAt))
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(IslandPalette.textTertiary)
+                        }
+
+                        Text(notice.body)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(IslandPalette.textSecondary)
                             .lineLimit(1)
+                            .truncationMode(.tail)
                     }
 
-                    Text(notice.body)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(Color.white.opacity(0.58))
-                        .lineLimit(2)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(IslandPalette.skyAccent.opacity(isHovered ? 0.95 : 0.55))
                 }
-
-                Spacer(minLength: 4)
-
-                Button(action: onDismiss) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(Color.white.opacity(0.55))
-                        .frame(width: 20, height: 20)
-                        .background(Circle().fill(Color.white.opacity(0.08)))
-                }
-                .buttonStyle(.plain)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
 
-            if let label = notice.actionLabel, !label.isEmpty {
-                HStack {
-                    Spacer()
-                    Button(action: onAction) {
-                        Text(label)
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Color.white.opacity(0.92))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                    }
-                    .buttonStyle(IslandPillButtonStyle())
-                }
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(IslandPalette.textSecondary)
+                    .frame(width: 20, height: 20)
+                    .background(Circle().fill(IslandPalette.cobaltPillLeft.opacity(0.85)))
+                    .overlay(Circle().strokeBorder(IslandPalette.cobaltPillBorder.opacity(0.45), lineWidth: 0.6))
             }
+            .buttonStyle(.plain)
+            .help("标记为已处理")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .background(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .fill(rowBackgroundColor)
+            OceanCardSurface(
+                cornerRadius: 13,
+                isHovered: isHovered,
+                showBottomGlow: isHovered,
+                accentBorder: rowBorderColor
+            )
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(rowBorderColor, lineWidth: 0.75)
-        )
-    }
-
-    private var rowBackgroundColor: Color {
-        switch notice.style {
-        case .completion:
-            return IslandPalette.emerald.opacity(0.06)
-        case .error:
-            return IslandPalette.softRed.opacity(0.07)
-        case .warning:
-            return IslandPalette.amber.opacity(0.06)
-        case .info:
-            return Color.white.opacity(0.058)
+        .onHover { hovering in
+            isHovered = hovering
         }
     }
 
     private var rowBorderColor: Color {
         switch notice.style {
-        case .completion:
-            return IslandPalette.emerald.opacity(0.22)
         case .error:
-            return IslandPalette.softRed.opacity(0.24)
+            return IslandPalette.softRed.opacity(isHovered ? 0.60 : 0.38)
         case .warning:
-            return IslandPalette.amber.opacity(0.22)
-        case .info:
-            return Color.white.opacity(0.09)
+            return IslandPalette.amber.opacity(isHovered ? 0.58 : 0.34)
+        case .completion, .info:
+            return IslandPalette.cardBorder.opacity(isHovered ? 0.78 : 0.48)
         }
+    }
+}
+
+private struct UnhandledNoticeDetailView: View {
+    let notice: ExtensionNotice
+    let onBack: () -> Void
+    let onAction: () -> Void
+    let onMarkHandled: () -> Void
+
+    private static let detailDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm:ss"
+        return f
+    }()
+
+    var body: some View {
+        let badgeStyle = IslandPalette.noticeBadgeStyle(for: notice.style, priority: notice.priority)
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Button(action: onBack) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("返回列表")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .foregroundStyle(IslandPalette.skyAccent)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                }
+                .buttonStyle(IslandPillButtonStyle())
+
+                Text(notice.badgeText ?? notice.source)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(badgeStyle.foreground)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(badgeStyle.background))
+                    .overlay(Capsule().strokeBorder(badgeStyle.border, lineWidth: 0.65))
+
+                Spacer()
+
+                Text(Self.detailDateFormatter.string(from: notice.createdAt))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(IslandPalette.textTertiary)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    CompanyLogoBadgeView(
+                        size: 26,
+                        company: notice.company,
+                        amberAlert: notice.style == .warning || (notice.style == .info && notice.priority == .urgent)
+                    )
+
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text(notice.title)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(IslandPalette.textPrimary)
+                            .lineLimit(2)
+
+                        Text("来源：\(notice.source)")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(IslandPalette.cyanMuted)
+                    }
+                }
+
+                ScrollView {
+                    Text(notice.body)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(IslandPalette.textSecondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .scrollIndicators(.hidden)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(
+                OceanCardSurface(cornerRadius: 12, isHovered: true, showBottomGlow: true)
+            )
+
+            HStack(spacing: 8) {
+                Spacer()
+
+                if let actionLabel = notice.actionLabel, !actionLabel.isEmpty {
+                    Button(action: onAction) {
+                        Text(actionLabel)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(IslandPalette.textPrimary)
+                            .padding(.horizontal, 13)
+                            .frame(height: 28)
+                    }
+                    .buttonStyle(IslandPrimaryGlowButtonStyle(cornerRadius: 10))
+                }
+
+                Button(action: onMarkHandled) {
+                    Text("标记已处理")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(IslandPalette.skyAccent)
+                        .padding(.horizontal, 12)
+                        .frame(height: 28)
+                }
+                .buttonStyle(IslandPillButtonStyle())
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 }

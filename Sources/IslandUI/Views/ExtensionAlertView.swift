@@ -52,20 +52,20 @@ struct ExtensionAlertView: View {
                         }
                     }
 
-                    Text(notice.title)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.96))
-                        .lineLimit(1)
+                        Text(notice.title)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(IslandPalette.textPrimary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 4)
                 }
 
-                Spacer(minLength: 4)
-            }
-
-            Text(notice.body)
-                .font(.system(size: 11.5))
-                .foregroundStyle(Color.white.opacity(0.72))
-                .lineLimit(2)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                Text(notice.body)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(IslandPalette.textSecondary)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
             Spacer(minLength: 0)
 
@@ -79,19 +79,11 @@ struct ExtensionAlertView: View {
                     } label: {
                         Text(actionLabel)
                             .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(Color.white)
+                            .foregroundStyle(IslandPalette.textPrimary)
                             .padding(.horizontal, 14)
                             .frame(height: 30)
-                            .background(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(primaryButtonGradient)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(primaryButtonBorder, lineWidth: 0.75)
-                            )
                     }
-                    .buttonStyle(IslandPressButtonStyle(cornerRadius: 10))
+                    .buttonStyle(IslandPrimaryGlowButtonStyle(cornerRadius: 10))
                 }
 
                 Button {
@@ -100,19 +92,11 @@ struct ExtensionAlertView: View {
                 } label: {
                     Text("知道了")
                         .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.90))
+                        .foregroundStyle(IslandPalette.skyAccent)
                         .padding(.horizontal, 14)
                         .frame(height: 30)
-                        .background(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(Color.white.opacity(0.11))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
-                        )
                 }
-                .buttonStyle(IslandPressButtonStyle(cornerRadius: 10))
+                .buttonStyle(IslandPillButtonStyle())
             }
         }
         .padding(.horizontal, 16)
@@ -135,36 +119,11 @@ struct ExtensionAlertView: View {
     private var statusBadgeOverlay: (symbol: String, color: Color)? {
         switch notice.style {
         case .completion:
-            return (symbol: "checkmark.circle.fill", color: IslandPalette.emerald)
+            return (symbol: "checkmark.circle.fill", color: IslandPalette.skyAccent)
         case .error:
             return (symbol: "exclamationmark.circle.fill", color: IslandPalette.coralRed)
         case .warning, .info:
             return nil
         }
-    }
-
-    private var primaryButtonGradient: LinearGradient {
-        if notice.style == .completion {
-            return LinearGradient(
-                colors: [
-                    Color(red: 0.06, green: 0.54, blue: 0.39),
-                    Color(red: 0.04, green: 0.44, blue: 0.31)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        }
-        return LinearGradient(
-            colors: [IslandPalette.systemBlue, IslandPalette.systemBlueDeep],
-            startPoint: .top,
-            endPoint: .bottom
-        )
-    }
-
-    private var primaryButtonBorder: Color {
-        if notice.style == .completion {
-            return IslandPalette.emerald.opacity(0.38)
-        }
-        return Color.white.opacity(0.12)
     }
 }

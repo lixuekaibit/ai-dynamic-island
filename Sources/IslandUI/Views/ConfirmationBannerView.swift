@@ -6,7 +6,7 @@ struct ConfirmationBannerView: View {
     @State private var appeared = false
 
     var body: some View {
-        let tint = banner.isApproved ? IslandPalette.emerald : IslandPalette.softRed
+        let tint = banner.isApproved ? IslandPalette.skyAccent : IslandPalette.softRed
 
         VStack(spacing: 10) {
             ZStack {
@@ -14,22 +14,30 @@ struct ConfirmationBannerView: View {
                     .fill(tint.opacity(0.18))
                     .frame(width: 44, height: 44)
                 Circle()
-                    .strokeBorder(tint.opacity(0.50), lineWidth: 1.0)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [tint.opacity(0.85), IslandPalette.primaryBtnMid.opacity(0.55)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1.5
+                    )
                     .frame(width: 44, height: 44)
+                    .shadow(color: tint.opacity(0.42), radius: 7)
                 Image(systemName: banner.isApproved ? "checkmark" : "xmark")
                     .font(.system(size: 18, weight: .bold))
-                    .foregroundStyle(tint)
+                    .foregroundStyle(IslandPalette.textPrimary)
             }
             .scaleEffect(appeared ? 1.0 : 0.72)
 
             VStack(spacing: 3) {
                 Text(banner.title)
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.96))
+                    .foregroundStyle(IslandPalette.textPrimary)
 
                 Text(banner.subtitle)
                     .font(.system(size: 11.5, weight: .regular))
-                    .foregroundStyle(Color.white.opacity(0.60))
+                    .foregroundStyle(IslandPalette.textSecondary)
                     .lineLimit(2)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 24)

@@ -269,7 +269,7 @@ public final class AppCoordinator: NSObject {
         menu.addItem(demoWorkingItem)
 
         let demoNoticeItem = NSMenuItem(
-            title: "演示：推送扩展提醒卡片",
+            title: "演示：推送 5 秒未处理提醒",
             action: #selector(handleTriggerDemoNotice),
             keyEquivalent: "n"
         )
@@ -373,8 +373,8 @@ public final class AppCoordinator: NSObject {
             id: "demo-notice-\(UUID().uuidString.prefix(8))",
             source: "Build Watch",
             title: "swift test 全部通过",
-            body: "44 项单元测试已通过，无编译警告。预留扩展提醒槽位可接入任意工具通知。",
-            badgeText: "扩展提醒",
+            body: "所有单元测试已通过，无编译警告。若 5 秒内未操作，将自动进入未处理列表供点击查看详情。",
+            badgeText: "提醒通知",
             company: .google,
             priority: .high,
             autoExpand: true,
