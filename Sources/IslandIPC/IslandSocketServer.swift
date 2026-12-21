@@ -9,6 +9,7 @@ public final class IslandSocketServer: @unchecked Sendable {
         public var onApprovalRequest: (@Sendable (ApprovalRequest) async -> ApprovalResponse?)?
         public var onApprovalDisconnected: (@Sendable ([String]) async -> Void)?
         public var onExtensionNotice: (@Sendable (ExtensionNotice) async -> Void)?
+        public var onToolActivity: (@Sendable (ToolActivityEvent) async -> Void)?
         public var onClientActivity: (@Sendable (Bool) async -> Void)?
 
         public init(
@@ -17,6 +18,7 @@ public final class IslandSocketServer: @unchecked Sendable {
             onApprovalRequest: (@Sendable (ApprovalRequest) async -> ApprovalResponse?)? = nil,
             onApprovalDisconnected: (@Sendable ([String]) async -> Void)? = nil,
             onExtensionNotice: (@Sendable (ExtensionNotice) async -> Void)? = nil,
+            onToolActivity: (@Sendable (ToolActivityEvent) async -> Void)? = nil,
             onClientActivity: (@Sendable (Bool) async -> Void)? = nil
         ) {
             self.onAgentUpsert = onAgentUpsert
@@ -24,6 +26,7 @@ public final class IslandSocketServer: @unchecked Sendable {
             self.onApprovalRequest = onApprovalRequest
             self.onApprovalDisconnected = onApprovalDisconnected
             self.onExtensionNotice = onExtensionNotice
+            self.onToolActivity = onToolActivity
             self.onClientActivity = onClientActivity
         }
     }
@@ -391,6 +394,9 @@ public final class IslandSocketServer: @unchecked Sendable {
 
         case .extensionNotice(let notice):
             await handlers.onExtensionNotice?(notice)
+
+        case .toolActivity(let event):
+            await handlers.onToolActivity?(event)
 
         case .approvalRequest(let request):
             guard let handler = handlers.onApprovalRequest else {

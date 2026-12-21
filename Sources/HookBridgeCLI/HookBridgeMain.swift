@@ -28,6 +28,8 @@ struct HookBridgeMain {
             runDemoComplete(arguments: rest)
         case "demo-working":
             runDemoWorking(arguments: rest)
+        case "demo-stall":
+            runDemoStall(arguments: rest)
         default:
             writeStderr("Unknown command: \(command)\n\n\(usageText)")
             exit(2)
@@ -40,13 +42,14 @@ struct HookBridgeMain {
 
         Commands:
           agy-hook       [--event <SessionStart|PreInvocation|PreToolUse|PostToolUse|PostInvocation|Stop>]
-                         [--socket <path>] [--timeout <seconds>] [--always-ask]
+                         [--socket <path>] [--timeout <seconds>] [--mode <smart|notify-only|strict>] [--always-ask]
           ping           [--socket <path>]
           demo-approval  [--command "..."] [--tool run_command] [--workspace "..."]
                          [--agent "..."] [--id "..."] [--socket <path>] [--timeout <seconds>]
           demo-notice    [--title "..."] [--body "..."] [--auto-expand] [--socket <path>]
           demo-complete  [--workspace "..."] [--task "..."] [--error] [--socket <path>]
           demo-working   [--workspace "..."] [--duration <seconds>] [--socket <path>]
+          demo-stall     [--tool read_file] [--command "..."] [--workspace "..."] [--duration <seconds>] [--socket <path>]
           --help         Show this help message
         
         """
@@ -57,7 +60,7 @@ struct HookBridgeMain {
         do {
             parsed = try parseFlags(
                 arguments,
-                valueFlags: ["--event", "--socket", "--timeout"],
+                valueFlags: ["--event", "--socket", "--timeout", "--mode"],
                 boolFlags: ["--always-ask"]
             )
         } catch {
@@ -102,11 +105,33 @@ struct HookBridgeMain {
             return
         }
 
+        let mode: ApprovalManagementMode
+        if parsed.flags.contains("--always-ask") {
+            mode = .strict
+        } else if let rawMode = parsed.values["--mode"] {
+            mode = ApprovalManagementMode(rawValue: rawMode.lowercased()) ?? .notifyOnly
+        } else {
+            mode = .notifyOnly
+        }
+
+        let ancestorAgyPID = resolveAncestorAgyPID()
         let client = IslandSocketClient(socketPath: socketPath)
-        let agent = AgyHookTranslator.makeAgentInstance(from: input, event: event)
+        var agent = AgyHookTranslator.makeAgentInstance(
+            from: input,
+            event: event,
+            agentPID: ancestorAgyPID
+        )
 
         if event != .PreToolUse {
             do {
+                if event == .PostToolUse,
+                   let finishedEvent = AgyHookTranslator.makeToolActivityEvent(
+                       from: input,
+                       phase: .finished,
+                       agentPID: ancestorAgyPID
+                   ) {
+                    try client.sendOneWay(.toolActivity(finishedEvent), connectTimeout: 0.5)
+                }
                 try client.sendOneWay(.agentUpsert(agent), connectTimeout: 0.5)
                 if event == .Stop, let notice = AgyHookTranslator.makeCompletionNotice(from: input) {
                     try client.sendOneWay(.extensionNotice(notice), connectTimeout: 0.5)
@@ -118,10 +143,27 @@ struct HookBridgeMain {
             return
         }
 
-        let forceAsk = parsed.flags.contains("--always-ask")
-        if !forceAsk && !AgyHookTranslator.requiresInteractiveApproval(input: input) {
+        let nativeSettings = AgyPermissionSettings.loadMerged(
+            workspacePaths: input.workspacePaths ?? [],
+            cwd: input.cwd
+        )
+        let decision = AgyHookTranslator.evaluatePreToolUse(
+            input: input,
+            mode: mode,
+            nativeSettings: nativeSettings
+        )
+
+        guard case .requireApproval(let riskLevel, let evalReason) = decision else {
+            agent.status = .running
             do {
                 try client.sendOneWay(.agentUpsert(agent), connectTimeout: 0.5)
+                if let startedEvent = AgyHookTranslator.makeToolActivityEvent(
+                    from: input,
+                    phase: .started,
+                    agentPID: ancestorAgyPID
+                ) {
+                    try client.sendOneWay(.toolActivity(startedEvent), connectTimeout: 0.5)
+                }
             } catch {
                 writeStderr("[aidi-hook-bridge] Island IPC unavailable (PreToolUse): \(error.localizedDescription)\n")
             }
@@ -131,6 +173,8 @@ struct HookBridgeMain {
 
         guard let request = AgyHookTranslator.makeApprovalRequest(
             from: input,
+            riskLevel: riskLevel,
+            reason: evalReason,
             timeoutSeconds: timeout
         ) else {
             writeStderr("[aidi-hook-bridge] Missing toolCall.name in PreToolUse payload; passing through.\n")
@@ -149,10 +193,26 @@ struct HookBridgeMain {
             resumedAgent.lastUpdated = Date()
             try? client.sendOneWay(.agentUpsert(resumedAgent), connectTimeout: 0.5)
 
+            if response.decision != .deny,
+               let startedEvent = AgyHookTranslator.makeToolActivityEvent(
+                   from: input,
+                   phase: .started,
+                   agentPID: ancestorAgyPID
+               ) {
+                try? client.sendOneWay(.toolActivity(startedEvent), connectTimeout: 0.5)
+            }
+
             let output = try AgyHookTranslator.encodePreToolUseOutput(for: response)
             writeStdout(output)
         } catch {
             writeStderr("[aidi-hook-bridge] PreToolUse fail-open: \(error.localizedDescription)\n")
+            if let startedEvent = AgyHookTranslator.makeToolActivityEvent(
+                from: input,
+                phase: .started,
+                agentPID: ancestorAgyPID
+            ) {
+                try? client.sendOneWay(.toolActivity(startedEvent), connectTimeout: 0.5)
+            }
             writeStdout(AgyHookTranslator.encodePassThroughOutput())
         }
     }
@@ -414,6 +474,72 @@ struct HookBridgeMain {
         }
     }
 
+    private static func runDemoStall(arguments: [String]) {
+        let parsed: ParsedFlags
+        do {
+            parsed = try parseFlags(
+                arguments,
+                valueFlags: ["--tool", "--command", "--workspace", "--duration", "--socket"],
+                boolFlags: []
+            )
+        } catch {
+            writeStderr("[aidi-hook-bridge] \(error.localizedDescription)\n")
+            exit(2)
+        }
+
+        let socketPath = parsed.values["--socket"] ?? IslandPaths.defaultSocketPath
+        let toolName = parsed.values["--tool"] ?? "read_file"
+        let preview = parsed.values["--command"] ?? "~/.gemini/config/hooks.json"
+        let workspace = parsed.values["--workspace"] ?? FileManager.default.currentDirectoryPath
+        let duration: TimeInterval
+        if let rawDuration = parsed.values["--duration"],
+           let parsedDuration = TimeInterval(rawDuration),
+           parsedDuration.isFinite,
+           parsedDuration >= 0 {
+            duration = parsedDuration
+        } else {
+            duration = 6
+        }
+
+        let toolCallID = "demo-stall-\(UUID().uuidString.prefix(8))"
+        let startedEvent = ToolActivityEvent(
+            toolCallID: toolCallID,
+            agentID: "agy:demo",
+            agentName: "agy CLI",
+            company: .google,
+            conversationID: "demo",
+            toolName: toolName,
+            preview: preview,
+            workingDirectory: workspace,
+            phase: .started,
+            isCommandTool: ApprovalRiskClassifier.isCommandTool(toolName),
+            timestamp: Date()
+        )
+
+        let client = IslandSocketClient(socketPath: socketPath)
+        do {
+            try client.sendOneWay(.toolActivity(startedEvent), connectTimeout: 1.0)
+            writeStdout(Data("started stall demo \(toolCallID)\n".utf8))
+        } catch {
+            writeStderr("[aidi-hook-bridge] demo-stall failed: \(error.localizedDescription)\n")
+            exit(1)
+        }
+
+        guard duration > 0 else { return }
+        Thread.sleep(forTimeInterval: duration)
+
+        var finishedEvent = startedEvent
+        finishedEvent.phase = .finished
+        finishedEvent.timestamp = Date()
+        do {
+            try client.sendOneWay(.toolActivity(finishedEvent), connectTimeout: 1.0)
+            writeStdout(Data("finished stall demo \(toolCallID)\n".utf8))
+        } catch {
+            writeStderr("[aidi-hook-bridge] demo-stall finish failed: \(error.localizedDescription)\n")
+            exit(1)
+        }
+    }
+
     private struct ParsedFlags {
         var values: [String: String] = [:]
         var flags: Set<String> = []
@@ -462,6 +588,39 @@ struct HookBridgeMain {
             throw FlagError(message: "Unknown option: \(arg)")
         }
         return result
+    }
+
+    private static func resolveAncestorAgyPID() -> Int32? {
+        var currentPID = Darwin.getppid()
+        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+
+        for _ in 0..<5 {
+            guard currentPID > 1 else { break }
+            let pathLen = pathBuffer.withUnsafeMutableBytes { rawBuffer -> Int32 in
+                guard let base = rawBuffer.baseAddress else { return 0 }
+                return Darwin.proc_pidpath(currentPID, base, UInt32(rawBuffer.count))
+            }
+            if pathLen > 0 {
+                let bytes = pathBuffer.prefix(Int(pathLen)).map { UInt8(bitPattern: $0) }
+                let path = String(decoding: bytes, as: UTF8.self)
+                let exeName = (path as NSString).lastPathComponent.lowercased()
+                if exeName == "agy" {
+                    return currentPID
+                }
+            }
+
+            var bsdInfo = proc_bsdinfo()
+            let size = MemoryLayout<proc_bsdinfo>.size
+            guard Darwin.proc_pidinfo(currentPID, PROC_PIDTBSDINFO, 0, &bsdInfo, Int32(size)) == size else {
+                break
+            }
+            let parent = Int32(bsdInfo.pbi_ppid)
+            if parent <= 1 || parent == currentPID {
+                break
+            }
+            currentPID = parent
+        }
+        return nil
     }
 
     private static func writeStdout(_ data: Data) {

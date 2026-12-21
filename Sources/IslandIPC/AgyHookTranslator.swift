@@ -138,7 +138,54 @@ public enum AgyHookTranslator {
         let permissionOverrides: [String]?
     }
 
-    private static let previewKeys = ["CommandLine", "command", "Path", "path", "TargetFile"]
+    private static let previewKeys = [
+        "CommandLine",
+        "command",
+        "Path",
+        "path",
+        "TargetFile",
+        "file_path",
+        "AbsolutePath",
+        "DirectoryPath",
+        "SearchPath",
+        "Url",
+        "url",
+        "URL",
+        "uri"
+    ]
+
+    private static let pathKeys = [
+        "Path",
+        "path",
+        "TargetFile",
+        "file_path",
+        "AbsolutePath",
+        "DirectoryPath",
+        "SearchPath",
+        "TargetPath"
+    ]
+
+    private static let urlKeys = [
+        "Url",
+        "url",
+        "URL",
+        "uri",
+        "URI",
+        "TargetURL"
+    ]
+
+    private static let mcpServerKeys = [
+        "ServerName",
+        "serverName",
+        "server_name",
+        "server"
+    ]
+
+    private static let mcpToolKeys = [
+        "ToolName",
+        "toolName",
+        "tool_name"
+    ]
 
     public static func decodeInput(from data: Data) throws -> AgyHookInput {
         try JSONDecoder().decode(AgyHookInput.self, from: data)
@@ -157,6 +204,12 @@ public enum AgyHookTranslator {
                     }
                 }
             }
+            if let server = firstStringValue(in: args, keys: mcpServerKeys) {
+                if let mcpTool = firstStringValue(in: args, keys: mcpToolKeys) {
+                    return "\(server)/\(mcpTool)"
+                }
+                return server
+            }
             if !args.isEmpty {
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.sortedKeys]
@@ -170,24 +223,99 @@ public enum AgyHookTranslator {
         return toolCall.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
-    public static func requiresInteractiveApproval(input: AgyHookInput) -> Bool {
-        guard let toolCall = input.toolCall else {
-            return false
+    public static func makeToolCallContext(from input: AgyHookInput) -> ToolCallContext? {
+        guard let toolCall = input.toolCall,
+              let toolName = nonEmpty(toolCall.name) else {
+            return nil
         }
-        if toolCall.args?["BypassSandbox"] == .bool(true) {
+
+        let args = toolCall.args ?? [:]
+        let preview = extractCommandPreview(toolCall: toolCall)
+        let targetPath = firstStringValue(in: args, keys: pathKeys)
+        let targetURL = firstStringValue(in: args, keys: urlKeys)
+        let mcpServer = firstStringValue(in: args, keys: mcpServerKeys)
+        let mcpTool = firstStringValue(in: args, keys: mcpToolKeys)
+        let bypassSandbox = (args["BypassSandbox"] == .bool(true))
+
+        return ToolCallContext(
+            toolName: toolName,
+            commandPreview: preview,
+            targetPath: targetPath,
+            targetURL: targetURL,
+            mcpServer: mcpServer,
+            mcpTool: mcpTool,
+            bypassSandbox: bypassSandbox,
+            workspacePaths: input.workspacePaths ?? [],
+            cwd: input.cwd,
+            artifactDirectoryPath: input.artifactDirectoryPath
+        )
+    }
+
+    public static func evaluatePreToolUse(
+        input: AgyHookInput,
+        mode: ApprovalManagementMode = .smartManaged,
+        nativeSettings: AgyPermissionSettings = AgyPermissionSettings()
+    ) -> ToolPreCheckDecision {
+        guard let context = makeToolCallContext(from: input) else {
+            return .passThrough
+        }
+        return ToolApprovalEvaluator.evaluate(
+            context,
+            mode: mode,
+            nativeSettings: nativeSettings
+        )
+    }
+
+    public static func requiresInteractiveApproval(
+        input: AgyHookInput,
+        mode: ApprovalManagementMode = .smartManaged,
+        nativeSettings: AgyPermissionSettings = AgyPermissionSettings()
+    ) -> Bool {
+        switch evaluatePreToolUse(input: input, mode: mode, nativeSettings: nativeSettings) {
+        case .passThrough:
+            return false
+        case .requireApproval:
             return true
         }
-        guard let toolName = nonEmpty(toolCall.name) else {
-            return false
+    }
+
+    public static func makeToolActivityEvent(
+        from input: AgyHookInput,
+        phase: ToolActivityEvent.Phase,
+        agentPID: Int32? = nil,
+        now: Date = Date()
+    ) -> ToolActivityEvent? {
+        guard let toolCall = input.toolCall,
+              let toolName = nonEmpty(toolCall.name) else {
+            return nil
         }
-        let preview = extractCommandPreview(toolCall: toolCall)
-        let risk = ApprovalRiskClassifier.classify(toolName: toolName, commandPreview: preview)
-        return risk == .externalPush || risk == .destructive
+        let conversationID = nonEmpty(input.conversationId) ?? "default"
+        let fallbackID = "step:\(conversationID):\(input.stepIdx ?? 0):\(toolName.lowercased())"
+        let toolCallID = nonEmpty(toolCall.id) ?? fallbackID
+        let extractedPreview = extractCommandPreview(toolCall: toolCall)
+        let preview = extractedPreview.isEmpty ? toolName : truncate(extractedPreview, limit: 140)
+        let workingDirectory = nonEmpty(input.cwd) ?? firstNonEmpty(input.workspacePaths)
+
+        return ToolActivityEvent(
+            toolCallID: toolCallID,
+            agentID: "agy:\(conversationID)",
+            agentName: "agy CLI",
+            company: .google,
+            conversationID: conversationID,
+            toolName: toolName,
+            preview: preview,
+            workingDirectory: workingDirectory,
+            agentPID: agentPID,
+            phase: phase,
+            isCommandTool: ApprovalRiskClassifier.isCommandTool(toolName),
+            timestamp: now
+        )
     }
 
     public static func makeAgentInstance(
         from input: AgyHookInput,
         event: AgyHookEvent,
+        agentPID: Int32? = nil,
         now: Date = Date()
     ) -> AgentInstance {
         let conversationID = nonEmpty(input.conversationId) ?? "default"
@@ -218,6 +346,7 @@ public enum AgyHookTranslator {
             status: status,
             subtitle: subtitle,
             workspacePath: workspacePath,
+            processIdentifier: agentPID,
             lastUpdated: now,
             isDeepIntegrated: true,
             quickActionLabel: "聚焦终端"
@@ -226,6 +355,8 @@ public enum AgyHookTranslator {
 
     public static func makeApprovalRequest(
         from input: AgyHookInput,
+        riskLevel: ApprovalRiskLevel? = nil,
+        reason: String? = nil,
         timeoutSeconds: Int = 115,
         now: Date = Date()
     ) -> ApprovalRequest? {
@@ -238,7 +369,23 @@ public enum AgyHookTranslator {
         let commandPreview = extractedPreview.isEmpty ? toolName : extractedPreview
         let requestID = nonEmpty(toolCall.id) ?? UUID().uuidString
         let workingDirectory = nonEmpty(input.cwd) ?? firstNonEmpty(input.workspacePaths)
-        let reason = nonEmpty(input.lastUserInput).map { truncate($0, limit: 160) }
+        let resolvedReason = nonEmpty(reason) ?? nonEmpty(input.lastUserInput).map { truncate($0, limit: 160) }
+
+        let resolvedRisk: ApprovalRiskLevel?
+        if let riskLevel {
+            resolvedRisk = riskLevel
+        } else if let context = makeToolCallContext(from: input) {
+            resolvedRisk = ApprovalRiskClassifier.classify(
+                toolName: context.toolName,
+                commandPreview: context.commandPreview,
+                targetPath: context.targetPath,
+                workspacePaths: context.workspacePaths,
+                cwd: context.cwd,
+                bypassSandbox: context.bypassSandbox
+            )
+        } else {
+            resolvedRisk = nil
+        }
 
         return ApprovalRequest(
             id: requestID,
@@ -249,8 +396,8 @@ public enum AgyHookTranslator {
             toolName: toolName,
             commandPreview: commandPreview,
             workingDirectory: workingDirectory,
-            reason: reason,
-            riskLevel: nil,
+            reason: resolvedReason,
+            riskLevel: resolvedRisk,
             createdAt: now,
             timeoutSeconds: timeoutSeconds
         )
@@ -319,10 +466,13 @@ public enum AgyHookTranslator {
                 permissionOverrides: nil
             )
         case .allowOnce:
+            let overrides = response.permissionOverrides
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
             output = PreToolUseOutput(
                 decision: "allow",
                 reason: nil,
-                permissionOverrides: nil
+                permissionOverrides: overrides.isEmpty ? nil : overrides
             )
         case .allowSimilar:
             let overrides = response.permissionOverrides
@@ -398,6 +548,15 @@ public enum AgyHookTranslator {
 
     private static func isStopError(_ input: AgyHookInput) -> Bool {
         normalizedTerminationReason(input) == "ERROR" || nonEmpty(input.error) != nil
+    }
+
+    private static func firstStringValue(in args: [String: JSONValue], keys: [String]) -> String? {
+        for key in keys {
+            if let value = nonEmpty(args[key]?.stringValue) {
+                return value
+            }
+        }
+        return nil
     }
 
     private static func nonEmpty(_ raw: String?) -> String? {

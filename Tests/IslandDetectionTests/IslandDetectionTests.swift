@@ -546,11 +546,13 @@ final class IslandDetectionTests: XCTestCase {
 
         let preToolUse = try XCTUnwrap(entry["PreToolUse"] as? [[String: Any]])
         XCTAssertEqual(preToolUse.count, 1)
-        XCTAssertEqual(preToolUse[0]["matcher"] as? String, "run_command")
+        XCTAssertEqual(preToolUse[0]["matcher"] as? String, "*")
         let preHooks = try XCTUnwrap(preToolUse[0]["hooks"] as? [[String: Any]])
         XCTAssertEqual(preHooks[0]["type"] as? String, "command")
-        XCTAssertEqual(preHooks[0]["command"] as? String, "\(expectedQuoted) agy-hook --event PreToolUse --timeout 115")
+        XCTAssertEqual(preHooks[0]["command"] as? String, "\(expectedQuoted) agy-hook --event PreToolUse --timeout 115 --mode notify-only")
         XCTAssertEqual(preHooks[0]["timeout"] as? Int, 120)
+        XCTAssertTrue(manager.hasUniversalPreToolUseMatcher())
+        XCTAssertEqual(manager.currentApprovalMode(), .notifyOnly)
 
         let postToolUse = try XCTUnwrap(entry["PostToolUse"] as? [[String: Any]])
         XCTAssertEqual(postToolUse.count, 1)
@@ -788,15 +790,18 @@ final class IslandDetectionTests: XCTestCase {
 
         XCTAssertNil(manager.currentApprovalTimeoutSeconds())
 
-        _ = try manager.install(hookBridgePath: bridgePath, approvalTimeoutSeconds: 300)
+        _ = try manager.install(hookBridgePath: bridgePath, approvalTimeoutSeconds: 300, approvalMode: .strict)
         XCTAssertEqual(manager.currentApprovalTimeoutSeconds(), 300)
+        XCTAssertEqual(manager.currentApprovalMode(), .strict)
+        XCTAssertTrue(manager.hasUniversalPreToolUseMatcher())
 
         let data = try Data(contentsOf: configURL)
         let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         let entry = try XCTUnwrap(root["ai-dynamic-island"] as? [String: Any])
         let preToolUse = try XCTUnwrap(entry["PreToolUse"] as? [[String: Any]])
+        XCTAssertEqual(preToolUse[0]["matcher"] as? String, "*")
         let preHooks = try XCTUnwrap(preToolUse[0]["hooks"] as? [[String: Any]])
-        XCTAssertEqual(preHooks[0]["command"] as? String, "'\(bridgePath)' agy-hook --event PreToolUse --timeout 300")
+        XCTAssertEqual(preHooks[0]["command"] as? String, "'\(bridgePath)' agy-hook --event PreToolUse --timeout 300 --mode strict")
         XCTAssertEqual(preHooks[0]["timeout"] as? Int, 305)
 
         let clampedLowJSON = try manager.previewMergedJSON(hookBridgePath: bridgePath, approvalTimeoutSeconds: 10)
@@ -804,18 +809,18 @@ final class IslandDetectionTests: XCTestCase {
         let lowEntry = try XCTUnwrap(clampedLowRoot["ai-dynamic-island"] as? [String: Any])
         let lowPre = try XCTUnwrap(lowEntry["PreToolUse"] as? [[String: Any]])
         let lowHooks = try XCTUnwrap(lowPre[0]["hooks"] as? [[String: Any]])
-        XCTAssertEqual(lowHooks[0]["command"] as? String, "'\(bridgePath)' agy-hook --event PreToolUse --timeout 30")
+        XCTAssertEqual(lowHooks[0]["command"] as? String, "'\(bridgePath)' agy-hook --event PreToolUse --timeout 30 --mode notify-only")
         XCTAssertEqual(lowHooks[0]["timeout"] as? Int, 35)
 
-        let clampedHighJSON = try manager.previewMergedJSON(hookBridgePath: bridgePath, approvalTimeoutSeconds: 5000)
+        let clampedHighJSON = try manager.previewMergedJSON(hookBridgePath: bridgePath, approvalTimeoutSeconds: 5000, approvalMode: .notifyOnly)
         let clampedHighRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(clampedHighJSON.utf8)) as? [String: Any])
         let highEntry = try XCTUnwrap(clampedHighRoot["ai-dynamic-island"] as? [String: Any])
         let highPre = try XCTUnwrap(highEntry["PreToolUse"] as? [[String: Any]])
         let highHooks = try XCTUnwrap(highPre[0]["hooks"] as? [[String: Any]])
-        XCTAssertEqual(highHooks[0]["command"] as? String, "'\(bridgePath)' agy-hook --event PreToolUse --timeout 1800")
+        XCTAssertEqual(highHooks[0]["command"] as? String, "'\(bridgePath)' agy-hook --event PreToolUse --timeout 1800 --mode notify-only")
         XCTAssertEqual(highHooks[0]["timeout"] as? Int, 1805)
 
-        // Fallback to hook timeout - 5 when --timeout flag is absent
+        // Legacy run_command matcher is detected as non-universal
         let fallbackJSON = """
         {
           "ai-dynamic-island": {
@@ -833,6 +838,8 @@ final class IslandDetectionTests: XCTestCase {
         """
         try fallbackJSON.write(to: configURL, atomically: true, encoding: .utf8)
         XCTAssertEqual(manager.currentApprovalTimeoutSeconds(), 240)
+        XCTAssertFalse(manager.hasUniversalPreToolUseMatcher())
+        XCTAssertNil(manager.currentApprovalMode())
 
         // Disabled entry counts as not installed
         let disabledJSON = """
@@ -852,5 +859,96 @@ final class IslandDetectionTests: XCTestCase {
         """
         try disabledJSON.write(to: configURL, atomically: true, encoding: .utf8)
         XCTAssertNil(manager.currentApprovalTimeoutSeconds())
+    }
+
+    func testHasActiveChildProcessIgnoresHookBridgeAndDetectsRealChild() {
+        let query = StubProcessQuery(
+            cliProcesses: [
+                ObservedProcess(
+                    pid: 500,
+                    parentPID: 100,
+                    executableName: "agy",
+                    executablePath: "/usr/local/bin/agy"
+                ),
+                ObservedProcess(
+                    pid: 501,
+                    parentPID: 500,
+                    executableName: "aidi-hook-bridge",
+                    executablePath: "/Applications/AIDynamicIsland.app/Contents/MacOS/aidi-hook-bridge"
+                )
+            ]
+        )
+        let detector = RunningAIDetector(query: query)
+        XCTAssertFalse(detector.hasActiveChildProcess(forParentPIDs: [500]))
+
+        query.update(
+            cliProcesses: [
+                ObservedProcess(
+                    pid: 500,
+                    parentPID: 100,
+                    executableName: "agy",
+                    executablePath: "/usr/local/bin/agy"
+                ),
+                ObservedProcess(
+                    pid: 502,
+                    parentPID: 500,
+                    executableName: "swift",
+                    executablePath: "/usr/bin/swift"
+                )
+            ]
+        )
+        XCTAssertTrue(detector.hasActiveChildProcess(forParentPIDs: [500]))
+        XCTAssertFalse(detector.hasActiveChildProcess(forParentPIDs: [999]))
+    }
+
+    func testHasNewChildProcessIgnoresPersistentMCPBaselineAndDetectsNewCommandChild() {
+        let query = StubProcessQuery(
+            cliProcesses: [
+                ObservedProcess(
+                    pid: 61054,
+                    parentPID: 46261,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy"
+                ),
+                ObservedProcess(
+                    pid: 61057,
+                    parentPID: 61054,
+                    executableName: "node",
+                    executablePath: "/opt/homebrew/bin/node",
+                    arguments: ["npm", "exec", "@modelcontextprotocol/server-gdrive"]
+                )
+            ]
+        )
+        let detector = RunningAIDetector(query: query)
+        let baseline = detector.activeChildPIDs(forParentPIDs: [61054])
+        XCTAssertEqual(baseline, [61057])
+
+        // Only persistent MCP server child running -> NOT a new command child!
+        XCTAssertFalse(detector.hasNewChildProcess(forParentPIDs: [61054], excludingBaselinePIDs: baseline))
+
+        // New zsh command child spawns after approval -> detected immediately!
+        query.update(
+            cliProcesses: [
+                ObservedProcess(
+                    pid: 61054,
+                    parentPID: 46261,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy"
+                ),
+                ObservedProcess(
+                    pid: 61057,
+                    parentPID: 61054,
+                    executableName: "node",
+                    executablePath: "/opt/homebrew/bin/node"
+                ),
+                ObservedProcess(
+                    pid: 99245,
+                    parentPID: 61054,
+                    executableName: "zsh",
+                    executablePath: "/bin/zsh"
+                )
+            ]
+        )
+        XCTAssertTrue(detector.hasNewChildProcess(forParentPIDs: [61054], excludingBaselinePIDs: baseline))
     }
 }

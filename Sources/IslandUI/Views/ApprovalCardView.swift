@@ -167,9 +167,13 @@ struct ApprovalCardView: View {
     }
 
     private var commandPreviewBox: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let formattedPreview = ApprovalRiskClassifier.isCommandTool(request.toolName)
+            ? "$ \(request.commandPreview)"
+            : request.commandPreview
+
+        return VStack(alignment: .leading, spacing: 6) {
             ScrollView([.horizontal, .vertical]) {
-                Text("$ \(request.commandPreview)")
+                Text(formattedPreview)
                     .font(.system(size: 12, weight: .semibold, design: .monospaced))
                     .foregroundStyle(Color(red: 0.945, green: 0.953, blue: 0.976))
                     .textSelection(.enabled)

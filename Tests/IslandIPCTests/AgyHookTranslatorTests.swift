@@ -141,8 +141,23 @@ final class AgyHookTranslatorTests: XCTestCase {
             )
         )
         let allowOnceObject = try XCTUnwrap(JSONSerialization.jsonObject(with: allowOnceData) as? [String: Any])
-        XCTAssertEqual(Set(allowOnceObject.keys), Set(["decision"]))
+        XCTAssertEqual(Set(allowOnceObject.keys), Set(["decision", "permissionOverrides"]))
         XCTAssertEqual(allowOnceObject["decision"] as? String, "allow")
+        XCTAssertEqual(allowOnceObject["permissionOverrides"] as? [String], ["command(ls)"])
+
+        let allowOnceNoOverridesData = try AgyHookTranslator.encodePreToolUseOutput(
+            for: ApprovalResponse(
+                requestID: "r2b",
+                decision: .allowOnce,
+                reason: "ignored for allow",
+                permissionOverrides: []
+            )
+        )
+        let allowOnceNoOverridesObject = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: allowOnceNoOverridesData) as? [String: Any]
+        )
+        XCTAssertEqual(Set(allowOnceNoOverridesObject.keys), Set(["decision"]))
+        XCTAssertEqual(allowOnceNoOverridesObject["decision"] as? String, "allow")
 
         let allowSimilarData = try AgyHookTranslator.encodePreToolUseOutput(
             for: ApprovalResponse(
@@ -282,22 +297,56 @@ final class AgyHookTranslatorTests: XCTestCase {
 
         let writeFile = AgyHookInput(
             conversationId: "c-write",
+            workspacePaths: ["/repo"],
+            cwd: "/repo",
             toolCall: AgyToolCall(id: "t2", name: "write_file", args: ["Path": .string("/repo/a.swift")])
         )
-        XCTAssertFalse(AgyHookTranslator.requiresInteractiveApproval(input: writeFile))
-        XCTAssertEqual(AgyHookTranslator.makeAgentInstance(from: writeFile, event: .PreToolUse, now: fixedDate).status, .running)
+        XCTAssertTrue(AgyHookTranslator.requiresInteractiveApproval(input: writeFile))
+        XCTAssertEqual(AgyHookTranslator.makeAgentInstance(from: writeFile, event: .PreToolUse, now: fixedDate).status, .waitingApproval)
 
         let editFile = AgyHookInput(
             conversationId: "c-edit",
+            workspacePaths: ["/repo"],
+            cwd: "/repo",
             toolCall: AgyToolCall(id: "t3", name: "edit_file", args: ["Path": .string("/repo/a.swift")])
         )
-        XCTAssertFalse(AgyHookTranslator.requiresInteractiveApproval(input: editFile))
+        XCTAssertTrue(AgyHookTranslator.requiresInteractiveApproval(input: editFile))
 
-        let readFile = AgyHookInput(
-            conversationId: "c-read",
+        let insideReadFile = AgyHookInput(
+            conversationId: "c-read-in",
+            workspacePaths: ["/repo"],
+            cwd: "/repo",
             toolCall: AgyToolCall(id: "t4", name: "read_file", args: ["Path": .string("/repo/a.swift")])
         )
-        XCTAssertFalse(AgyHookTranslator.requiresInteractiveApproval(input: readFile))
+        XCTAssertFalse(AgyHookTranslator.requiresInteractiveApproval(input: insideReadFile))
+
+        let outsideReadFile = AgyHookInput(
+            conversationId: "c-read-out",
+            workspacePaths: ["/repo"],
+            cwd: "/repo",
+            toolCall: AgyToolCall(id: "t4-out", name: "read_file", args: ["Path": .string("/Users/dev/.gemini/config/hooks.json")])
+        )
+        XCTAssertTrue(AgyHookTranslator.requiresInteractiveApproval(input: outsideReadFile))
+        let outsideReq = AgyHookTranslator.makeApprovalRequest(from: outsideReadFile)
+        XCTAssertEqual(outsideReq?.riskLevel, .fileAccess)
+
+        let mcpInput = AgyHookInput(
+            conversationId: "c-mcp",
+            workspacePaths: ["/repo"],
+            toolCall: AgyToolCall(
+                id: "t-mcp",
+                name: "call_mcp_tool",
+                args: ["ServerName": .string("google-drive"), "ToolName": .string("search")]
+            )
+        )
+        XCTAssertTrue(AgyHookTranslator.requiresInteractiveApproval(input: mcpInput))
+        XCTAssertEqual(AgyHookTranslator.extractCommandPreview(toolCall: mcpInput.toolCall), "google-drive/search")
+
+        let activityEvent = AgyHookTranslator.makeToolActivityEvent(from: outsideReadFile, phase: .started, now: fixedDate)
+        XCTAssertEqual(activityEvent?.toolCallID, "t4-out")
+        XCTAssertEqual(activityEvent?.phase, .started)
+        XCTAssertEqual(activityEvent?.isCommandTool, false)
+        XCTAssertEqual(activityEvent?.preview, "/Users/dev/.gemini/config/hooks.json")
 
         let bypassSandbox = AgyHookInput(
             conversationId: "c-bypass",
