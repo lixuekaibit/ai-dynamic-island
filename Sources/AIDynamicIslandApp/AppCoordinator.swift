@@ -233,6 +233,11 @@ public final class AppCoordinator: NSObject {
         for agent in fallbackAgyAgents {
             store.upsertAgent(agent)
         }
+
+        store.pruneOrphanedDeepAgySessions(
+            liveFallbackAgyAgents: fallbackAgyAgents,
+            excludingIDs: Set(demoAgentIDs)
+        )
     }
 
     // MARK: - Menu Bar Companion Controls

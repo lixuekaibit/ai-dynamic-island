@@ -52,13 +52,17 @@ public struct IslandState: Equatable, Sendable {
     public var visibleRunningAgents: [AgentInstance] {
         let liveAgents = allAgents.values.filter { $0.status.isLiveRunning }
 
-        // Count active deep-integrated agy socket sessions per standardized workspace path
-        // so matching process-scanned fallback agy rows are superseded in real time without
+        // Collect active deep-integrated agy socket sessions per standardized workspace path
+        // (preserving multiplicity) and count unscoped sessions without a workspace path so
+        // matching process-scanned fallback agy rows are superseded in real time without
         // losing idle terminals after Stop or extra terminals in the same directory.
-        var deepAgyCountsByWorkspace: [String: Int] = [:]
+        var deepScopedPaths: [String] = []
+        var unscopedDeepCount = 0
         for agent in liveAgents where agent.source == .agyCLI && agent.isDeepIntegrated {
             if let key = Self.normalizedWorkspacePath(agent.workspacePath) {
-                deepAgyCountsByWorkspace[key, default: 0] += 1
+                deepScopedPaths.append(key)
+            } else {
+                unscopedDeepCount += 1
             }
         }
 
@@ -76,19 +80,63 @@ public struct IslandState: Equatable, Sendable {
             return lhs.id < rhs.id
         }
 
-        var result: [AgentInstance] = []
-        result.reserveCapacity(sortedLive.count)
-        for agent in sortedLive {
-            if agent.source == .agyCLI && !agent.isDeepIntegrated,
-               let key = Self.normalizedWorkspacePath(agent.workspacePath),
-               let remaining = deepAgyCountsByWorkspace[key],
-               remaining > 0 {
-                deepAgyCountsByWorkspace[key] = remaining - 1
-                continue
+        var supersededIndices = Set<Int>()
+        var unmatchedFallbackEntries: [(index: Int, path: String?)] = []
+
+        // Stage 1a: Prefer exact workspace matches before prefix matches so nested/sibling
+        // workspaces stay accurate regardless of process sort order.
+        for (index, agent) in sortedLive.enumerated()
+        where agent.source == .agyCLI && !agent.isDeepIntegrated {
+            let fallbackPath = Self.normalizedWorkspacePath(agent.workspacePath)
+            if let fallbackPath,
+               let exactIndex = deepScopedPaths.firstIndex(of: fallbackPath) {
+                deepScopedPaths.remove(at: exactIndex)
+                supersededIndices.insert(index)
+            } else {
+                unmatchedFallbackEntries.append((index: index, path: fallbackPath))
             }
+        }
+
+        // Stage 1b: Match remaining scoped fallbacks against parent/subdirectory deep sessions.
+        var stillUnmatchedIndices: [Int] = []
+        stillUnmatchedIndices.reserveCapacity(unmatchedFallbackEntries.count)
+        for entry in unmatchedFallbackEntries {
+            if let fallbackPath = entry.path,
+               let prefixIndex = deepScopedPaths.firstIndex(where: { Self.pathsAreRelated($0, fallbackPath) }) {
+                deepScopedPaths.remove(at: prefixIndex)
+                supersededIndices.insert(entry.index)
+            } else {
+                stillUnmatchedIndices.append(entry.index)
+            }
+        }
+
+        // Stage 2: Supersede remaining unmatched fallback rows using unmatched deep sessions
+        // (including cross-workspace resumed conversations) and unscoped deep sessions.
+        let remainingUnmatchedDeepCount = deepScopedPaths.count + unscopedDeepCount
+        if remainingUnmatchedDeepCount > 0 && !stillUnmatchedIndices.isEmpty {
+            for index in stillUnmatchedIndices.prefix(remainingUnmatchedDeepCount) {
+                supersededIndices.insert(index)
+            }
+        }
+
+        var result: [AgentInstance] = []
+        result.reserveCapacity(sortedLive.count - supersededIndices.count)
+        for (index, agent) in sortedLive.enumerated() where !supersededIndices.contains(index) {
             result.append(agent)
         }
         return result
+    }
+
+    private static func pathsAreRelated(_ lhs: String, _ rhs: String) -> Bool {
+        if lhs == rhs {
+            return true
+        }
+        let lhsPrefix = lhs == "/" ? "/" : lhs + "/"
+        if rhs.hasPrefix(lhsPrefix) {
+            return true
+        }
+        let rhsPrefix = rhs == "/" ? "/" : rhs + "/"
+        return lhs.hasPrefix(rhsPrefix)
     }
 
     private static func normalizedWorkspacePath(_ rawPath: String?) -> String? {
@@ -170,21 +218,33 @@ public struct IslandState: Equatable, Sendable {
         emitCompletionAlert: Bool = true
     ) {
         let previous = allAgents[agent.id]
-        allAgents[agent.id] = agent
+        var merged = agent
+        if let previous {
+            if merged.workspacePath?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
+                merged.workspacePath = previous.workspacePath
+            }
+            if merged.processIdentifier == nil {
+                merged.processIdentifier = previous.processIdentifier
+            }
+            if merged.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
+                merged.bundleIdentifier = previous.bundleIdentifier
+            }
+        }
+        allAgents[merged.id] = merged
 
         guard emitCompletionAlert,
               let previous,
               previous.status.isWorking || previous.status == .waitingApproval,
-              agent.status == .completed || agent.status == .error else {
+              merged.status == .completed || merged.status == .error else {
             return
         }
 
-        let isError = (agent.status == .error)
-        let trimmedSubtitle = agent.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isError = (merged.status == .error)
+        let trimmedSubtitle = merged.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let body: String
         if !trimmedSubtitle.isEmpty {
             body = trimmedSubtitle
-        } else if let workspacePath = agent.workspacePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+        } else if let workspacePath = merged.workspacePath?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !workspacePath.isEmpty {
             let folder = URL(fileURLWithPath: workspacePath).lastPathComponent
             let suffix = isError ? "执行异常" : "已完成本轮任务"
@@ -194,24 +254,53 @@ public struct IslandState: Equatable, Sendable {
         }
 
         let notice = ExtensionNotice(
-            id: "completion:\(agent.id)",
-            source: agent.name,
-            title: isError ? "\(agent.name) 执行异常" : "\(agent.name) 已完成任务",
+            id: "completion:\(merged.id)",
+            source: merged.name,
+            title: isError ? "\(merged.name) 执行异常" : "\(merged.name) 已完成任务",
             body: body,
             badgeText: isError ? "执行异常" : "任务完成",
-            company: agent.company,
+            company: merged.company,
             priority: isError ? .urgent : .high,
             style: isError ? .error : .completion,
             autoExpand: true,
             createdAt: now,
-            actionLabel: agent.quickActionLabel,
-            actionPayload: "focus-agent:\(agent.id)"
+            actionLabel: merged.quickActionLabel,
+            actionPayload: "focus-agent:\(merged.id)"
         )
         pushExtensionNotice(notice)
     }
 
     public mutating func removeAgent(id: String) {
         allAgents.removeValue(forKey: id)
+    }
+
+    public mutating func pruneOrphanedDeepAgySessions(
+        liveFallbackAgyAgents: [AgentInstance],
+        excludingIDs: Set<String> = [],
+        now: Date = Date(),
+        graceInterval: TimeInterval = 5.0
+    ) {
+        // Only prune when no interactive agy OS processes exist at all.
+        // A live terminal can host a resumed conversation from another workspace,
+        // so workspace mismatch against process CWDs must not prune deep sessions.
+        guard liveFallbackAgyAgents.isEmpty else {
+            return
+        }
+
+        let staleIDs = allAgents.compactMap { id, agent -> String? in
+            guard agent.source == .agyCLI,
+                  agent.isDeepIntegrated,
+                  !excludingIDs.contains(id),
+                  agent.status.isLiveRunning,
+                  agent.status != .waitingApproval,
+                  now.timeIntervalSince(agent.lastUpdated) >= graceInterval else {
+                return nil
+            }
+            return id
+        }
+        for id in staleIDs {
+            allAgents.removeValue(forKey: id)
+        }
     }
 
     public mutating func replaceDetectedAgents(
@@ -963,6 +1052,20 @@ public final class IslandStore {
 
     public func removeAgent(id: String) {
         state.removeAgent(id: id)
+    }
+
+    public func pruneOrphanedDeepAgySessions(
+        liveFallbackAgyAgents: [AgentInstance],
+        excludingIDs: Set<String> = [],
+        now: Date = Date(),
+        graceInterval: TimeInterval = 5.0
+    ) {
+        state.pruneOrphanedDeepAgySessions(
+            liveFallbackAgyAgents: liveFallbackAgyAgents,
+            excludingIDs: excludingIDs,
+            now: now,
+            graceInterval: graceInterval
+        )
     }
 
     public func replaceDetectedAgents(
