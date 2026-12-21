@@ -260,6 +260,11 @@ public struct RunningAIDetector: Sendable {
             .sorted(by: Self.sortAgents)
     }
 
+    private static let nonSessionDaemonFlags: Set<String> = [
+        "--daemon",
+        "--managed-daemon"
+    ]
+
     private static let nonSessionAgySubcommands: Set<String> = [
         "server",
         "agentview",
@@ -281,6 +286,40 @@ public struct RunningAIDetector: Sendable {
         "remote-control",
         "mic-serve",
         "acp"
+    ]
+
+    private static let nonSessionCodexSubcommands: Set<String> = [
+        "app-server",
+        "daemon",
+        "mcp",
+        "mcp-server",
+        "help",
+        "version",
+        "login",
+        "logout",
+        "completion",
+        "features",
+        "sandbox",
+        "debug",
+        "cloud",
+        "fork"
+    ]
+
+    private static let nonSessionGeneralCLISubcommands: Set<String> = [
+        "mcp",
+        "mcp-server",
+        "server",
+        "daemon",
+        "help",
+        "version",
+        "update",
+        "install",
+        "login",
+        "logout",
+        "auth",
+        "config",
+        "doctor",
+        "setup-token"
     ]
 
     private static let deduplicatedServiceCatalogIDs: Set<String> = [
@@ -314,7 +353,11 @@ public struct RunningAIDetector: Sendable {
                 continue
             }
 
-            if entry.id == "agy" && Self.isNonSessionAgyProcess(arguments: process.arguments) {
+            if Self.isNonSessionCLIProcess(
+                entryID: entry.id,
+                executablePath: process.executablePath,
+                arguments: process.arguments
+            ) {
                 continue
             }
 
@@ -374,18 +417,55 @@ public struct RunningAIDetector: Sendable {
         return (sessionAgents + serviceAgents).sorted(by: Self.sortAgents)
     }
 
-    private static func isNonSessionAgyProcess(arguments: [String]) -> Bool {
-        guard arguments.count > 1 else {
+    private static func isNonSessionCLIProcess(
+        entryID: String,
+        executablePath: String,
+        arguments: [String]
+    ) -> Bool {
+        let subcommand = firstPositionalSubcommand(in: arguments)
+        let hasDaemonFlag = arguments.dropFirst().contains {
+            nonSessionDaemonFlags.contains($0.lowercased())
+        }
+
+        switch entryID {
+        case "agy":
+            guard let subcommand else {
+                return false
+            }
+            return nonSessionAgySubcommands.contains(subcommand)
+        case "codex":
+            if executablePath.lowercased().contains("/app-server-daemon/") || hasDaemonFlag {
+                return true
+            }
+            guard let subcommand else {
+                return false
+            }
+            return nonSessionCodexSubcommands.contains(subcommand)
+        case "claude", "gemini", "openai":
+            if hasDaemonFlag {
+                return true
+            }
+            guard let subcommand else {
+                return false
+            }
+            return nonSessionGeneralCLISubcommands.contains(subcommand)
+        default:
             return false
+        }
+    }
+
+    private static func firstPositionalSubcommand(in arguments: [String]) -> String? {
+        guard arguments.count > 1 else {
+            return nil
         }
         // Inspect positional subcommand tokens (ignoring leading flags like --log-file=...).
         for arg in arguments.dropFirst() {
             if arg.hasPrefix("-") {
                 continue
             }
-            return nonSessionAgySubcommands.contains(arg.lowercased())
+            return arg.lowercased()
         }
-        return false
+        return nil
     }
 
     private static func sessionSubtitle(for entry: KnownCLIAgent, workingDirectory: String?) -> String {

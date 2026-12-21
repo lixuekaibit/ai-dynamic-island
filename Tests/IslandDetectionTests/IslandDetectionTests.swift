@@ -331,6 +331,127 @@ final class IslandDetectionTests: XCTestCase {
         XCTAssertTrue(cli.contains(where: { $0.subtitle.contains("python-exe") }))
     }
 
+    func testDetectorExcludesCodexDaemonsAndHelpersWhileKeepingInteractiveSessions() {
+        let query = StubProcessQuery(
+            cliProcesses: [
+                ObservedProcess(
+                    pid: 5001,
+                    executableName: "codex",
+                    executablePath: "/Users/dev/.codex/packages/app-server-daemon/releases/1.0.0/bin/codex",
+                    arguments: ["codex", "app-server", "daemon", "pid-update-loop"]
+                ),
+                ObservedProcess(
+                    pid: 5002,
+                    executableName: "codex",
+                    executablePath: "/opt/homebrew/bin/codex",
+                    arguments: ["codex", "app-server", "--listen", "unix://", "--analytics-default-enabled", "--managed-daemon"]
+                ),
+                ObservedProcess(
+                    pid: 5003,
+                    executableName: "codex",
+                    executablePath: "/opt/homebrew/bin/codex",
+                    arguments: ["codex", "mcp-server"]
+                ),
+                ObservedProcess(
+                    pid: 5004,
+                    executableName: "codex",
+                    executablePath: "/Users/dev/.codex/packages/app-server-daemon/releases/1.0.0/bin/codex",
+                    arguments: ["codex"]
+                ),
+                ObservedProcess(
+                    pid: 5005,
+                    executableName: "codex",
+                    executablePath: "/opt/homebrew/bin/codex",
+                    arguments: ["codex", "--daemon"]
+                ),
+                ObservedProcess(
+                    pid: 5006,
+                    executableName: "codex",
+                    executablePath: "/opt/homebrew/bin/codex",
+                    arguments: ["codex", "--managed-daemon"]
+                ),
+                ObservedProcess(
+                    pid: 5101,
+                    executableName: "codex",
+                    executablePath: "/opt/homebrew/bin/codex",
+                    arguments: ["codex"],
+                    workingDirectory: "/Users/dev/workspace/repo-a"
+                ),
+                ObservedProcess(
+                    pid: 5102,
+                    executableName: "codex",
+                    executablePath: "/opt/homebrew/bin/codex",
+                    arguments: ["codex", "--model", "o3"],
+                    workingDirectory: "/Users/dev/workspace/repo-b"
+                ),
+                ObservedProcess(
+                    pid: 5103,
+                    executableName: "codex",
+                    executablePath: "/opt/homebrew/bin/codex",
+                    arguments: ["codex", "fix bug"],
+                    workingDirectory: "/Users/dev/workspace/repo-c"
+                )
+            ]
+        )
+
+        let cli = RunningAIDetector(query: query).detectRunningCLIAgents()
+        XCTAssertEqual(Set(cli.map(\.id)), ["cli:codex:5101", "cli:codex:5102", "cli:codex:5103"])
+    }
+
+    func testDetectorExcludesNonSessionClaudeGeminiAndOpenAIProcesses() {
+        let query = StubProcessQuery(
+            cliProcesses: [
+                ObservedProcess(
+                    pid: 6001,
+                    executableName: "claude",
+                    executablePath: "/opt/homebrew/bin/claude",
+                    arguments: ["claude", "mcp"]
+                ),
+                ObservedProcess(
+                    pid: 6002,
+                    executableName: "gemini",
+                    executablePath: "/opt/homebrew/bin/gemini",
+                    arguments: ["gemini", "help"]
+                ),
+                ObservedProcess(
+                    pid: 6003,
+                    executableName: "claude",
+                    executablePath: "/opt/homebrew/bin/claude",
+                    arguments: ["claude", "--daemon"]
+                ),
+                ObservedProcess(
+                    pid: 6004,
+                    executableName: "gemini",
+                    executablePath: "/opt/homebrew/bin/gemini",
+                    arguments: ["gemini", "--managed-daemon"]
+                ),
+                ObservedProcess(
+                    pid: 6005,
+                    executableName: "openai",
+                    executablePath: "/opt/homebrew/bin/openai",
+                    arguments: ["openai", "server"]
+                ),
+                ObservedProcess(
+                    pid: 6101,
+                    executableName: "claude",
+                    executablePath: "/opt/homebrew/bin/claude",
+                    arguments: ["claude", "-p", "hello"],
+                    workingDirectory: "/Users/dev/workspace/repo-a"
+                ),
+                ObservedProcess(
+                    pid: 6102,
+                    executableName: "gemini",
+                    executablePath: "/opt/homebrew/bin/gemini",
+                    arguments: ["gemini"],
+                    workingDirectory: "/Users/dev/workspace/repo-b"
+                )
+            ]
+        )
+
+        let cli = RunningAIDetector(query: query).detectRunningCLIAgents()
+        XCTAssertEqual(Set(cli.map(\.id)), ["cli:claude:6101", "cli:gemini:6102"])
+    }
+
     func testDeepIntegratedAgySocketSessionTakesPrecedenceOverFallback() {
         var state = IslandState()
         let deepSession = AgentInstance(
