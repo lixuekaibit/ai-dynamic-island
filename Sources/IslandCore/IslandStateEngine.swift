@@ -110,9 +110,11 @@ public struct IslandState: Equatable, Sendable {
             }
         }
 
-        // Stage 2: Supersede remaining unmatched fallback rows using unscoped deep sessions.
-        if unscopedDeepCount > 0 && !stillUnmatchedIndices.isEmpty {
-            for index in stillUnmatchedIndices.prefix(unscopedDeepCount) {
+        // Stage 2: Supersede remaining unmatched fallback rows using unmatched deep sessions
+        // (including cross-workspace resumed conversations) and unscoped deep sessions.
+        let remainingUnmatchedDeepCount = deepScopedPaths.count + unscopedDeepCount
+        if remainingUnmatchedDeepCount > 0 && !stillUnmatchedIndices.isEmpty {
+            for index in stillUnmatchedIndices.prefix(remainingUnmatchedDeepCount) {
                 supersededIndices.insert(index)
             }
         }
@@ -278,28 +280,10 @@ public struct IslandState: Equatable, Sendable {
         now: Date = Date(),
         graceInterval: TimeInterval = 5.0
     ) {
-        if liveFallbackAgyAgents.isEmpty {
-            let staleIDs = allAgents.compactMap { id, agent -> String? in
-                guard agent.source == .agyCLI,
-                      agent.isDeepIntegrated,
-                      !excludingIDs.contains(id),
-                      agent.status.isLiveRunning,
-                      agent.status != .waitingApproval,
-                      now.timeIntervalSince(agent.lastUpdated) >= graceInterval else {
-                    return nil
-                }
-                return id
-            }
-            for id in staleIDs {
-                allAgents.removeValue(forKey: id)
-            }
-            return
-        }
-
-        let fallbackPaths = liveFallbackAgyAgents.compactMap {
-            Self.normalizedWorkspacePath($0.workspacePath)
-        }
-        guard fallbackPaths.count == liveFallbackAgyAgents.count else {
+        // Only prune when no interactive agy OS processes exist at all.
+        // A live terminal can host a resumed conversation from another workspace,
+        // so workspace mismatch against process CWDs must not prune deep sessions.
+        guard liveFallbackAgyAgents.isEmpty else {
             return
         }
 
@@ -309,14 +293,10 @@ public struct IslandState: Equatable, Sendable {
                   !excludingIDs.contains(id),
                   agent.status.isLiveRunning,
                   agent.status != .waitingApproval,
-                  now.timeIntervalSince(agent.lastUpdated) >= graceInterval,
-                  let deepPath = Self.normalizedWorkspacePath(agent.workspacePath) else {
+                  now.timeIntervalSince(agent.lastUpdated) >= graceInterval else {
                 return nil
             }
-            let hasMatchingFallback = fallbackPaths.contains { fallbackPath in
-                Self.pathsAreRelated(deepPath, fallbackPath)
-            }
-            return hasMatchingFallback ? nil : id
+            return id
         }
         for id in staleIDs {
             allAgents.removeValue(forKey: id)

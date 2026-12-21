@@ -1105,6 +1105,112 @@ final class IslandStateEngineTests: XCTestCase {
         XCTAssertEqual(parentState.visibleRunningAgents.map(\.id), ["agy:parent-session"])
     }
 
+    func testVisibleRunningAgentsCrossWorkspaceResumedDeepAgySupersedesFallback() {
+        var state = IslandState()
+        let fallback1 = AgentInstance(
+            id: "cli:agy:7001",
+            name: "agy CLI",
+            company: .google,
+            source: .agyCLI,
+            status: .active,
+            subtitle: "ai-dynamic-island · 终端会话",
+            workspacePath: "/tmp/ai-dynamic-island",
+            processIdentifier: 7001,
+            lastUpdated: fixedDate,
+            isDeepIntegrated: false
+        )
+        let fallback2 = AgentInstance(
+            id: "cli:agy:7002",
+            name: "agy CLI",
+            company: .google,
+            source: .agyCLI,
+            status: .active,
+            subtitle: "ai-dynamic-island · 终端会话",
+            workspacePath: "/tmp/ai-dynamic-island",
+            processIdentifier: 7002,
+            lastUpdated: fixedDate,
+            isDeepIntegrated: false
+        )
+        let resumedDeep = AgentInstance(
+            id: "agy:resumed-python",
+            name: "agy CLI",
+            company: .google,
+            source: .agyCLI,
+            status: .running,
+            subtitle: "python-exe · Working",
+            workspacePath: "/tmp/python-exe",
+            lastUpdated: fixedDate,
+            isDeepIntegrated: true
+        )
+
+        state.upsertAgent(fallback1, now: fixedDate)
+        state.upsertAgent(fallback2, now: fixedDate)
+        state.upsertAgent(resumedDeep, now: fixedDate)
+
+        // Stage 2 supersedes one fallback terminal with the unmatched cross-workspace deep session.
+        XCTAssertEqual(state.visibleRunningAgents.count, 2)
+        XCTAssertEqual(state.visibleRunningAgents.first?.id, "agy:resumed-python")
+        XCTAssertEqual(state.visibleRunningAgents.map(\.id), ["agy:resumed-python", "cli:agy:7002"])
+
+        // When the resumed deep session completes (Stop), both fallback terminals are visible again.
+        var resumedDone = resumedDeep
+        resumedDone.status = .completed
+        state.upsertAgent(resumedDone, now: fixedDate, emitCompletionAlert: false)
+        XCTAssertEqual(state.visibleRunningAgents.count, 2)
+        XCTAssertEqual(Set(state.visibleRunningAgents.map(\.id)), ["cli:agy:7001", "cli:agy:7002"])
+
+        // Stage 1a exact workspace match still takes precedence when distinct workspaces exist.
+        var distinctState = IslandState()
+        distinctState.upsertAgent(
+            AgentInstance(
+                id: "cli:agy:8001",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .active,
+                subtitle: "repo-a · 终端会话",
+                workspacePath: "/tmp/repo-a",
+                processIdentifier: 8001,
+                lastUpdated: fixedDate,
+                isDeepIntegrated: false
+            ),
+            now: fixedDate
+        )
+        distinctState.upsertAgent(
+            AgentInstance(
+                id: "cli:agy:8002",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .active,
+                subtitle: "repo-b · 终端会话",
+                workspacePath: "/tmp/repo-b",
+                processIdentifier: 8002,
+                lastUpdated: fixedDate,
+                isDeepIntegrated: false
+            ),
+            now: fixedDate
+        )
+        distinctState.upsertAgent(
+            AgentInstance(
+                id: "agy:scoped-b",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "repo-b · Working",
+                workspacePath: "/tmp/repo-b",
+                lastUpdated: fixedDate,
+                isDeepIntegrated: true
+            ),
+            now: fixedDate
+        )
+        XCTAssertEqual(
+            distinctState.visibleRunningAgents.map(\.id),
+            ["agy:scoped-b", "cli:agy:8001"]
+        )
+    }
+
     @MainActor
     func testPruneOrphanedDeepAgySessions() {
         let now = fixedDate.addingTimeInterval(10)
@@ -1156,70 +1262,39 @@ final class IslandStateEngineTests: XCTestCase {
         XCTAssertNotNil(emptyFallbackState.allAgents["agy:completed"])
         XCTAssertNotNil(emptyFallbackState.allAgents["mac:app"])
 
-        // Case 2: Non-empty fallback list where all have workspacePaths keeps matching
-        // exact/parent/child sessions and unscoped sessions, and removes unrelated stale rows.
-        let fallbackRepo = AgentInstance(
+        // Case 2: Non-empty fallback list does NOT falsely prune a stale deep session
+        // from another workspace (e.g. cross-workspace resumed conversation).
+        let fallbackIsland = AgentInstance(
             id: "cli:agy:5001",
             name: "agy CLI",
             company: .google,
             source: .agyCLI,
             status: .active,
-            subtitle: "repo",
-            workspacePath: "/tmp/repo",
+            subtitle: "ai-dynamic-island",
+            workspacePath: "/tmp/ai-dynamic-island",
             processIdentifier: 5001,
             lastUpdated: now,
             isDeepIntegrated: false
         )
-        var scopedState = IslandState()
-        scopedState.upsertAgent(makeDeep(id: "agy:exact", workspacePath: "/tmp/repo"), now: staleDate)
-        scopedState.upsertAgent(makeDeep(id: "agy:child", workspacePath: "/tmp/repo/sub"), now: staleDate)
-        scopedState.upsertAgent(makeDeep(id: "agy:parent", workspacePath: "/tmp"), now: staleDate)
-        scopedState.upsertAgent(makeDeep(id: "agy:unscoped", workspacePath: nil), now: staleDate)
-        scopedState.upsertAgent(makeDeep(id: "agy:orphan", workspacePath: "/tmp/repo-other"), now: staleDate)
-        scopedState.upsertAgent(makeDeep(id: "agy:orphan-waiting", status: .waitingApproval, workspacePath: "/tmp/gone"), now: staleDate)
-        scopedState.upsertAgent(makeDeep(id: "agy:orphan-demo", workspacePath: "/tmp/demo"), now: staleDate)
-        scopedState.upsertAgent(makeDeep(id: "agy:orphan-fresh", workspacePath: "/tmp/new", lastUpdated: freshDate), now: freshDate)
+        var crossWorkspaceState = IslandState()
+        crossWorkspaceState.upsertAgent(makeDeep(id: "agy:exact", workspacePath: "/tmp/ai-dynamic-island"), now: staleDate)
+        crossWorkspaceState.upsertAgent(makeDeep(id: "agy:resumed-other", workspacePath: "/tmp/python-exe"), now: staleDate)
+        crossWorkspaceState.upsertAgent(makeDeep(id: "agy:unscoped", workspacePath: nil), now: staleDate)
+        crossWorkspaceState.upsertAgent(makeDeep(id: "agy:waiting", status: .waitingApproval, workspacePath: "/tmp/python-exe"), now: staleDate)
 
-        scopedState.pruneOrphanedDeepAgySessions(
-            liveFallbackAgyAgents: [fallbackRepo],
-            excludingIDs: ["agy:orphan-demo"],
-            now: now,
-            graceInterval: 5.0
-        )
-
-        XCTAssertNotNil(scopedState.allAgents["agy:exact"])
-        XCTAssertNotNil(scopedState.allAgents["agy:child"])
-        XCTAssertNotNil(scopedState.allAgents["agy:parent"])
-        XCTAssertNotNil(scopedState.allAgents["agy:unscoped"])
-        XCTAssertNil(scopedState.allAgents["agy:orphan"])
-        XCTAssertNotNil(scopedState.allAgents["agy:orphan-waiting"])
-        XCTAssertNotNil(scopedState.allAgents["agy:orphan-demo"])
-        XCTAssertNotNil(scopedState.allAgents["agy:orphan-fresh"])
-
-        // Case 3: If any live fallback process lacks a workspacePath, do not prune unrelated deep sessions.
-        let fallbackWithoutPath = AgentInstance(
-            id: "cli:agy:5002",
-            name: "agy CLI",
-            company: .google,
-            source: .agyCLI,
-            status: .active,
-            subtitle: "unknown",
-            workspacePath: nil,
-            processIdentifier: 5002,
-            lastUpdated: now,
-            isDeepIntegrated: false
-        )
-        var cautiousState = IslandState()
-        cautiousState.upsertAgent(makeDeep(id: "agy:maybe-active", workspacePath: "/tmp/elsewhere"), now: staleDate)
-        cautiousState.pruneOrphanedDeepAgySessions(
-            liveFallbackAgyAgents: [fallbackRepo, fallbackWithoutPath],
+        crossWorkspaceState.pruneOrphanedDeepAgySessions(
+            liveFallbackAgyAgents: [fallbackIsland],
             excludingIDs: [],
             now: now,
             graceInterval: 5.0
         )
-        XCTAssertNotNil(cautiousState.allAgents["agy:maybe-active"])
 
-        // Case 4: IslandStore forwards pruneOrphanedDeepAgySessions to IslandState.
+        XCTAssertNotNil(crossWorkspaceState.allAgents["agy:exact"])
+        XCTAssertNotNil(crossWorkspaceState.allAgents["agy:resumed-other"])
+        XCTAssertNotNil(crossWorkspaceState.allAgents["agy:unscoped"])
+        XCTAssertNotNil(crossWorkspaceState.allAgents["agy:waiting"])
+
+        // Case 3: IslandStore forwards pruneOrphanedDeepAgySessions to IslandState.
         let store = IslandStore()
         store.upsertAgent(makeDeep(id: "agy:store-orphan", workspacePath: "/tmp/gone"), now: staleDate)
         store.pruneOrphanedDeepAgySessions(
