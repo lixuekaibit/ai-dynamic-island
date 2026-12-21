@@ -549,10 +549,10 @@ final class IslandDetectionTests: XCTestCase {
         XCTAssertEqual(preToolUse[0]["matcher"] as? String, "*")
         let preHooks = try XCTUnwrap(preToolUse[0]["hooks"] as? [[String: Any]])
         XCTAssertEqual(preHooks[0]["type"] as? String, "command")
-        XCTAssertEqual(preHooks[0]["command"] as? String, "\(expectedQuoted) agy-hook --event PreToolUse --timeout 115 --mode smart")
+        XCTAssertEqual(preHooks[0]["command"] as? String, "\(expectedQuoted) agy-hook --event PreToolUse --timeout 115 --mode notify-only")
         XCTAssertEqual(preHooks[0]["timeout"] as? Int, 120)
         XCTAssertTrue(manager.hasUniversalPreToolUseMatcher())
-        XCTAssertEqual(manager.currentApprovalMode(), .smartManaged)
+        XCTAssertEqual(manager.currentApprovalMode(), .notifyOnly)
 
         let postToolUse = try XCTUnwrap(entry["PostToolUse"] as? [[String: Any]])
         XCTAssertEqual(postToolUse.count, 1)
@@ -809,7 +809,7 @@ final class IslandDetectionTests: XCTestCase {
         let lowEntry = try XCTUnwrap(clampedLowRoot["ai-dynamic-island"] as? [String: Any])
         let lowPre = try XCTUnwrap(lowEntry["PreToolUse"] as? [[String: Any]])
         let lowHooks = try XCTUnwrap(lowPre[0]["hooks"] as? [[String: Any]])
-        XCTAssertEqual(lowHooks[0]["command"] as? String, "'\(bridgePath)' agy-hook --event PreToolUse --timeout 30 --mode smart")
+        XCTAssertEqual(lowHooks[0]["command"] as? String, "'\(bridgePath)' agy-hook --event PreToolUse --timeout 30 --mode notify-only")
         XCTAssertEqual(lowHooks[0]["timeout"] as? Int, 35)
 
         let clampedHighJSON = try manager.previewMergedJSON(hookBridgePath: bridgePath, approvalTimeoutSeconds: 5000, approvalMode: .notifyOnly)
@@ -899,5 +899,56 @@ final class IslandDetectionTests: XCTestCase {
         )
         XCTAssertTrue(detector.hasActiveChildProcess(forParentPIDs: [500]))
         XCTAssertFalse(detector.hasActiveChildProcess(forParentPIDs: [999]))
+    }
+
+    func testHasNewChildProcessIgnoresPersistentMCPBaselineAndDetectsNewCommandChild() {
+        let query = StubProcessQuery(
+            cliProcesses: [
+                ObservedProcess(
+                    pid: 61054,
+                    parentPID: 46261,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy"
+                ),
+                ObservedProcess(
+                    pid: 61057,
+                    parentPID: 61054,
+                    executableName: "node",
+                    executablePath: "/opt/homebrew/bin/node",
+                    arguments: ["npm", "exec", "@modelcontextprotocol/server-gdrive"]
+                )
+            ]
+        )
+        let detector = RunningAIDetector(query: query)
+        let baseline = detector.activeChildPIDs(forParentPIDs: [61054])
+        XCTAssertEqual(baseline, [61057])
+
+        // Only persistent MCP server child running -> NOT a new command child!
+        XCTAssertFalse(detector.hasNewChildProcess(forParentPIDs: [61054], excludingBaselinePIDs: baseline))
+
+        // New zsh command child spawns after approval -> detected immediately!
+        query.update(
+            cliProcesses: [
+                ObservedProcess(
+                    pid: 61054,
+                    parentPID: 46261,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy"
+                ),
+                ObservedProcess(
+                    pid: 61057,
+                    parentPID: 61054,
+                    executableName: "node",
+                    executablePath: "/opt/homebrew/bin/node"
+                ),
+                ObservedProcess(
+                    pid: 99245,
+                    parentPID: 61054,
+                    executableName: "zsh",
+                    executablePath: "/bin/zsh"
+                )
+            ]
+        )
+        XCTAssertTrue(detector.hasNewChildProcess(forParentPIDs: [61054], excludingBaselinePIDs: baseline))
     }
 }

@@ -432,10 +432,11 @@ public struct RunningAIDetector: Sendable {
         return (sessionAgents + serviceAgents).sorted(by: Self.sortAgents)
     }
 
-    public func hasActiveChildProcess(forParentPIDs parentPIDs: Set<Int32>) -> Bool {
+    public func activeChildPIDs(forParentPIDs parentPIDs: Set<Int32>) -> Set<Int32> {
         guard !parentPIDs.isEmpty else {
-            return false
+            return []
         }
+        var childPIDs = Set<Int32>()
         for process in query.runningCLIProcesses() {
             guard let ppid = process.parentPID, parentPIDs.contains(ppid) else {
                 continue
@@ -446,9 +447,21 @@ public struct RunningAIDetector: Sendable {
             if Self.excludedCLIExecutableNames.contains(normalizedName) {
                 continue
             }
-            return true
+            childPIDs.insert(process.pid)
         }
-        return false
+        return childPIDs
+    }
+
+    public func hasActiveChildProcess(forParentPIDs parentPIDs: Set<Int32>) -> Bool {
+        !activeChildPIDs(forParentPIDs: parentPIDs).isEmpty
+    }
+
+    public func hasNewChildProcess(
+        forParentPIDs parentPIDs: Set<Int32>,
+        excludingBaselinePIDs baseline: Set<Int32>
+    ) -> Bool {
+        let current = activeChildPIDs(forParentPIDs: parentPIDs)
+        return !current.subtracting(baseline).isEmpty
     }
 
     private static func isNonSessionCLIProcess(

@@ -109,18 +109,27 @@ struct HookBridgeMain {
         if parsed.flags.contains("--always-ask") {
             mode = .strict
         } else if let rawMode = parsed.values["--mode"] {
-            mode = ApprovalManagementMode(rawValue: rawMode.lowercased()) ?? .smartManaged
+            mode = ApprovalManagementMode(rawValue: rawMode.lowercased()) ?? .notifyOnly
         } else {
-            mode = .smartManaged
+            mode = .notifyOnly
         }
 
+        let ancestorAgyPID = resolveAncestorAgyPID()
         let client = IslandSocketClient(socketPath: socketPath)
-        let agent = AgyHookTranslator.makeAgentInstance(from: input, event: event)
+        var agent = AgyHookTranslator.makeAgentInstance(
+            from: input,
+            event: event,
+            agentPID: ancestorAgyPID
+        )
 
         if event != .PreToolUse {
             do {
                 if event == .PostToolUse,
-                   let finishedEvent = AgyHookTranslator.makeToolActivityEvent(from: input, phase: .finished) {
+                   let finishedEvent = AgyHookTranslator.makeToolActivityEvent(
+                       from: input,
+                       phase: .finished,
+                       agentPID: ancestorAgyPID
+                   ) {
                     try client.sendOneWay(.toolActivity(finishedEvent), connectTimeout: 0.5)
                 }
                 try client.sendOneWay(.agentUpsert(agent), connectTimeout: 0.5)
@@ -145,9 +154,14 @@ struct HookBridgeMain {
         )
 
         guard case .requireApproval(let riskLevel, let evalReason) = decision else {
+            agent.status = .running
             do {
                 try client.sendOneWay(.agentUpsert(agent), connectTimeout: 0.5)
-                if let startedEvent = AgyHookTranslator.makeToolActivityEvent(from: input, phase: .started) {
+                if let startedEvent = AgyHookTranslator.makeToolActivityEvent(
+                    from: input,
+                    phase: .started,
+                    agentPID: ancestorAgyPID
+                ) {
                     try client.sendOneWay(.toolActivity(startedEvent), connectTimeout: 0.5)
                 }
             } catch {
@@ -180,7 +194,11 @@ struct HookBridgeMain {
             try? client.sendOneWay(.agentUpsert(resumedAgent), connectTimeout: 0.5)
 
             if response.decision != .deny,
-               let startedEvent = AgyHookTranslator.makeToolActivityEvent(from: input, phase: .started) {
+               let startedEvent = AgyHookTranslator.makeToolActivityEvent(
+                   from: input,
+                   phase: .started,
+                   agentPID: ancestorAgyPID
+               ) {
                 try? client.sendOneWay(.toolActivity(startedEvent), connectTimeout: 0.5)
             }
 
@@ -188,7 +206,11 @@ struct HookBridgeMain {
             writeStdout(output)
         } catch {
             writeStderr("[aidi-hook-bridge] PreToolUse fail-open: \(error.localizedDescription)\n")
-            if let startedEvent = AgyHookTranslator.makeToolActivityEvent(from: input, phase: .started) {
+            if let startedEvent = AgyHookTranslator.makeToolActivityEvent(
+                from: input,
+                phase: .started,
+                agentPID: ancestorAgyPID
+            ) {
                 try? client.sendOneWay(.toolActivity(startedEvent), connectTimeout: 0.5)
             }
             writeStdout(AgyHookTranslator.encodePassThroughOutput())
@@ -566,6 +588,39 @@ struct HookBridgeMain {
             throw FlagError(message: "Unknown option: \(arg)")
         }
         return result
+    }
+
+    private static func resolveAncestorAgyPID() -> Int32? {
+        var currentPID = Darwin.getppid()
+        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+
+        for _ in 0..<5 {
+            guard currentPID > 1 else { break }
+            let pathLen = pathBuffer.withUnsafeMutableBytes { rawBuffer -> Int32 in
+                guard let base = rawBuffer.baseAddress else { return 0 }
+                return Darwin.proc_pidpath(currentPID, base, UInt32(rawBuffer.count))
+            }
+            if pathLen > 0 {
+                let bytes = pathBuffer.prefix(Int(pathLen)).map { UInt8(bitPattern: $0) }
+                let path = String(decoding: bytes, as: UTF8.self)
+                let exeName = (path as NSString).lastPathComponent.lowercased()
+                if exeName == "agy" {
+                    return currentPID
+                }
+            }
+
+            var bsdInfo = proc_bsdinfo()
+            let size = MemoryLayout<proc_bsdinfo>.size
+            guard Darwin.proc_pidinfo(currentPID, PROC_PIDTBSDINFO, 0, &bsdInfo, Int32(size)) == size else {
+                break
+            }
+            let parent = Int32(bsdInfo.pbi_ppid)
+            if parent <= 1 || parent == currentPID {
+                break
+            }
+            currentPID = parent
+        }
+        return nil
     }
 
     private static func writeStdout(_ data: Data) {

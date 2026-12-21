@@ -25,7 +25,7 @@ public final class AppCoordinator: NSObject {
     private var stallWatchdogTask: Task<Void, Never>?
     private var completionSoundEnabled: Bool = true
     private var configuredApprovalTimeoutSeconds: Int = 300
-    private var configuredApprovalMode: ApprovalManagementMode = .smartManaged
+    private var configuredApprovalMode: ApprovalManagementMode = .notifyOnly
     private var activeSounds: [ObjectIdentifier: NSSound] = [:]
     private let launchInDemoMode: Bool
 
@@ -177,7 +177,7 @@ public final class AppCoordinator: NSObject {
     public func start() {
         store.isAgyHookInstalled = hookConfigManager.isInstalled()
         configuredApprovalTimeoutSeconds = hookConfigManager.currentApprovalTimeoutSeconds() ?? 300
-        configuredApprovalMode = hookConfigManager.currentApprovalMode() ?? .smartManaged
+        configuredApprovalMode = hookConfigManager.currentApprovalMode() ?? .notifyOnly
 
         if let snapshot = persistence.load() {
             store.restorePersistedSnapshot(snapshot)
@@ -810,7 +810,18 @@ public final class AppCoordinator: NSObject {
     }
 
     private func handleIncomingToolActivity(_ event: ToolActivityEvent) {
-        store.handleToolActivity(event)
+        var baselineChildPIDs: Set<Int32> = []
+        if event.phase == .started && event.isCommandTool {
+            let parentPIDs = candidateParentPIDs(
+                agentID: event.agentID,
+                explicitPID: event.agentPID,
+                workingDirectory: event.workingDirectory
+            )
+            if !parentPIDs.isEmpty {
+                baselineChildPIDs = processDetector.activeChildPIDs(forParentPIDs: parentPIDs)
+            }
+        }
+        store.handleToolActivity(event, baselineChildPIDs: baselineChildPIDs)
         syncStallWatchdogTask()
     }
 
@@ -841,14 +852,25 @@ public final class AppCoordinator: NSObject {
     }
 
     private func evaluateInFlightToolStalls() async {
-        var activeChildByAgent: [String: Bool] = [:]
+        var newChildByToolCallID: [String: Bool] = [:]
         if store.hasInFlightCommandTool {
-            let candidatePIDsByAgent = buildCandidatePIDsForInFlightCommandAgents()
+            var checks: [(toolCallID: String, parentPIDs: Set<Int32>, baseline: Set<Int32>)] = []
+            for record in store.inFlightTools.values where record.isCommandTool && !record.observedChildProcess {
+                let parentPIDs = candidateParentPIDs(
+                    agentID: record.agentID,
+                    explicitPID: record.agentPID,
+                    workingDirectory: record.workingDirectory
+                )
+                checks.append((record.toolCallID, parentPIDs, record.baselineChildPIDs))
+            }
             let detector = self.processDetector
-            activeChildByAgent = await Task.detached(priority: .utility) {
+            newChildByToolCallID = await Task.detached(priority: .utility) {
                 var results: [String: Bool] = [:]
-                for (agentID, pids) in candidatePIDsByAgent {
-                    results[agentID] = detector.hasActiveChildProcess(forParentPIDs: pids)
+                for check in checks {
+                    results[check.toolCallID] = detector.hasNewChildProcess(
+                        forParentPIDs: check.parentPIDs,
+                        excludingBaselinePIDs: check.baseline
+                    )
                 }
                 return results
             }.value
@@ -856,53 +878,56 @@ public final class AppCoordinator: NSObject {
 
         _ = store.detectStalledTools(
             now: Date(),
-            agentHasActiveChildProcess: { agentID in
-                activeChildByAgent[agentID] ?? false
+            recordHasNewChildProcess: { record in
+                newChildByToolCallID[record.toolCallID] ?? false
             }
         )
     }
 
-    private func buildCandidatePIDsForInFlightCommandAgents() -> [String: Set<Int32>] {
-        var result: [String: Set<Int32>] = [:]
+    private func candidateParentPIDs(
+        agentID: String,
+        explicitPID: Int32?,
+        workingDirectory: String?
+    ) -> Set<Int32> {
+        var pids = Set<Int32>()
+        if let explicitPID, explicitPID > 1 {
+            pids.insert(explicitPID)
+        }
+        if let knownPID = store.allAgents[agentID]?.processIdentifier, knownPID > 1 {
+            pids.insert(knownPID)
+        }
+
         let allFallbackAgy = store.allAgents.values.filter {
             $0.source == .agyCLI && !$0.isDeepIntegrated && $0.processIdentifier != nil
         }
 
-        for record in store.inFlightTools.values where record.isCommandTool && !record.observedChildProcess && !record.hasNotifiedStall {
-            var pids = result[record.agentID] ?? []
-            if let pid = store.allAgents[record.agentID]?.processIdentifier {
-                pids.insert(pid)
-            }
-            if pids.isEmpty {
-                let targetWorkspace = record.workingDirectory ?? store.allAgents[record.agentID]?.workspacePath
-                if let targetWorkspace {
-                    let normalizedTarget = URL(fileURLWithPath: targetWorkspace)
-                        .standardizedFileURL
-                        .resolvingSymlinksInPath()
-                        .path
-                    for fallback in allFallbackAgy {
-                        guard let pid = fallback.processIdentifier,
-                              let fbWorkspace = fallback.workspacePath else { continue }
-                        let normalizedFB = URL(fileURLWithPath: fbWorkspace)
-                            .standardizedFileURL
-                            .resolvingSymlinksInPath()
-                            .path
-                        if normalizedFB == normalizedTarget {
-                            pids.insert(pid)
-                        }
-                    }
-                }
-                if pids.isEmpty {
-                    for fallback in allFallbackAgy {
-                        if let pid = fallback.processIdentifier {
-                            pids.insert(pid)
-                        }
-                    }
+        let targetWorkspace = workingDirectory ?? store.allAgents[agentID]?.workspacePath
+        if let targetWorkspace {
+            let normalizedTarget = URL(fileURLWithPath: targetWorkspace)
+                .standardizedFileURL
+                .resolvingSymlinksInPath()
+                .path
+            for fallback in allFallbackAgy {
+                guard let pid = fallback.processIdentifier,
+                      let fbWorkspace = fallback.workspacePath else { continue }
+                let normalizedFB = URL(fileURLWithPath: fbWorkspace)
+                    .standardizedFileURL
+                    .resolvingSymlinksInPath()
+                    .path
+                if normalizedFB == normalizedTarget {
+                    pids.insert(pid)
                 }
             }
-            result[record.agentID] = pids
         }
-        return result
+
+        if pids.isEmpty {
+            for fallback in allFallbackAgy {
+                if let pid = fallback.processIdentifier {
+                    pids.insert(pid)
+                }
+            }
+        }
+        return pids
     }
 
     public func triggerDemoMultiApproval() {

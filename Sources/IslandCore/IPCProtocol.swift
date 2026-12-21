@@ -33,9 +33,25 @@ public struct ToolActivityEvent: Codable, Equatable, Sendable {
     public var toolName: String
     public var preview: String
     public var workingDirectory: String?
+    public var agentPID: Int32?
     public var phase: Phase
     public var isCommandTool: Bool
     public var timestamp: Date
+
+    private enum CodingKeys: String, CodingKey {
+        case toolCallID
+        case agentID
+        case agentName
+        case company
+        case conversationID
+        case toolName
+        case preview
+        case workingDirectory
+        case agentPID
+        case phase
+        case isCommandTool
+        case timestamp
+    }
 
     public init(
         toolCallID: String,
@@ -46,6 +62,7 @@ public struct ToolActivityEvent: Codable, Equatable, Sendable {
         toolName: String,
         preview: String,
         workingDirectory: String? = nil,
+        agentPID: Int32? = nil,
         phase: Phase,
         isCommandTool: Bool,
         timestamp: Date = Date()
@@ -58,9 +75,26 @@ public struct ToolActivityEvent: Codable, Equatable, Sendable {
         self.toolName = toolName
         self.preview = preview
         self.workingDirectory = workingDirectory
+        self.agentPID = agentPID
         self.phase = phase
         self.isCommandTool = isCommandTool
         self.timestamp = timestamp
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.toolCallID = try container.decode(String.self, forKey: .toolCallID)
+        self.agentID = try container.decode(String.self, forKey: .agentID)
+        self.agentName = try container.decode(String.self, forKey: .agentName)
+        self.company = try container.decode(AICompany.self, forKey: .company)
+        self.conversationID = try container.decode(String.self, forKey: .conversationID)
+        self.toolName = try container.decode(String.self, forKey: .toolName)
+        self.preview = try container.decode(String.self, forKey: .preview)
+        self.workingDirectory = try container.decodeIfPresent(String.self, forKey: .workingDirectory)
+        self.agentPID = try container.decodeIfPresent(Int32.self, forKey: .agentPID)
+        self.phase = try container.decode(Phase.self, forKey: .phase)
+        self.isCommandTool = try container.decode(Bool.self, forKey: .isCommandTool)
+        self.timestamp = try container.decode(Date.self, forKey: .timestamp)
     }
 }
 

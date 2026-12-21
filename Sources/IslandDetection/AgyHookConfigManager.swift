@@ -110,7 +110,7 @@ public struct AgyHookConfigManager: Sendable {
     public func previewMergedJSON(
         hookBridgePath: String,
         approvalTimeoutSeconds: Int = 115,
-        approvalMode: ApprovalManagementMode = .smartManaged
+        approvalMode: ApprovalManagementMode = .notifyOnly
     ) throws -> String {
         let trimmedPath = hookBridgePath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPath.isEmpty else {
@@ -130,7 +130,7 @@ public struct AgyHookConfigManager: Sendable {
     public func install(
         hookBridgePath: String,
         approvalTimeoutSeconds: Int = 115,
-        approvalMode: ApprovalManagementMode = .smartManaged
+        approvalMode: ApprovalManagementMode = .notifyOnly
     ) throws -> URL? {
         let mergedJSON = try previewMergedJSON(
             hookBridgePath: hookBridgePath,

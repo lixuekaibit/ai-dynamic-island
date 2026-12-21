@@ -16,6 +16,8 @@ public struct InFlightToolRecord: Equatable, Sendable {
     public var toolName: String
     public var preview: String
     public var workingDirectory: String?
+    public var agentPID: Int32?
+    public var baselineChildPIDs: Set<Int32>
     public var isCommandTool: Bool
     public var startedAt: Date
     public var hasNotifiedStall: Bool
@@ -30,6 +32,8 @@ public struct InFlightToolRecord: Equatable, Sendable {
         toolName: String,
         preview: String,
         workingDirectory: String? = nil,
+        agentPID: Int32? = nil,
+        baselineChildPIDs: Set<Int32> = [],
         isCommandTool: Bool,
         startedAt: Date,
         hasNotifiedStall: Bool = false,
@@ -43,6 +47,8 @@ public struct InFlightToolRecord: Equatable, Sendable {
         self.toolName = toolName
         self.preview = preview
         self.workingDirectory = workingDirectory
+        self.agentPID = agentPID
+        self.baselineChildPIDs = baselineChildPIDs
         self.isCommandTool = isCommandTool
         self.startedAt = startedAt
         self.hasNotifiedStall = hasNotifiedStall
@@ -66,6 +72,7 @@ public struct IslandState: Equatable, Sendable {
     public var isUserAway: Bool
     public var hasUnseenAwayTasks: Bool
     public var inFlightTools: [String: InFlightToolRecord]
+    public var recentlyFinishedToolIDs: [String: Date]
 
     public init(
         allAgents: [String: AgentInstance] = [:],
@@ -79,7 +86,8 @@ public struct IslandState: Equatable, Sendable {
         retainedApprovals: [RetainedApprovalTask] = [],
         isUserAway: Bool = false,
         hasUnseenAwayTasks: Bool = false,
-        inFlightTools: [String: InFlightToolRecord] = [:]
+        inFlightTools: [String: InFlightToolRecord] = [:],
+        recentlyFinishedToolIDs: [String: Date] = [:]
     ) {
         self.allAgents = allAgents
         self.approvalQueue = approvalQueue
@@ -93,6 +101,7 @@ public struct IslandState: Equatable, Sendable {
         self.isUserAway = isUserAway
         self.hasUnseenAwayTasks = hasUnseenAwayTasks
         self.inFlightTools = inFlightTools
+        self.recentlyFinishedToolIDs = recentlyFinishedToolIDs
     }
 
     public var visibleRunningAgents: [AgentInstance] {
@@ -241,7 +250,7 @@ public struct IslandState: Equatable, Sendable {
     }
 
     public var hasInFlightCommandTool: Bool {
-        inFlightTools.values.contains { $0.isCommandTool && !$0.observedChildProcess && !$0.hasNotifiedStall }
+        inFlightTools.values.contains { $0.isCommandTool && !$0.observedChildProcess }
     }
 
     public var savedApprovalRuleCount: Int {
@@ -814,12 +823,20 @@ public struct IslandState: Equatable, Sendable {
         return .none
     }
 
-    public mutating func handleToolActivity(_ event: ToolActivityEvent) {
+    public mutating func handleToolActivity(
+        _ event: ToolActivityEvent,
+        baselineChildPIDs: Set<Int32> = []
+    ) {
         let trimmedID = event.toolCallID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedID.isEmpty else { return }
 
         switch event.phase {
         case .started:
+            // Protect against out-of-order socket delivery where PostToolUse beats PreToolUse.
+            if let finishedAt = recentlyFinishedToolIDs[trimmedID],
+               event.timestamp <= finishedAt.addingTimeInterval(5.0) {
+                return
+            }
             inFlightTools[trimmedID] = InFlightToolRecord(
                 toolCallID: trimmedID,
                 agentID: event.agentID,
@@ -829,10 +846,17 @@ public struct IslandState: Equatable, Sendable {
                 toolName: event.toolName,
                 preview: event.preview,
                 workingDirectory: event.workingDirectory,
+                agentPID: event.agentPID,
+                baselineChildPIDs: baselineChildPIDs,
                 isCommandTool: event.isCommandTool,
                 startedAt: event.timestamp
             )
         case .finished:
+            recentlyFinishedToolIDs[trimmedID] = event.timestamp
+            if recentlyFinishedToolIDs.count > 64 {
+                let cutoff = event.timestamp.addingTimeInterval(-30)
+                recentlyFinishedToolIDs = recentlyFinishedToolIDs.filter { $0.value >= cutoff }
+            }
             inFlightTools.removeValue(forKey: trimmedID)
             dismissExtensionNotice(id: Self.terminalWaitNoticeID(for: trimmedID))
         }
@@ -841,9 +865,26 @@ public struct IslandState: Equatable, Sendable {
     @discardableResult
     public mutating func detectStalledTools(
         now: Date = Date(),
-        nonCommandThreshold: TimeInterval = 2.5,
-        commandThreshold: TimeInterval = 2.5,
+        nonCommandThreshold: TimeInterval = 1.5,
+        commandThreshold: TimeInterval = 1.5,
         agentHasActiveChildProcess: (String) -> Bool = { _ in false }
+    ) -> [ExtensionNotice] {
+        detectStalledTools(
+            now: now,
+            nonCommandThreshold: nonCommandThreshold,
+            commandThreshold: commandThreshold,
+            recordHasNewChildProcess: { record in
+                agentHasActiveChildProcess(record.agentID)
+            }
+        )
+    }
+
+    @discardableResult
+    public mutating func detectStalledTools(
+        now: Date = Date(),
+        nonCommandThreshold: TimeInterval = 1.5,
+        commandThreshold: TimeInterval = 1.5,
+        recordHasNewChildProcess: (InFlightToolRecord) -> Bool
     ) -> [ExtensionNotice] {
         guard !inFlightTools.isEmpty else { return [] }
 
@@ -853,23 +894,31 @@ public struct IslandState: Equatable, Sendable {
 
         for id in sortedIDs {
             guard var record = inFlightTools[id] else { continue }
-            if liveApprovalIDs.contains(record.toolCallID) || record.hasNotifiedStall {
+            if liveApprovalIDs.contains(record.toolCallID) {
                 continue
             }
 
-            let elapsed = now.timeIntervalSince(record.startedAt)
             if record.isCommandTool {
                 if record.observedChildProcess {
                     continue
                 }
-                if agentHasActiveChildProcess(record.agentID) {
+                if recordHasNewChildProcess(record) {
                     record.observedChildProcess = true
                     inFlightTools[id] = record
+                    if record.hasNotifiedStall {
+                        dismissExtensionNotice(id: Self.terminalWaitNoticeID(for: record.toolCallID))
+                    }
                     continue
                 }
-                guard elapsed >= commandThreshold else { continue }
+                if record.hasNotifiedStall {
+                    continue
+                }
+                guard now.timeIntervalSince(record.startedAt) >= commandThreshold else { continue }
             } else {
-                guard elapsed >= nonCommandThreshold else { continue }
+                if record.hasNotifiedStall {
+                    continue
+                }
+                guard now.timeIntervalSince(record.startedAt) >= nonCommandThreshold else { continue }
             }
 
             record.hasNotifiedStall = true
@@ -889,6 +938,7 @@ public struct IslandState: Equatable, Sendable {
                 priority: .urgent,
                 style: .warning,
                 autoExpand: true,
+                persistUntilDismissed: true,
                 createdAt: now,
                 actionLabel: "聚焦终端",
                 actionPayload: "focus-agent:\(record.agentID)"
@@ -1624,7 +1674,10 @@ public final class IslandStore {
         )
     }
 
-    public func handleToolActivity(_ event: ToolActivityEvent) {
+    public func handleToolActivity(
+        _ event: ToolActivityEvent,
+        baselineChildPIDs: Set<Int32> = []
+    ) {
         let prevQueue = state.approvalQueue
         let prevRetained = state.retainedApprovals
         let prevNotices = state.extensionNotices
@@ -1639,7 +1692,7 @@ public final class IslandStore {
             wasShowingTarget = false
         }
 
-        state.handleToolActivity(event)
+        state.handleToolActivity(event, baselineChildPIDs: baselineChildPIDs)
         persistIfChanged(prevQueue: prevQueue, prevRetained: prevRetained, prevNotices: prevNotices)
         if wasShowingTarget {
             isExtensionAlertHovered = false
@@ -1650,9 +1703,26 @@ public final class IslandStore {
     @discardableResult
     public func detectStalledTools(
         now: Date = Date(),
-        nonCommandThreshold: TimeInterval = 2.5,
-        commandThreshold: TimeInterval = 2.5,
+        nonCommandThreshold: TimeInterval = 1.5,
+        commandThreshold: TimeInterval = 1.5,
         agentHasActiveChildProcess: (String) -> Bool = { _ in false }
+    ) -> [ExtensionNotice] {
+        detectStalledTools(
+            now: now,
+            nonCommandThreshold: nonCommandThreshold,
+            commandThreshold: commandThreshold,
+            recordHasNewChildProcess: { record in
+                agentHasActiveChildProcess(record.agentID)
+            }
+        )
+    }
+
+    @discardableResult
+    public func detectStalledTools(
+        now: Date = Date(),
+        nonCommandThreshold: TimeInterval = 1.5,
+        commandThreshold: TimeInterval = 1.5,
+        recordHasNewChildProcess: (InFlightToolRecord) -> Bool
     ) -> [ExtensionNotice] {
         let prevQueue = state.approvalQueue
         let prevRetained = state.retainedApprovals
@@ -1669,9 +1739,21 @@ public final class IslandStore {
             now: now,
             nonCommandThreshold: nonCommandThreshold,
             commandThreshold: commandThreshold,
-            agentHasActiveChildProcess: agentHasActiveChildProcess
+            recordHasNewChildProcess: recordHasNewChildProcess
         )
-        guard !generated.isEmpty else { return [] }
+
+        let currentAlertID: String?
+        if case .extensionAlert(let active) = state.presentationMode {
+            currentAlertID = active.id
+        } else {
+            currentAlertID = nil
+        }
+
+        if previousAlertID != nil && currentAlertID == nil {
+            cancelExtensionAlertTask()
+            isExtensionAlertHovered = false
+            syncApprovalAutoParkTimer()
+        }
 
         persistIfChanged(prevQueue: prevQueue, prevRetained: prevRetained, prevNotices: prevNotices, now: now)
         if case .extensionAlert(let presented) = state.presentationMode,
@@ -1932,6 +2014,11 @@ public final class IslandStore {
     private func scheduleExtensionAlertAutoDismiss(for noticeID: String) {
         cancelExtensionAlertTask()
         guard !isExtensionAlertHovered else {
+            return
+        }
+        if case .extensionAlert(let active) = state.presentationMode,
+           active.id == noticeID,
+           active.persistUntilDismissed {
             return
         }
         let duration = extensionAutoDismissDuration

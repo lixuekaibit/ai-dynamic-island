@@ -174,27 +174,27 @@ public struct AgentInstance: Identifiable, Hashable, Codable, Sendable {
 }
 
 public enum ApprovalManagementMode: String, CaseIterable, Hashable, Codable, Sendable {
-    case smartManaged = "smart"
     case notifyOnly = "notify-only"
+    case smartManaged = "smart"
     case strict = "strict"
 
     public var localizedTitle: String {
         switch self {
-        case .smartManaged:
-            return "智能托管模式（推荐）"
         case .notifyOnly:
-            return "仅兜底提醒模式"
+            return "卡点必提醒模式（推荐）"
+        case .smartManaged:
+            return "高危直批 + 卡点提醒"
         case .strict:
-            return "严格全拦截模式"
+            return "严格全拦截 + 卡点提醒"
         }
     }
 
     public var shortTitle: String {
         switch self {
-        case .smartManaged:
-            return "智能托管"
         case .notifyOnly:
-            return "仅兜底提醒"
+            return "卡点必提醒"
+        case .smartManaged:
+            return "高危直批"
         case .strict:
             return "严格全拦截"
         }
@@ -690,6 +690,7 @@ public struct ExtensionNotice: Identifiable, Hashable, Codable, Sendable {
     public var priority: NoticePriority
     public var style: NoticeStyle
     public var autoExpand: Bool
+    public var persistUntilDismissed: Bool
     public var createdAt: Date
     public var actionLabel: String?
     public var actionPayload: String?
@@ -704,6 +705,7 @@ public struct ExtensionNotice: Identifiable, Hashable, Codable, Sendable {
         case priority
         case style
         case autoExpand
+        case persistUntilDismissed
         case createdAt
         case actionLabel
         case actionPayload
@@ -719,6 +721,7 @@ public struct ExtensionNotice: Identifiable, Hashable, Codable, Sendable {
         priority: NoticePriority = .normal,
         style: NoticeStyle = .info,
         autoExpand: Bool = false,
+        persistUntilDismissed: Bool = false,
         createdAt: Date = Date(),
         actionLabel: String? = nil,
         actionPayload: String? = nil
@@ -732,6 +735,7 @@ public struct ExtensionNotice: Identifiable, Hashable, Codable, Sendable {
         self.priority = priority
         self.style = style
         self.autoExpand = autoExpand
+        self.persistUntilDismissed = persistUntilDismissed
         self.createdAt = createdAt
         self.actionLabel = actionLabel
         self.actionPayload = actionPayload
@@ -748,6 +752,7 @@ public struct ExtensionNotice: Identifiable, Hashable, Codable, Sendable {
         self.priority = try container.decode(NoticePriority.self, forKey: .priority)
         self.style = try container.decodeIfPresent(NoticeStyle.self, forKey: .style) ?? .info
         self.autoExpand = try container.decode(Bool.self, forKey: .autoExpand)
+        self.persistUntilDismissed = try container.decodeIfPresent(Bool.self, forKey: .persistUntilDismissed) ?? false
         self.createdAt = try container.decode(Date.self, forKey: .createdAt)
         self.actionLabel = try container.decodeIfPresent(String.self, forKey: .actionLabel)
         self.actionPayload = try container.decodeIfPresent(String.self, forKey: .actionPayload)

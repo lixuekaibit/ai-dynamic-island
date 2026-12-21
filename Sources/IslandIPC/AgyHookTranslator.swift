@@ -282,6 +282,7 @@ public enum AgyHookTranslator {
     public static func makeToolActivityEvent(
         from input: AgyHookInput,
         phase: ToolActivityEvent.Phase,
+        agentPID: Int32? = nil,
         now: Date = Date()
     ) -> ToolActivityEvent? {
         guard let toolCall = input.toolCall,
@@ -304,6 +305,7 @@ public enum AgyHookTranslator {
             toolName: toolName,
             preview: preview,
             workingDirectory: workingDirectory,
+            agentPID: agentPID,
             phase: phase,
             isCommandTool: ApprovalRiskClassifier.isCommandTool(toolName),
             timestamp: now
@@ -313,6 +315,7 @@ public enum AgyHookTranslator {
     public static func makeAgentInstance(
         from input: AgyHookInput,
         event: AgyHookEvent,
+        agentPID: Int32? = nil,
         now: Date = Date()
     ) -> AgentInstance {
         let conversationID = nonEmpty(input.conversationId) ?? "default"
@@ -343,6 +346,7 @@ public enum AgyHookTranslator {
             status: status,
             subtitle: subtitle,
             workspacePath: workspacePath,
+            processIdentifier: agentPID,
             lastUpdated: now,
             isDeepIntegrated: true,
             quickActionLabel: "聚焦终端"

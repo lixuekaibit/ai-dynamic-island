@@ -219,6 +219,7 @@ final class IslandSocketIPCTests: XCTestCase {
 
         let client = IslandSocketClient(socketPath: socketPath)
         try client.sendOneWay(.toolActivity(started))
+        _ = try await activities.waitForCount(1)
         try client.sendOneWay(.toolActivity(finished))
 
         let received = try await activities.waitForCount(2)

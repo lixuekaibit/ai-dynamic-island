@@ -332,22 +332,25 @@ final class SmartManagedApprovalTests: XCTestCase {
             conversationID: "conv-1",
             toolName: "read_file",
             preview: "/Users/dev/.gemini/config/hooks.json",
+            agentPID: 61054,
             phase: .started,
             isCommandTool: false,
             timestamp: fixedDate
         )
         state.handleToolActivity(readEvent)
 
-        // Before 2.5s threshold: no stall notice
-        XCTAssertTrue(state.detectStalledTools(now: fixedDate.addingTimeInterval(2.0)).isEmpty)
+        // Before 1.5s threshold: no stall notice
+        XCTAssertTrue(state.detectStalledTools(now: fixedDate.addingTimeInterval(1.0)).isEmpty)
 
-        // After 2.5s threshold: stall notice generated and presented
-        let generated = state.detectStalledTools(now: fixedDate.addingTimeInterval(2.6))
+        // After 1.5s threshold: persistent stall notice generated and presented
+        let generated = state.detectStalledTools(now: fixedDate.addingTimeInterval(1.6))
         XCTAssertEqual(generated.count, 1)
         XCTAssertEqual(generated[0].id, "terminal-wait:tc-read-1")
         XCTAssertEqual(generated[0].badgeText, "终端待确认")
+        XCTAssertTrue(generated[0].persistUntilDismissed)
         if case .extensionAlert(let active) = state.presentationMode {
             XCTAssertEqual(active.id, "terminal-wait:tc-read-1")
+            XCTAssertTrue(active.persistUntilDismissed)
         } else {
             XCTFail("Expected terminal-wait extension alert to be presented")
         }
@@ -361,7 +364,7 @@ final class SmartManagedApprovalTests: XCTestCase {
         XCTAssertTrue(state.extensionNotices.isEmpty)
         XCTAssertEqual(state.presentationMode, .collapsed)
 
-        // Command tool WITH an active child process must NOT false-alert
+        // Command tool WITH a newly spawned child process must NOT false-alert
         let buildEvent = ToolActivityEvent(
             toolCallID: "tc-build-1",
             agentID: "agy:conv-2",
@@ -370,19 +373,20 @@ final class SmartManagedApprovalTests: XCTestCase {
             conversationID: "conv-2",
             toolName: "run_command",
             preview: "swift build",
+            agentPID: 61054,
             phase: .started,
             isCommandTool: true,
             timestamp: fixedDate
         )
-        state.handleToolActivity(buildEvent)
+        state.handleToolActivity(buildEvent, baselineChildPIDs: [61057])
         let whileRunning = state.detectStalledTools(
             now: fixedDate.addingTimeInterval(10.0),
-            agentHasActiveChildProcess: { $0 == "agy:conv-2" }
+            recordHasNewChildProcess: { $0.toolCallID == "tc-build-1" }
         )
         XCTAssertTrue(whileRunning.isEmpty)
         XCTAssertEqual(state.inFlightTools["tc-build-1"]?.observedChildProcess, true)
 
-        // Command tool WITHOUT child process DOES alert after threshold, and Stop clears it
+        // Command tool with ONLY baseline MCP child DOES alert at 1.5s, and auto-dismisses once a new child spawns
         let promptCmdEvent = ToolActivityEvent(
             toolCallID: "tc-cmd-prompt",
             agentID: "agy:conv-3",
@@ -390,18 +394,34 @@ final class SmartManagedApprovalTests: XCTestCase {
             company: .google,
             conversationID: "conv-3",
             toolName: "run_command",
-            preview: "git commit -m test",
+            preview: "git add . && git commit -m test",
+            agentPID: 61054,
             phase: .started,
             isCommandTool: true,
             timestamp: fixedDate
         )
-        state.handleToolActivity(promptCmdEvent)
+        state.handleToolActivity(promptCmdEvent, baselineChildPIDs: [61057])
         let cmdStalled = state.detectStalledTools(
-            now: fixedDate.addingTimeInterval(3.0),
-            agentHasActiveChildProcess: { _ in false }
+            now: fixedDate.addingTimeInterval(1.6),
+            recordHasNewChildProcess: { _ in false }
         )
         XCTAssertEqual(cmdStalled.map(\.id), ["terminal-wait:tc-cmd-prompt"])
+        if case .extensionAlert(let active) = state.presentationMode {
+            XCTAssertEqual(active.id, "terminal-wait:tc-cmd-prompt")
+        } else {
+            XCTFail("Expected stalled command alert to be visible")
+        }
 
+        // User approves in terminal -> new zsh child process spawns -> alert auto-dismisses immediately
+        _ = state.detectStalledTools(
+            now: fixedDate.addingTimeInterval(3.0),
+            recordHasNewChildProcess: { $0.toolCallID == "tc-cmd-prompt" }
+        )
+        XCTAssertEqual(state.inFlightTools["tc-cmd-prompt"]?.observedChildProcess, true)
+        XCTAssertFalse(state.extensionNotices.contains(where: { $0.id == "terminal-wait:tc-cmd-prompt" }))
+        XCTAssertEqual(state.presentationMode, .collapsed)
+
+        // Stop cleans up remaining in-flight tools
         state.upsertAgent(
             AgentInstance(
                 id: "agy:conv-3",
@@ -417,6 +437,48 @@ final class SmartManagedApprovalTests: XCTestCase {
             emitCompletionAlert: false
         )
         XCTAssertNil(state.inFlightTools["tc-cmd-prompt"])
-        XCTAssertFalse(state.extensionNotices.contains(where: { $0.id == "terminal-wait:tc-cmd-prompt" }))
+    }
+
+    @MainActor
+    func testPersistentTerminalWaitAlertDoesNotAutoCollapseAfterShortTimeout() async {
+        let store = IslandStore(
+            extensionAutoDismissDuration: .milliseconds(40),
+            approvalAutoParkDuration: nil,
+            approvalExpirationSweepInterval: nil
+        )
+        let event = ToolActivityEvent(
+            toolCallID: "tc-persist-1",
+            agentID: "agy:conv-p",
+            agentName: "agy CLI",
+            company: .google,
+            conversationID: "conv-p",
+            toolName: "run_command",
+            preview: "git commit -m persist",
+            agentPID: 61054,
+            phase: .started,
+            isCommandTool: true,
+            timestamp: fixedDate
+        )
+        store.handleToolActivity(event, baselineChildPIDs: [61057])
+        _ = store.detectStalledTools(
+            now: fixedDate.addingTimeInterval(2.0),
+            recordHasNewChildProcess: { _ in false }
+        )
+
+        try? await Task.sleep(for: .milliseconds(100))
+
+        // Still visible because persistUntilDismissed == true
+        if case .extensionAlert(let active) = store.presentationMode {
+            XCTAssertEqual(active.id, "terminal-wait:tc-persist-1")
+        } else {
+            XCTFail("Expected persistent terminal-wait alert to stay visible")
+        }
+
+        // Unblocked when new child spawns -> collapses immediately
+        _ = store.detectStalledTools(
+            now: fixedDate.addingTimeInterval(3.0),
+            recordHasNewChildProcess: { $0.toolCallID == "tc-persist-1" }
+        )
+        XCTAssertEqual(store.presentationMode, .collapsed)
     }
 }
