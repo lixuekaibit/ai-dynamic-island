@@ -140,6 +140,54 @@ final class TerminalMetadataTests: XCTestCase {
         XCTAssertTrue(TerminalMetadataParser.parseZellijListPanesJSON(Data("not-json".utf8)).isEmpty)
     }
 
+    func testParseZellijListPanesJSONParsesProgramStatusWithAntigravityPreference() {
+        let json = """
+        [
+          {
+            "id": 10,
+            "is_plugin": false,
+            "title": "pane-10",
+            "tab_id": 0,
+            "program_status": [
+              {"app": "shell", "state": "idle", "title": "zsh prompt"},
+              {"app": "Antigravity", "state": "working", "title": "Refactor tree hierarchy"}
+            ]
+          },
+          {
+            "id": 11,
+            "is_plugin": false,
+            "title": "pane-11",
+            "tab_id": 0,
+            "program_status": [
+              {"app": "helper", "state": "idle", "title": "   "},
+              {"app": "claude", "state": "thinking", "title": "Review diff"}
+            ]
+          },
+          {
+            "id": 12,
+            "is_plugin": false,
+            "title": "pane-12",
+            "tab_id": 1,
+            "program_status": [
+              {"app": "helper", "state": "idle", "title": ""}
+            ]
+          }
+        ]
+        """
+
+        let parsed = TerminalMetadataParser.parseZellijListPanesJSON(Data(json.utf8))
+        XCTAssertEqual(parsed.count, 3)
+
+        XCTAssertEqual(parsed["10"]?.programTitle, "Refactor tree hierarchy")
+        XCTAssertEqual(parsed["10"]?.programState, "working")
+
+        XCTAssertEqual(parsed["11"]?.programTitle, "Review diff")
+        XCTAssertEqual(parsed["11"]?.programState, "thinking")
+
+        XCTAssertNil(parsed["12"]?.programTitle)
+        XCTAssertNil(parsed["12"]?.programState)
+    }
+
     func testParseTmuxListPanesOutputAndExtractSocketPath() {
         let output = [
             "%0\tagy left\tcore\tdev\t2",
@@ -278,7 +326,9 @@ final class TerminalMetadataTests: XCTestCase {
                         paneTitle: "agy 1",
                         tabName: "󰆍 01:CORE",
                         sessionName: "work",
-                        isSplitPane: true
+                        isSplitPane: true,
+                        programTitle: "Implement 3-level tree",
+                        programState: "working"
                     ),
                     "3": ResolvedMultiplexerPane(
                         paneID: "3",
@@ -316,6 +366,8 @@ final class TerminalMetadataTests: XCTestCase {
         XCTAssertEqual(agy1?.paneTitle, "agy 1")
         XCTAssertEqual(agy1?.tabName, "󰆍 01:CORE")
         XCTAssertEqual(agy1?.isSplitPane, true)
+        XCTAssertEqual(agy1?.programTitle, "Implement 3-level tree")
+        XCTAssertEqual(agy1?.programState, "working")
         XCTAssertEqual(agy1?.displayBadge, "agy 1")
         XCTAssertEqual(agy1?.tty, "ttys001")
 
@@ -494,5 +546,97 @@ final class TerminalMetadataTests: XCTestCase {
         XCTAssertEqual(WindowFocusActivator.terminalBundleIdentifier(for: "VS Code"), "com.microsoft.VSCode")
         XCTAssertNil(WindowFocusActivator.terminalBundleIdentifier(for: "UnknownTerm"))
         XCTAssertNil(WindowFocusActivator.terminalBundleIdentifier(for: nil))
+    }
+
+    func testDetectorSetsAgyStatusRunningWhenZellijProgramStateIsWorkingAndActiveWhenIdle() {
+        let query = StubMetadataProcessQuery(
+            cliProcesses: [
+                ObservedProcess(
+                    pid: 50,
+                    executableName: "zellij",
+                    executablePath: "/opt/homebrew/bin/zellij"
+                ),
+                ObservedProcess(
+                    pid: 401,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["agy", "agentview"],
+                    workingDirectory: "/Users/dev/workspace/repo",
+                    environment: [
+                        "TERM_PROGRAM": "ghostty",
+                        "ZELLIJ": "0",
+                        "ZELLIJ_SESSION_NAME": "work",
+                        "ZELLIJ_PANE_ID": "0"
+                    ]
+                ),
+                ObservedProcess(
+                    pid: 402,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["agy"],
+                    workingDirectory: "/Users/dev/workspace/repo",
+                    environment: [
+                        "TERM_PROGRAM": "ghostty",
+                        "ZELLIJ": "0",
+                        "ZELLIJ_SESSION_NAME": "work",
+                        "ZELLIJ_PANE_ID": "1"
+                    ]
+                ),
+                ObservedProcess(
+                    pid: 403,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["agy"],
+                    workingDirectory: "/Users/dev/workspace/repo",
+                    environment: [
+                        "TERM_PROGRAM": "ghostty",
+                        "ZELLIJ": "0",
+                        "ZELLIJ_SESSION_NAME": "work",
+                        "ZELLIJ_PANE_ID": "2"
+                    ]
+                )
+            ]
+        )
+
+        let resolver = StubTerminalMetadataResolver(
+            zellijResponses: [
+                "work": [
+                    "0": ResolvedMultiplexerPane(
+                        paneID: "0",
+                        paneTitle: "agy 1",
+                        tabName: "CORE",
+                        sessionName: "work",
+                        isSplitPane: true,
+                        programTitle: "Active Task",
+                        programState: "Working"
+                    ),
+                    "1": ResolvedMultiplexerPane(
+                        paneID: "1",
+                        paneTitle: "agy 2",
+                        tabName: "CORE",
+                        sessionName: "work",
+                        isSplitPane: true,
+                        programTitle: "Idle Task",
+                        programState: "Idle"
+                    ),
+                    "2": ResolvedMultiplexerPane(
+                        paneID: "2",
+                        paneTitle: "agy 3",
+                        tabName: "CORE",
+                        sessionName: "work",
+                        isSplitPane: true,
+                        programTitle: nil,
+                        programState: nil
+                    )
+                ]
+            ]
+        )
+
+        let agents = RunningAIDetector(query: query, terminalMetadataResolver: resolver).detectRunningCLIAgents()
+        let byID = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, $0) })
+
+        XCTAssertEqual(byID["cli:agy:401"]?.status, .running)
+        XCTAssertEqual(byID["cli:agy:402"]?.status, .active)
+        XCTAssertEqual(byID["cli:agy:403"]?.status, .active)
     }
 }

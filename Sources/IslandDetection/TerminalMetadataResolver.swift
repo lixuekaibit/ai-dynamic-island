@@ -7,19 +7,25 @@ public struct ResolvedMultiplexerPane: Hashable, Sendable {
     public var tabName: String?
     public var sessionName: String?
     public var isSplitPane: Bool
+    public var programTitle: String?
+    public var programState: String?
 
     public init(
         paneID: String,
         paneTitle: String? = nil,
         tabName: String? = nil,
         sessionName: String? = nil,
-        isSplitPane: Bool = false
+        isSplitPane: Bool = false,
+        programTitle: String? = nil,
+        programState: String? = nil
     ) {
         self.paneID = paneID
         self.paneTitle = paneTitle
         self.tabName = tabName
         self.sessionName = sessionName
         self.isSplitPane = isSplitPane
+        self.programTitle = programTitle
+        self.programState = programState
     }
 }
 
@@ -36,6 +42,12 @@ public protocol TerminalMetadataResolving: Sendable {
 }
 
 public enum TerminalMetadataParser {
+    private struct ProgramStatusRecord: Decodable {
+        let app: String?
+        let state: String?
+        let title: String?
+    }
+
     private struct ZellijPaneRecord: Decodable {
         let id: Int
         let isPlugin: Bool?
@@ -44,6 +56,7 @@ public enum TerminalMetadataParser {
         let tabPosition: Int?
         let tabName: String?
         let exited: Bool?
+        let programStatus: [ProgramStatusRecord]?
 
         private enum CodingKeys: String, CodingKey {
             case id
@@ -53,6 +66,7 @@ public enum TerminalMetadataParser {
             case tabPosition = "tab_position"
             case tabName = "tab_name"
             case exited
+            case programStatus = "program_status"
         }
     }
 
@@ -79,12 +93,15 @@ public enum TerminalMetadataParser {
             let paneID = String(record.id)
             let tabKey = record.tabID ?? record.tabPosition ?? -1
             let panesInTab = paneCountsByTab[tabKey] ?? 1
+            let program = extractProgramStatus(from: record.programStatus)
             resolved[paneID] = ResolvedMultiplexerPane(
                 paneID: paneID,
                 paneTitle: trimmedNonEmpty(record.title),
                 tabName: trimmedNonEmpty(record.tabName),
                 sessionName: nil,
-                isSplitPane: panesInTab > 1
+                isSplitPane: panesInTab > 1,
+                programTitle: program.title,
+                programState: program.state
             )
         }
 
@@ -127,6 +144,26 @@ public enum TerminalMetadataParser {
             return nil
         }
         return trimmedNonEmpty(String(firstField))
+    }
+
+    private static func extractProgramStatus(
+        from statuses: [ProgramStatusRecord]?
+    ) -> (title: String?, state: String?) {
+        guard let statuses, !statuses.isEmpty else {
+            return (nil, nil)
+        }
+        let preferred = statuses.first {
+            trimmedNonEmpty($0.app)?.lowercased() == "antigravity"
+        } ?? statuses.first {
+            trimmedNonEmpty($0.title) != nil
+        }
+        guard let preferred else {
+            return (nil, nil)
+        }
+        return (
+            title: trimmedNonEmpty(preferred.title),
+            state: trimmedNonEmpty(preferred.state)
+        )
     }
 
     private static func trimmedNonEmpty(_ value: String?) -> String? {

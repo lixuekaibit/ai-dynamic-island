@@ -60,7 +60,8 @@ public struct IslandRootView: View {
             runningCompanyCount: companyCount,
             screen: displayContext.screenMetrics,
             hasWorkingAgent: store.hasWorkingAgent,
-            hasPendingApprovals: hasPendingApprovals
+            hasPendingApprovals: hasPendingApprovals,
+            expandedHeight: store.preferredExpandedHeight
         )
         let earRadius = Self.earRadius(for: layout.attachmentStyle)
         let topMargin = Self.topMargin(for: layout.attachmentStyle)

@@ -76,6 +76,9 @@ public struct IslandState: Equatable, Sendable {
     public var hasUnseenAwayTasks: Bool
     public var inFlightTools: [String: InFlightToolRecord]
     public var recentlyFinishedToolIDs: [String: Date]
+    public var currentConversationIDByPID: [Int32: String]
+    public var conversationTitleByID: [String: String]
+    public var discoveredSubagentsByParentID: [String: [AgentSubagentNode]]
 
     public init(
         allAgents: [String: AgentInstance] = [:],
@@ -90,7 +93,10 @@ public struct IslandState: Equatable, Sendable {
         isUserAway: Bool = false,
         hasUnseenAwayTasks: Bool = false,
         inFlightTools: [String: InFlightToolRecord] = [:],
-        recentlyFinishedToolIDs: [String: Date] = [:]
+        recentlyFinishedToolIDs: [String: Date] = [:],
+        currentConversationIDByPID: [Int32: String] = [:],
+        conversationTitleByID: [String: String] = [:],
+        discoveredSubagentsByParentID: [String: [AgentSubagentNode]] = [:]
     ) {
         self.allAgents = allAgents
         self.approvalQueue = approvalQueue
@@ -105,145 +111,1151 @@ public struct IslandState: Equatable, Sendable {
         self.hasUnseenAwayTasks = hasUnseenAwayTasks
         self.inFlightTools = inFlightTools
         self.recentlyFinishedToolIDs = recentlyFinishedToolIDs
+        self.currentConversationIDByPID = currentConversationIDByPID
+        self.conversationTitleByID = conversationTitleByID
+        self.discoveredSubagentsByParentID = discoveredSubagentsByParentID
     }
 
-    public var visibleRunningAgents: [AgentInstance] {
-        let liveAgents = allAgents.values.filter { $0.status.isLiveRunning }
+    public var visibleAgentTree: [AgentTreeNode] {
+        var nodes: [AgentTreeNode] = []
 
-        let sortedLive = liveAgents.sorted { lhs, rhs in
-            if lhs.isDeepIntegrated != rhs.isDeepIntegrated {
-                return lhs.isDeepIntegrated
-            }
-            if lhs.company.sortPriority != rhs.company.sortPriority {
-                return lhs.company.sortPriority < rhs.company.sortPriority
-            }
-            let nameOrder = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
-            if nameOrder != .orderedSame {
-                return nameOrder == .orderedAscending
-            }
-            return lhs.id < rhs.id
-        }
-
-        // Track live deep-integrated agy socket sessions so matching process-scanned
-        // fallback agy rows are superseded in real time without losing idle terminals
-        // after Stop or extra terminals in the same directory.
-        struct DeepEntry {
-            let index: Int
-            let pid: Int32?
-            let normalizedPath: String?
-        }
-
-        var deepEntries: [DeepEntry] = []
-        for (index, agent) in sortedLive.enumerated()
-        where agent.source == .agyCLI && agent.isDeepIntegrated {
-            deepEntries.append(
-                DeepEntry(
-                    index: index,
-                    pid: agent.processIdentifier,
-                    normalizedPath: Self.normalizedWorkspacePath(agent.workspacePath)
+        // 1. Non-agy agents remain flat Level-1 roots.
+        for agent in allAgents.values where agent.source != .agyCLI && agent.status.isLiveRunning {
+            nodes.append(
+                AgentTreeNode(
+                    id: agent.id,
+                    agent: agent,
+                    conversations: [],
+                    isAgentView: false
                 )
             )
         }
 
-        var matchedDeepIndices = Set<Int>()
-        var supersededIndices = Set<Int>()
-        var enrichedDeepTerminalByIndex: [Int: TerminalSessionInfo] = [:]
-        var stage1aCandidates: [(index: Int, path: String?)] = []
+        // 2. Partition agyCLI agents into fallback OS processes and deep hook entries.
+        let fallbacks = allAgents.values
+            .filter { $0.source == .agyCLI && !$0.isDeepIntegrated && $0.status.isLiveRunning }
+            .sorted { lhs, rhs in
+                let lhsPID = lhs.processIdentifier ?? Int32.max
+                let rhsPID = rhs.processIdentifier ?? Int32.max
+                if lhsPID != rhsPID {
+                    return lhsPID < rhsPID
+                }
+                return lhs.id < rhs.id
+            }
 
-        // Stage 0: Exact PID match takes top priority and enriches terminal info with the
-        // freshest scanned metadata (e.g. renamed Zellij pane titles).
-        for (index, agent) in sortedLive.enumerated()
-        where agent.source == .agyCLI && !agent.isDeepIntegrated {
-            if let fallbackPID = agent.processIdentifier,
-               let deepEntry = deepEntries.first(where: {
-                   !matchedDeepIndices.contains($0.index) && $0.pid == fallbackPID
+        struct RootBucket {
+            let bucketKey: String
+            var fallback: AgentInstance?
+            var attachedDeep: [AgentInstance] = []
+            var attachedSubagents: [AgentInstance] = []
+
+            var knownPID: Int32? {
+                if let pid = fallback?.processIdentifier {
+                    return pid
+                }
+                return attachedDeep.first(where: { $0.processIdentifier != nil })?.processIdentifier
+            }
+
+            var terminalInfo: TerminalSessionInfo? {
+                fallback?.terminalInfo
+                    ?? attachedDeep.first(where: { $0.terminalInfo != nil })?.terminalInfo
+            }
+
+            var normalizedWorkspacePath: String? {
+                IslandState.normalizedWorkspacePath(fallback?.workspacePath)
+                    ?? attachedDeep.compactMap { IslandState.normalizedWorkspacePath($0.workspacePath) }.first
+            }
+        }
+
+        var buckets: [RootBucket] = fallbacks.map {
+            RootBucket(bucketKey: $0.id, fallback: $0)
+        }
+        var bucketIndexByPID: [Int32: Int] = [:]
+        var fallbackBucketIndices: [Int] = []
+        fallbackBucketIndices.reserveCapacity(buckets.count)
+        for (idx, bucket) in buckets.enumerated() {
+            fallbackBucketIndices.append(idx)
+            if let pid = bucket.fallback?.processIdentifier, bucketIndexByPID[pid] == nil {
+                bucketIndexByPID[pid] = idx
+            }
+        }
+
+        let deepEntries = allAgents.values
+            .filter { $0.source == .agyCLI && $0.isDeepIntegrated }
+            .sorted { lhs, rhs in
+                let lhsPriority = Self.statusUrgency(lhs.status)
+                let rhsPriority = Self.statusUrgency(rhs.status)
+                if lhsPriority != rhsPriority {
+                    return lhsPriority < rhsPriority
+                }
+                if lhs.lastUpdated != rhs.lastUpdated {
+                    return lhs.lastUpdated > rhs.lastUpdated
+                }
+                return lhs.id < rhs.id
+            }
+
+        var deepNonSubagentWithPID: [AgentInstance] = []
+        var deepNonSubagentWithoutPID: [AgentInstance] = []
+        var liveSubagents: [AgentInstance] = []
+
+        for agent in deepEntries {
+            if agent.isSubagent {
+                if agent.status.isWorking || agent.status == .waitingApproval {
+                    liveSubagents.append(agent)
+                }
+                continue
+            }
+            if let pid = agent.processIdentifier {
+                let isTrackedCurrent = Self.resolvedConversationID(for: agent)
+                    .map { currentConversationIDByPID[pid] == $0 } ?? false
+                if agent.status.isLiveRunning || isTrackedCurrent {
+                    deepNonSubagentWithPID.append(agent)
+                }
+            } else if agent.status.isLiveRunning {
+                deepNonSubagentWithoutPID.append(agent)
+            }
+        }
+
+        // Pass 1: Attach PID-bearing deep conversations strictly to their exact PID root.
+        for agent in deepNonSubagentWithPID {
+            guard let pid = agent.processIdentifier else { continue }
+            if let idx = bucketIndexByPID[pid] {
+                buckets[idx].attachedDeep.append(agent)
+            } else if agent.status.isLiveRunning {
+                let newIndex = buckets.count
+                buckets.append(
+                    RootBucket(
+                        bucketKey: "cli:agy:\(pid)",
+                        fallback: nil,
+                        attachedDeep: [agent]
+                    )
+                )
+                bucketIndexByPID[pid] = newIndex
+            }
+        }
+
+        // Pass 2: Attach nil-PID deep conversations across staged priority rules.
+        func preferredEmptyFallbackIndex(
+            for agent: AgentInstance,
+            matching predicate: (Int) -> Bool = { _ in true },
+            preferAgentViewWhenUnmatchedWorkspace: Bool = false
+        ) -> Int? {
+            let candidates = fallbackBucketIndices.filter { idx in
+                buckets[idx].attachedDeep.isEmpty && predicate(idx)
+            }
+            guard !candidates.isEmpty else { return nil }
+            let wantsWorking = agent.status.isWorking
+            if preferAgentViewWhenUnmatchedWorkspace {
+                let agentPath = Self.normalizedWorkspacePath(agent.workspacePath)
+                let agentMatchesAnyFallback = agentPath.map { path in
+                    fallbackBucketIndices.contains { idx in
+                        guard let fbPath = Self.normalizedWorkspacePath(buckets[idx].fallback?.workspacePath) else {
+                            return false
+                        }
+                        return Self.pathsAreRelated(path, fbPath)
+                    }
+                } ?? false
+                if !agentMatchesAnyFallback {
+                    if let match = candidates.first(where: { idx in
+                        (buckets[idx].fallback?.isAgentViewSession ?? false)
+                            && Self.isProgramWorking(buckets[idx].terminalInfo) == wantsWorking
+                    }) {
+                        return match
+                    }
+                    if let match = candidates.first(where: { idx in
+                        buckets[idx].fallback?.isAgentViewSession ?? false
+                    }) {
+                        return match
+                    }
+                }
+            }
+            if let match = candidates.first(where: { idx in
+                Self.isProgramWorking(buckets[idx].terminalInfo) == wantsWorking
+            }) {
+                return match
+            }
+            if wantsWorking,
+               let match = candidates.first(where: { idx in
+                   buckets[idx].fallback?.isAgentViewSession ?? false
                }) {
-                matchedDeepIndices.insert(deepEntry.index)
-                supersededIndices.insert(index)
-                if let scannedTerm = agent.terminalInfo {
-                    let current = enrichedDeepTerminalByIndex[deepEntry.index]
-                        ?? sortedLive[deepEntry.index].terminalInfo
-                    enrichedDeepTerminalByIndex[deepEntry.index] = current?.enriched(with: scannedTerm)
-                        ?? scannedTerm
+                return match
+            }
+            return candidates.first
+        }
+
+        // Pass 2a: Program Title match (locks shared-server conversations to their exact Zellij pane).
+        var unmatchedAfterTitle: [AgentInstance] = []
+        for agent in deepNonSubagentWithoutPID {
+            if let agentTitle = Self.deepAgentTitleForMatching(
+                agent,
+                conversationTitleByID: conversationTitleByID
+            ) {
+                let matchingIndices = buckets.indices.filter { bucketIdx in
+                    guard let progTitle = buckets[bucketIdx].terminalInfo?.programTitle else {
+                        return false
+                    }
+                    return Self.titlesMatch(progTitle, agentTitle)
+                }
+                if !matchingIndices.isEmpty {
+                    let wantsWorking = agent.status.isWorking
+                    let agentPath = Self.normalizedWorkspacePath(agent.workspacePath)
+                    let matchesWS: (Int) -> Bool = { idx in
+                        guard let agentPath,
+                              let bucketPath = buckets[idx].normalizedWorkspacePath else {
+                            return false
+                        }
+                        return Self.pathsAreRelated(agentPath, bucketPath)
+                    }
+                    let chosenIdx = matchingIndices.first(where: {
+                        buckets[$0].attachedDeep.isEmpty
+                            && Self.isProgramWorking(buckets[$0].terminalInfo) == wantsWorking
+                    })
+                    ?? matchingIndices.first(where: { buckets[$0].attachedDeep.isEmpty })
+                    ?? matchingIndices.first(where: matchesWS)
+                    ?? matchingIndices[0]
+                    buckets[chosenIdx].attachedDeep.append(agent)
+                    continue
+                }
+            }
+            unmatchedAfterTitle.append(agent)
+        }
+
+        // Pass 2b: Pane match.
+        var unmatchedAfterPane: [AgentInstance] = []
+        for agent in unmatchedAfterTitle {
+            if let agentTerm = agent.terminalInfo,
+               TerminalSessionInfo.nonEmpty(agentTerm.paneID) != nil,
+               let idx = buckets.indices.first(where: { bucketIdx in
+                   guard let candidateTerm = buckets[bucketIdx].terminalInfo else {
+                       return false
+                   }
+                   return agentTerm.matchesPane(of: candidateTerm)
+               }) {
+                buckets[idx].attachedDeep.append(agent)
+            } else {
+                unmatchedAfterPane.append(agent)
+            }
+        }
+
+        // Pass 2c: Exact workspace match.
+        var unmatchedAfterExactWS: [AgentInstance] = []
+        for agent in unmatchedAfterPane {
+            if let agentPath = Self.normalizedWorkspacePath(agent.workspacePath) {
+                let exactMatchesPredicate: (Int) -> Bool = { idx in
+                    Self.normalizedWorkspacePath(buckets[idx].fallback?.workspacePath) == agentPath
+                }
+                let emptyExactCandidates = fallbackBucketIndices.filter {
+                    buckets[$0].attachedDeep.isEmpty && exactMatchesPredicate($0)
+                }
+                let allEmptyExplicitlyIdle = !emptyExactCandidates.isEmpty
+                    && emptyExactCandidates.allSatisfy { Self.isProgramExplicitlyIdle(buckets[$0].terminalInfo) }
+                if agent.status.isWorking,
+                   allEmptyExplicitlyIdle,
+                   let activeAgentViewIdx = fallbackBucketIndices.first(where: { idx in
+                       (buckets[idx].fallback?.isAgentViewSession ?? false)
+                           && exactMatchesPredicate(idx)
+                           && (Self.isProgramWorking(buckets[idx].terminalInfo) || !buckets[idx].attachedDeep.isEmpty)
+                   }) {
+                    buckets[activeAgentViewIdx].attachedDeep.append(agent)
+                    continue
+                }
+                if let idx = preferredEmptyFallbackIndex(for: agent, matching: exactMatchesPredicate) {
+                    buckets[idx].attachedDeep.append(agent)
+                    continue
+                }
+            }
+            unmatchedAfterExactWS.append(agent)
+        }
+
+        // Pass 2d: Related workspace match.
+        var unmatchedAfterRelatedWS: [AgentInstance] = []
+        for agent in unmatchedAfterExactWS {
+            if let agentPath = Self.normalizedWorkspacePath(agent.workspacePath),
+               let idx = preferredEmptyFallbackIndex(
+                   for: agent,
+                   matching: { bucketIdx in
+                       guard let fallbackPath = Self.normalizedWorkspacePath(buckets[bucketIdx].fallback?.workspacePath) else {
+                           return false
+                       }
+                       return Self.pathsAreRelated(agentPath, fallbackPath)
+                   }
+               ) {
+                buckets[idx].attachedDeep.append(agent)
+            } else {
+                unmatchedAfterRelatedWS.append(agent)
+            }
+        }
+
+        // Pass 2e: Remaining unmatched nil-PID deep conversations.
+        for agent in unmatchedAfterRelatedWS {
+            let emptyCandidates = fallbackBucketIndices.filter { buckets[$0].attachedDeep.isEmpty }
+            let allEmptyExplicitlyIdle = !emptyCandidates.isEmpty
+                && emptyCandidates.allSatisfy { Self.isProgramExplicitlyIdle(buckets[$0].terminalInfo) }
+            if agent.status.isWorking,
+               allEmptyExplicitlyIdle,
+               let activeAgentViewIdx = fallbackBucketIndices.first(where: { idx in
+                   (buckets[idx].fallback?.isAgentViewSession ?? false)
+                       && (Self.isProgramWorking(buckets[idx].terminalInfo) || !buckets[idx].attachedDeep.isEmpty)
+               }) {
+                buckets[activeAgentViewIdx].attachedDeep.append(agent)
+            } else if let idx = preferredEmptyFallbackIndex(
+                for: agent,
+                preferAgentViewWhenUnmatchedWorkspace: true
+            ) {
+                buckets[idx].attachedDeep.append(agent)
+            } else if !fallbackBucketIndices.isEmpty {
+                let agentPath = Self.normalizedWorkspacePath(agent.workspacePath)
+                let matchesWS: (Int) -> Bool = { idx in
+                    guard let agentPath,
+                          let fbPath = Self.normalizedWorkspacePath(buckets[idx].fallback?.workspacePath) else {
+                        return false
+                    }
+                    return Self.pathsAreRelated(agentPath, fbPath)
+                }
+                let agentViewIndices = fallbackBucketIndices.filter {
+                    buckets[$0].fallback?.isAgentViewSession ?? false
+                }
+                if let idx = agentViewIndices.first(where: { matchesWS($0) || Self.isProgramWorking(buckets[$0].terminalInfo) })
+                    ?? agentViewIndices.first
+                    ?? fallbackBucketIndices.first(where: matchesWS)
+                    ?? fallbackBucketIndices.first {
+                    buckets[idx].attachedDeep.append(agent)
                 }
             } else {
-                stage1aCandidates.append(
-                    (index: index, path: Self.normalizedWorkspacePath(agent.workspacePath))
+                buckets.append(
+                    RootBucket(
+                        bucketKey: agent.id,
+                        fallback: nil,
+                        attachedDeep: [agent]
+                    )
                 )
             }
         }
 
-        // Stage 1a: Prefer exact workspace matches before prefix matches so nested/sibling
-        // workspaces stay accurate regardless of process sort order.
-        var unmatchedFallbackEntries: [(index: Int, path: String?)] = []
-        for entry in stage1aCandidates {
-            if let fallbackPath = entry.path,
-               let deepEntry = deepEntries.first(where: {
-                   !matchedDeepIndices.contains($0.index) && $0.normalizedPath == fallbackPath
+        // Pass 3: Attach live Level-3 subagents without creating spurious Level-1 roots.
+        for subagent in liveSubagents {
+            let parentConvID = TerminalSessionInfo.nonEmpty(subagent.parentConversationID)
+            if let parentConvID,
+               let idx = buckets.indices.first(where: { bucketIdx in
+                   buckets[bucketIdx].attachedDeep.contains {
+                       Self.resolvedConversationID(for: $0) == parentConvID
+                   }
                }) {
-                matchedDeepIndices.insert(deepEntry.index)
-                supersededIndices.insert(entry.index)
-                if let scannedTerm = sortedLive[entry.index].terminalInfo {
-                    let current = enrichedDeepTerminalByIndex[deepEntry.index]
-                        ?? sortedLive[deepEntry.index].terminalInfo
-                    if current == nil || TerminalSessionInfo.nonEmpty(current?.paneTitle) == nil {
-                        enrichedDeepTerminalByIndex[deepEntry.index] = current?.enriched(with: scannedTerm)
-                            ?? scannedTerm
-                    }
-                }
-            } else {
-                unmatchedFallbackEntries.append(entry)
+                buckets[idx].attachedSubagents.append(subagent)
+                continue
             }
-        }
-
-        // Stage 1b: Match remaining scoped fallbacks against parent/subdirectory deep sessions.
-        var stillUnmatchedIndices: [Int] = []
-        stillUnmatchedIndices.reserveCapacity(unmatchedFallbackEntries.count)
-        for entry in unmatchedFallbackEntries {
-            if let fallbackPath = entry.path,
-               let deepEntry = deepEntries.first(where: {
-                   guard !matchedDeepIndices.contains($0.index),
-                         let deepPath = $0.normalizedPath else {
+            if let pid = subagent.processIdentifier {
+                if let idx = bucketIndexByPID[pid] {
+                    buckets[idx].attachedSubagents.append(subagent)
+                } else {
+                    let newIndex = buckets.count
+                    buckets.append(
+                        RootBucket(
+                            bucketKey: "cli:agy:\(pid)",
+                            fallback: nil,
+                            attachedSubagents: [subagent]
+                        )
+                    )
+                    bucketIndexByPID[pid] = newIndex
+                }
+                continue
+            }
+            if let subTerm = subagent.terminalInfo,
+               TerminalSessionInfo.nonEmpty(subTerm.paneID) != nil,
+               let idx = buckets.indices.first(where: { bucketIdx in
+                   guard let candidateTerm = buckets[bucketIdx].terminalInfo else {
                        return false
                    }
-                   return Self.pathsAreRelated(deepPath, fallbackPath)
+                   return subTerm.matchesPane(of: candidateTerm)
                }) {
-                matchedDeepIndices.insert(deepEntry.index)
-                supersededIndices.insert(entry.index)
-                if let scannedTerm = sortedLive[entry.index].terminalInfo {
-                    let current = enrichedDeepTerminalByIndex[deepEntry.index]
-                        ?? sortedLive[deepEntry.index].terminalInfo
-                    if current == nil || TerminalSessionInfo.nonEmpty(current?.paneTitle) == nil {
-                        enrichedDeepTerminalByIndex[deepEntry.index] = current?.enriched(with: scannedTerm)
-                            ?? scannedTerm
+                buckets[idx].attachedSubagents.append(subagent)
+                continue
+            }
+            if let subPath = Self.normalizedWorkspacePath(subagent.workspacePath),
+               let idx = buckets.indices.first(where: { bucketIdx in
+                   guard let bucketPath = buckets[bucketIdx].normalizedWorkspacePath else {
+                       return false
+                   }
+                   return Self.pathsAreRelated(subPath, bucketPath)
+               }) {
+                buckets[idx].attachedSubagents.append(subagent)
+                continue
+            }
+            let fallbackKey = parentConvID.map { "subparent:\($0)" } ?? subagent.id
+            if let idx = buckets.firstIndex(where: { $0.bucketKey == fallbackKey }) {
+                buckets[idx].attachedSubagents.append(subagent)
+            } else {
+                buckets.append(
+                    RootBucket(
+                        bucketKey: fallbackKey,
+                        fallback: nil,
+                        attachedSubagents: [subagent]
+                    )
+                )
+            }
+        }
+
+        // Lookup any existing agent record by conversationID for placeholder parent titles.
+        var anyDeepByConvID: [String: AgentInstance] = [:]
+        for agent in deepEntries where !agent.isSubagent {
+            if let convID = Self.resolvedConversationID(for: agent), anyDeepByConvID[convID] == nil {
+                anyDeepByConvID[convID] = agent
+            }
+        }
+
+        // Build Level-1 AgentTreeNodes with Level-2 conversations and Level-3 subagents.
+        for bucket in buckets {
+            guard bucket.fallback != nil || !bucket.attachedDeep.isEmpty || !bucket.attachedSubagents.isEmpty else {
+                continue
+            }
+
+            // Deduplicate attached Level-2 deep entries by conversationID/id.
+            var dedupedDeepByKey: [String: AgentInstance] = [:]
+            for agent in bucket.attachedDeep {
+                let key = Self.resolvedConversationID(for: agent) ?? agent.id
+                if let existing = dedupedDeepByKey[key] {
+                    let existingUrgency = Self.statusUrgency(existing.status)
+                    let incomingUrgency = Self.statusUrgency(agent.status)
+                    if incomingUrgency < existingUrgency
+                        || (incomingUrgency == existingUrgency && agent.lastUpdated > existing.lastUpdated) {
+                        dedupedDeepByKey[key] = agent
+                    }
+                } else {
+                    dedupedDeepByKey[key] = agent
+                }
+            }
+
+            // Add placeholder parent entries only when a live subagent references a missing parent.
+            var placeholderParentKeys = Set<String>()
+            for sub in bucket.attachedSubagents {
+                guard let parentConvID = TerminalSessionInfo.nonEmpty(sub.parentConversationID) else {
+                    continue
+                }
+                if dedupedDeepByKey[parentConvID] == nil {
+                    if let knownParent = anyDeepByConvID[parentConvID] {
+                        dedupedDeepByKey[parentConvID] = knownParent
+                    } else {
+                        placeholderParentKeys.insert(parentConvID)
                     }
                 }
+            }
+
+            let rootPID = bucket.knownPID
+            let primaryLiveDeep = Self.selectPrimaryLiveDeep(
+                from: Array(dedupedDeepByKey.values),
+                trackedCurrentConvID: rootPID.flatMap { currentConversationIDByPID[$0] }
+            )
+
+            // Non-mutating terminalInfo enrichment for the root row.
+            let mergedTerminalInfo = Self.mergeRootTerminalInfo(
+                primaryDeep: primaryLiveDeep ?? bucket.attachedDeep.first,
+                fallback: bucket.fallback
+            )
+
+            // Determine current Level-2 conversation key.
+            let trackedCurrentConvID = rootPID.flatMap { currentConversationIDByPID[$0] }
+            let hasTrackedCurrent = trackedCurrentConvID.map { dedupedDeepByKey[$0] != nil } ?? false
+            let fallbackProgramTitle = TerminalSessionInfo.nonEmpty(bucket.fallback?.terminalInfo?.programTitle)
+
+            let sortedDeepKeys: [String] = dedupedDeepByKey.values.sorted { lhs, rhs in
+                if lhs.lastUpdated != rhs.lastUpdated {
+                    return lhs.lastUpdated > rhs.lastUpdated
+                }
+                let lhsUrgency = Self.statusUrgency(lhs.status)
+                let rhsUrgency = Self.statusUrgency(rhs.status)
+                if lhsUrgency != rhsUrgency {
+                    return lhsUrgency < rhsUrgency
+                }
+                return lhs.id < rhs.id
+            }.map { Self.resolvedConversationID(for: $0) ?? $0.id }
+
+            let matchedProgramTitleKey: String? = {
+                guard !hasTrackedCurrent, let progTitle = fallbackProgramTitle else {
+                    return nil
+                }
+                return sortedDeepKeys.first { key in
+                    guard let entry = dedupedDeepByKey[key],
+                          let entryTitle = Self.deepAgentTitleForMatching(
+                              entry,
+                              conversationTitleByID: conversationTitleByID
+                          ) else {
+                        return false
+                    }
+                    return Self.titlesMatch(progTitle, entryTitle)
+                }
+            }()
+
+            let shouldSynthesizeCurrentFromProgramTitle: Bool = {
+                guard !hasTrackedCurrent,
+                      matchedProgramTitleKey == nil,
+                      let fallback = bucket.fallback,
+                      let progTitle = fallbackProgramTitle,
+                      !dedupedDeepByKey.isEmpty else {
+                    return false
+                }
+                let fallbackIsWorking = Self.isProgramWorking(fallback.terminalInfo)
+                return dedupedDeepByKey.values.contains { entry in
+                    guard entry.status.isWorking || entry.status == .waitingApproval else {
+                        return false
+                    }
+                    guard let entryTitle = Self.deepAgentTitleForMatching(
+                        entry,
+                        conversationTitleByID: conversationTitleByID
+                    ) else {
+                        return !fallbackIsWorking
+                    }
+                    return !Self.titlesMatch(entryTitle, progTitle)
+                }
+            }()
+
+            let currentKey: String? = {
+                if shouldSynthesizeCurrentFromProgramTitle {
+                    return nil
+                }
+                if hasTrackedCurrent, let trackedCurrentConvID {
+                    return trackedCurrentConvID
+                }
+                if let matchedProgramTitleKey {
+                    return matchedProgramTitleKey
+                }
+                if let latestKey = sortedDeepKeys.first {
+                    return latestKey
+                }
+                return placeholderParentKeys.sorted().first
+            }()
+
+            var conversationNodes: [AgentConversationNode] = []
+
+            if dedupedDeepByKey.isEmpty && placeholderParentKeys.isEmpty {
+                // Idle terminal process without active hook events -> resolve official conversation title.
+                let fallback = bucket.fallback!
+                let rootID = fallback.id
+                let folder = Self.folderName(from: fallback.workspacePath)
+                let fallbackWS = Self.normalizedWorkspacePath(fallback.workspacePath)
+                let isUniqueFallbackWorkspace = fallbackWS.map { ws in
+                    fallbacks.filter { Self.normalizedWorkspacePath($0.workspacePath) == ws }.count == 1
+                } ?? false
+
+                let trackedTitle: String? = rootPID
+                    .flatMap { currentConversationIDByPID[$0] }
+                    .flatMap { TerminalSessionInfo.nonEmpty(conversationTitleByID[$0]) }
+
+                let lastOfficialEntryTitle: String? = {
+                    let candidates = allAgents.values.filter { entry in
+                        guard entry.source == .agyCLI,
+                              entry.isDeepIntegrated,
+                              !entry.isSubagent,
+                              entry.status == .completed || entry.status == .idle,
+                              let convID = Self.resolvedConversationID(for: entry),
+                              TerminalSessionInfo.nonEmpty(conversationTitleByID[convID]) != nil else {
+                            return false
+                        }
+                        if let rootPID, entry.processIdentifier == rootPID {
+                            return true
+                        }
+                        if entry.processIdentifier == nil,
+                           isUniqueFallbackWorkspace,
+                           let fallbackWS,
+                           let entryWS = Self.normalizedWorkspacePath(entry.workspacePath) {
+                            return entryWS == fallbackWS
+                        }
+                        return false
+                    }.sorted { lhs, rhs in
+                        let lhsExactPID = (rootPID != nil && lhs.processIdentifier == rootPID)
+                        let rhsExactPID = (rootPID != nil && rhs.processIdentifier == rootPID)
+                        if lhsExactPID != rhsExactPID {
+                            return lhsExactPID
+                        }
+                        if lhs.lastUpdated != rhs.lastUpdated {
+                            return lhs.lastUpdated > rhs.lastUpdated
+                        }
+                        return lhs.id < rhs.id
+                    }
+                    guard let best = candidates.first,
+                          let convID = Self.resolvedConversationID(for: best) else {
+                        return nil
+                    }
+                    return TerminalSessionInfo.nonEmpty(conversationTitleByID[convID])
+                }()
+
+                let title = TerminalSessionInfo.nonEmpty(mergedTerminalInfo?.programTitle)
+                    ?? trackedTitle
+                    ?? lastOfficialEntryTitle
+                    ?? folder
+                    ?? "当前终端会话"
+                conversationNodes.append(
+                    AgentConversationNode(
+                        id: "current:\(rootID)",
+                        conversationID: nil,
+                        title: title,
+                        subtitle: nil,
+                        status: fallback.status,
+                        isCurrent: true,
+                        lastUpdated: fallback.lastUpdated,
+                        subagents: []
+                    )
+                )
             } else {
-                stillUnmatchedIndices.append(entry.index)
+                if shouldSynthesizeCurrentFromProgramTitle,
+                   let fallback = bucket.fallback,
+                   let progTitle = fallbackProgramTitle {
+                    let synthStatus: AgentRunStatus = Self.isProgramWorking(fallback.terminalInfo) ? .running : .active
+                    conversationNodes.append(
+                        AgentConversationNode(
+                            id: "current:\(fallback.id)",
+                            conversationID: nil,
+                            title: progTitle,
+                            subtitle: nil,
+                            status: synthStatus,
+                            isCurrent: true,
+                            lastUpdated: fallback.lastUpdated,
+                            subagents: []
+                        )
+                    )
+                }
+                for (key, entry) in dedupedDeepByKey {
+                    let convID = Self.resolvedConversationID(for: entry)
+                    let isCurrent = (key == currentKey)
+                    var subagentNodes = Self.collectSubagents(
+                        forParentConvID: convID,
+                        hookSubagents: bucket.attachedSubagents,
+                        discoveredSubagentsByParentID: discoveredSubagentsByParentID,
+                        conversationTitleByID: conversationTitleByID
+                    )
+                    if !entry.status.isWorking && entry.status != .waitingApproval {
+                        subagentNodes = subagentNodes.filter { $0.status == .waitingApproval }
+                    }
+                    guard isCurrent || entry.status.isWorking || entry.status == .waitingApproval || !subagentNodes.isEmpty else {
+                        continue
+                    }
+
+                    let workspace = entry.workspacePath ?? bucket.fallback?.workspacePath
+                    let title = Self.resolveConversationTitle(
+                        convID: convID,
+                        entryTitle: entry.conversationTitle,
+                        programTitle: isCurrent ? mergedTerminalInfo?.programTitle : nil,
+                        subtitle: entry.subtitle,
+                        workspacePath: workspace,
+                        conversationTitleByID: conversationTitleByID
+                    )
+                    let cleanSubtitle = Self.nonGenericSubtitle(entry.subtitle, workspacePath: workspace)
+                    let displaySubtitle = (cleanSubtitle != nil && cleanSubtitle != title) ? cleanSubtitle : nil
+                    let displayStatus = Self.conversationDisplayStatus(
+                        entryStatus: entry.status,
+                        isCurrent: isCurrent,
+                        subagents: subagentNodes
+                    )
+                    conversationNodes.append(
+                        AgentConversationNode(
+                            id: key,
+                            conversationID: convID,
+                            title: title,
+                            subtitle: displaySubtitle,
+                            status: displayStatus,
+                            isCurrent: isCurrent,
+                            lastUpdated: entry.lastUpdated,
+                            subagents: subagentNodes
+                        )
+                    )
+                }
+
+                for parentConvID in placeholderParentKeys.sorted() {
+                    let isCurrent = (parentConvID == currentKey)
+                    let subagentNodes = Self.collectSubagents(
+                        forParentConvID: parentConvID,
+                        hookSubagents: bucket.attachedSubagents,
+                        discoveredSubagentsByParentID: discoveredSubagentsByParentID,
+                        conversationTitleByID: conversationTitleByID
+                    )
+                    guard isCurrent || !subagentNodes.isEmpty else { continue }
+                    let latestDate = subagentNodes.map(\.lastUpdated).max() ?? Date.distantPast
+                    let title = TerminalSessionInfo.nonEmpty(conversationTitleByID[parentConvID])
+                        ?? Self.shortConversationID(parentConvID)
+                    let displayStatus = Self.rollupStatus(
+                        statuses: subagentNodes.map(\.status),
+                        fallback: .active
+                    )
+                    conversationNodes.append(
+                        AgentConversationNode(
+                            id: parentConvID,
+                            conversationID: parentConvID,
+                            title: title,
+                            subtitle: nil,
+                            status: displayStatus,
+                            isCurrent: isCurrent,
+                            lastUpdated: latestDate,
+                            subagents: subagentNodes
+                        )
+                    )
+                }
+
+                conversationNodes.sort { lhs, rhs in
+                    if lhs.isCurrent != rhs.isCurrent {
+                        return lhs.isCurrent
+                    }
+                    let lhsUrgency = Self.statusUrgency(lhs.status)
+                    let rhsUrgency = Self.statusUrgency(rhs.status)
+                    if lhsUrgency != rhsUrgency {
+                        return lhsUrgency < rhsUrgency
+                    }
+                    if lhs.lastUpdated != rhs.lastUpdated {
+                        return lhs.lastUpdated > rhs.lastUpdated
+                    }
+                    return lhs.id < rhs.id
+                }
+            }
+
+            // Roll up Level-1 status from Level-2 conversations and Level-3 subagents.
+            var allStatuses: [AgentRunStatus] = []
+            for conv in conversationNodes {
+                allStatuses.append(conv.status)
+                for sub in conv.subagents {
+                    allStatuses.append(sub.status)
+                }
+            }
+            let rollupFallback: AgentRunStatus = (dedupedDeepByKey.isEmpty && placeholderParentKeys.isEmpty)
+                ? (bucket.fallback?.status ?? .active)
+                : .active
+            let aggregatedStatus = Self.rollupStatus(statuses: allStatuses, fallback: rollupFallback)
+            let isAgentView = (bucket.fallback?.isAgentViewSession ?? false)
+                || bucket.attachedDeep.contains(where: \.isAgentViewSession)
+
+            var displayAgent: AgentInstance
+            if let primaryLiveDeep {
+                displayAgent = primaryLiveDeep
+            } else if let fallback = bucket.fallback {
+                displayAgent = fallback
+            } else if let firstDeep = bucket.attachedDeep.first {
+                displayAgent = firstDeep
+            } else {
+                let seed = bucket.attachedSubagents[0]
+                displayAgent = AgentInstance(
+                    id: bucket.bucketKey,
+                    name: seed.name,
+                    company: seed.company,
+                    source: .agyCLI,
+                    status: aggregatedStatus,
+                    subtitle: aggregatedStatus.localizedLabel,
+                    workspacePath: seed.workspacePath,
+                    processIdentifier: seed.processIdentifier,
+                    bundleIdentifier: seed.bundleIdentifier,
+                    terminalInfo: mergedTerminalInfo,
+                    lastUpdated: seed.lastUpdated,
+                    isDeepIntegrated: true,
+                    quickActionLabel: seed.quickActionLabel
+                )
+            }
+
+            displayAgent.status = aggregatedStatus
+            displayAgent.terminalInfo = mergedTerminalInfo
+            displayAgent.isAgentViewSession = isAgentView
+            if let fallback = bucket.fallback {
+                displayAgent.isDeepIntegrated = !bucket.attachedDeep.isEmpty || fallback.isDeepIntegrated
+                if displayAgent.processIdentifier == nil {
+                    displayAgent.processIdentifier = fallback.processIdentifier
+                }
+                if TerminalSessionInfo.nonEmpty(displayAgent.workspacePath) == nil {
+                    displayAgent.workspacePath = fallback.workspacePath
+                }
+            } else {
+                displayAgent.isDeepIntegrated = true
+            }
+
+            if displayAgent.source == .agyCLI,
+               !aggregatedStatus.isWorking,
+               aggregatedStatus != .waitingApproval,
+               let fallbackSubtitle = TerminalSessionInfo.nonEmpty(bucket.fallback?.subtitle),
+               Self.nonGenericSubtitle(displayAgent.subtitle, workspacePath: displayAgent.workspacePath) == nil {
+                displayAgent.subtitle = fallbackSubtitle
+            }
+
+            let rootID = bucket.fallback?.id ?? bucket.bucketKey
+            // Keep displayAgent.id pointing at the primary live deep session when present
+            // so visibleRunningAgents remains compatible with existing callers and tests,
+            // while AgentTreeNode.id stays anchored to the stable fallback PID root ID.
+            displayAgent.id = primaryLiveDeep?.id ?? bucket.fallback?.id ?? bucket.bucketKey
+
+            nodes.append(
+                AgentTreeNode(
+                    id: rootID,
+                    agent: displayAgent,
+                    conversations: conversationNodes,
+                    isAgentView: isAgentView
+                )
+            )
+        }
+
+        return nodes.sorted { lhs, rhs in
+            if lhs.agent.isDeepIntegrated != rhs.agent.isDeepIntegrated {
+                return lhs.agent.isDeepIntegrated
+            }
+            if lhs.agent.company.sortPriority != rhs.agent.company.sortPriority {
+                return lhs.agent.company.sortPriority < rhs.agent.company.sortPriority
+            }
+            let nameOrder = lhs.agent.name.localizedCaseInsensitiveCompare(rhs.agent.name)
+            if nameOrder != .orderedSame {
+                return nameOrder == .orderedAscending
+            }
+            if lhs.agent.id != rhs.agent.id {
+                return lhs.agent.id < rhs.agent.id
+            }
+            return lhs.id < rhs.id
+        }
+    }
+
+    public var visibleRunningAgents: [AgentInstance] {
+        visibleAgentTree.map(\.agent)
+    }
+
+    public var preferredExpandedHeight: CGFloat {
+        guard selectedTab == .running else {
+            return 264
+        }
+        let tree = visibleAgentTree
+        var estimate: CGFloat = 78
+        var agyRootsWithConversations = 0
+
+        for node in tree {
+            estimate += 48
+            if !node.conversations.isEmpty {
+                if node.agent.source == .agyCLI {
+                    agyRootsWithConversations += 1
+                }
+                estimate += 10
+                for conv in node.conversations {
+                    estimate += 26
+                    estimate += CGFloat(min(conv.subagents.count, 4)) * 22
+                }
+            }
+        }
+        if tree.count > 1 {
+            estimate += CGFloat(tree.count - 1) * 7
+        }
+        if agyRootsWithConversations >= 2 {
+            estimate = max(estimate, 304)
+        }
+        return max(264, min(386, estimate))
+    }
+
+    private static func resolvedConversationID(for agent: AgentInstance) -> String? {
+        if let convID = TerminalSessionInfo.nonEmpty(agent.conversationID) {
+            return convID
+        }
+        if agent.id.hasPrefix("agy:") {
+            return TerminalSessionInfo.nonEmpty(String(agent.id.dropFirst("agy:".count)))
+        }
+        return nil
+    }
+
+    private static func statusUrgency(_ status: AgentRunStatus) -> Int {
+        switch status {
+        case .waitingApproval:
+            return 0
+        case .running:
+            return 1
+        case .thinking:
+            return 2
+        case .active:
+            return 3
+        case .completed:
+            return 4
+        case .idle:
+            return 5
+        case .error:
+            return 6
+        }
+    }
+
+    private static func rollupStatus(statuses: [AgentRunStatus], fallback: AgentRunStatus) -> AgentRunStatus {
+        if statuses.contains(.waitingApproval) {
+            return .waitingApproval
+        }
+        if statuses.contains(.running) {
+            return .running
+        }
+        if statuses.contains(.thinking) {
+            return .thinking
+        }
+        return fallback
+    }
+
+    private static func conversationDisplayStatus(
+        entryStatus: AgentRunStatus,
+        isCurrent: Bool,
+        subagents: [AgentSubagentNode]
+    ) -> AgentRunStatus {
+        let subStatuses = subagents.map(\.status)
+        if subStatuses.contains(.waitingApproval) || entryStatus == .waitingApproval {
+            return .waitingApproval
+        }
+        if entryStatus == .running || subStatuses.contains(.running) {
+            return .running
+        }
+        if entryStatus == .thinking || subStatuses.contains(.thinking) {
+            return .thinking
+        }
+        if isCurrent && (entryStatus == .completed || entryStatus == .idle || entryStatus == .error) {
+            return .active
+        }
+        return entryStatus
+    }
+
+    private static func selectPrimaryLiveDeep(
+        from entries: [AgentInstance],
+        trackedCurrentConvID: String?
+    ) -> AgentInstance? {
+        let liveEntries = entries.filter { $0.status.isLiveRunning }
+        guard !liveEntries.isEmpty else { return nil }
+        if let trackedCurrentConvID,
+           let matched = liveEntries.first(where: { resolvedConversationID(for: $0) == trackedCurrentConvID }) {
+            return matched
+        }
+        return liveEntries.sorted { lhs, rhs in
+            let lhsUrgency = statusUrgency(lhs.status)
+            let rhsUrgency = statusUrgency(rhs.status)
+            if lhsUrgency != rhsUrgency {
+                return lhsUrgency < rhsUrgency
+            }
+            if lhs.lastUpdated != rhs.lastUpdated {
+                return lhs.lastUpdated > rhs.lastUpdated
+            }
+            return lhs.id < rhs.id
+        }.first
+    }
+
+    private static func mergeRootTerminalInfo(
+        primaryDeep: AgentInstance?,
+        fallback: AgentInstance?
+    ) -> TerminalSessionInfo? {
+        guard let fallbackTerm = fallback?.terminalInfo else {
+            return primaryDeep?.terminalInfo
+        }
+        guard let deepTerm = primaryDeep?.terminalInfo else {
+            return fallbackTerm
+        }
+        if let deepPID = primaryDeep?.processIdentifier,
+           let fbPID = fallback?.processIdentifier,
+           deepPID == fbPID {
+            return deepTerm.enriched(with: fallbackTerm)
+        }
+        if deepTerm.matchesPane(of: fallbackTerm) {
+            return deepTerm.enriched(with: fallbackTerm)
+        }
+        if TerminalSessionInfo.nonEmpty(deepTerm.paneTitle) == nil {
+            return deepTerm.enriched(with: fallbackTerm)
+        }
+        var updated = deepTerm
+        if TerminalSessionInfo.nonEmpty(updated.programTitle) == nil {
+            updated.programTitle = TerminalSessionInfo.nonEmpty(fallbackTerm.programTitle)
+        }
+        if TerminalSessionInfo.nonEmpty(updated.programState) == nil {
+            updated.programState = TerminalSessionInfo.nonEmpty(fallbackTerm.programState)
+        }
+        return updated
+    }
+
+    private static func collectSubagents(
+        forParentConvID parentConvID: String?,
+        hookSubagents: [AgentInstance],
+        discoveredSubagentsByParentID: [String: [AgentSubagentNode]],
+        conversationTitleByID: [String: String]
+    ) -> [AgentSubagentNode] {
+        guard let parentConvID = TerminalSessionInfo.nonEmpty(parentConvID) else {
+            return []
+        }
+
+        var mergedByConvID: [String: AgentSubagentNode] = [:]
+
+        func mergeNode(_ incoming: AgentSubagentNode) {
+            guard incoming.status.isWorking || incoming.status == .waitingApproval else {
+                return
+            }
+            let key = incoming.conversationID
+            if let existing = mergedByConvID[key] {
+                let incomingUrgency = statusUrgency(incoming.status)
+                let existingUrgency = statusUrgency(existing.status)
+                let bestStatus = incomingUrgency < existingUrgency ? incoming.status : existing.status
+                let bestDate = max(existing.lastUpdated, incoming.lastUpdated)
+                let incomingTitle = TerminalSessionInfo.nonEmpty(incoming.title)
+                let existingTitle = TerminalSessionInfo.nonEmpty(existing.title)
+                let shortID = shortConversationID(key)
+                let bestTitle: String
+                if let stored = TerminalSessionInfo.nonEmpty(conversationTitleByID[key]) {
+                    bestTitle = stored
+                } else if let incomingTitle, incomingTitle != key, incomingTitle != shortID {
+                    if let existingTitle, existingTitle != key, existingTitle != shortID, existing.lastUpdated > incoming.lastUpdated {
+                        bestTitle = existingTitle
+                    } else {
+                        bestTitle = incomingTitle
+                    }
+                } else if let existingTitle, !existingTitle.isEmpty {
+                    bestTitle = existingTitle
+                } else {
+                    bestTitle = incomingTitle ?? shortID
+                }
+                mergedByConvID[key] = AgentSubagentNode(
+                    id: existing.id,
+                    conversationID: key,
+                    parentConversationID: parentConvID,
+                    title: bestTitle,
+                    status: bestStatus,
+                    lastUpdated: bestDate
+                )
+            } else {
+                var normalized = incoming
+                normalized.parentConversationID = parentConvID
+                if let stored = TerminalSessionInfo.nonEmpty(conversationTitleByID[key]) {
+                    normalized.title = stored
+                }
+                mergedByConvID[key] = normalized
             }
         }
 
-        // Stage 2: Supersede remaining unmatched fallback rows using unmatched deep sessions
-        // (including cross-workspace resumed conversations) and unscoped deep sessions.
-        let remainingUnmatchedDeepCount = deepEntries.count - matchedDeepIndices.count
-        if remainingUnmatchedDeepCount > 0 && !stillUnmatchedIndices.isEmpty {
-            for index in stillUnmatchedIndices.prefix(remainingUnmatchedDeepCount) {
-                supersededIndices.insert(index)
+        if let discovered = discoveredSubagentsByParentID[parentConvID] {
+            for node in discovered {
+                mergeNode(node)
             }
         }
 
-        var result: [AgentInstance] = []
-        result.reserveCapacity(sortedLive.count - supersededIndices.count)
-        for (index, agent) in sortedLive.enumerated() where !supersededIndices.contains(index) {
-            if let enrichedTerminal = enrichedDeepTerminalByIndex[index] {
-                var enrichedAgent = agent
-                enrichedAgent.terminalInfo = enrichedTerminal
-                result.append(enrichedAgent)
-            } else {
-                result.append(agent)
+        for agent in hookSubagents {
+            guard TerminalSessionInfo.nonEmpty(agent.parentConversationID) == parentConvID,
+                  let subConvID = resolvedConversationID(for: agent) else {
+                continue
             }
+            let title = TerminalSessionInfo.nonEmpty(conversationTitleByID[subConvID])
+                ?? TerminalSessionInfo.nonEmpty(agent.conversationTitle)
+                ?? nonGenericSubtitle(agent.subtitle, workspacePath: agent.workspacePath)
+                ?? shortConversationID(subConvID)
+            mergeNode(
+                AgentSubagentNode(
+                    id: agent.id,
+                    conversationID: subConvID,
+                    parentConversationID: parentConvID,
+                    title: title,
+                    status: agent.status,
+                    lastUpdated: agent.lastUpdated
+                )
+            )
         }
-        return result
+
+        return mergedByConvID.values.sorted { lhs, rhs in
+            if lhs.lastUpdated != rhs.lastUpdated {
+                return lhs.lastUpdated > rhs.lastUpdated
+            }
+            return lhs.id < rhs.id
+        }
+    }
+
+    private static func isProgramWorking(_ terminalInfo: TerminalSessionInfo?) -> Bool {
+        terminalInfo?.programState?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "working"
+    }
+
+    private static func isProgramExplicitlyIdle(_ terminalInfo: TerminalSessionInfo?) -> Bool {
+        terminalInfo?.programState?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "idle"
+    }
+
+    private static func normalizedTitleForMatching(_ raw: String?) -> String? {
+        guard let trimmed = TerminalSessionInfo.nonEmpty(raw) else { return nil }
+        return trimmed.lowercased()
+    }
+
+    private static func titlesMatch(_ rawLHS: String, _ rawRHS: String) -> Bool {
+        guard let lhs = normalizedTitleForMatching(rawLHS),
+              let rhs = normalizedTitleForMatching(rawRHS) else {
+            return false
+        }
+        if lhs == rhs {
+            return true
+        }
+        if lhs.count >= 8 && rhs.hasPrefix(lhs) {
+            return true
+        }
+        if rhs.count >= 8 && lhs.hasPrefix(rhs) {
+            return true
+        }
+        return false
+    }
+
+    private static func deepAgentTitleForMatching(
+        _ agent: AgentInstance,
+        conversationTitleByID: [String: String]
+    ) -> String? {
+        if let convID = resolvedConversationID(for: agent),
+           let stored = normalizedTitleForMatching(conversationTitleByID[convID]) {
+            return stored
+        }
+        if let direct = normalizedTitleForMatching(agent.conversationTitle) {
+            return direct
+        }
+        if let sub = normalizedTitleForMatching(nonGenericSubtitle(agent.subtitle, workspacePath: agent.workspacePath)) {
+            return sub
+        }
+        return nil
+    }
+
+    private static func resolveConversationTitle(
+        convID: String?,
+        entryTitle: String?,
+        programTitle: String?,
+        subtitle: String?,
+        workspacePath: String?,
+        conversationTitleByID: [String: String]
+    ) -> String {
+        if let convID, let stored = TerminalSessionInfo.nonEmpty(conversationTitleByID[convID]) {
+            return stored
+        }
+        if let prog = TerminalSessionInfo.nonEmpty(programTitle) {
+            return prog
+        }
+        if let title = TerminalSessionInfo.nonEmpty(entryTitle) {
+            return title
+        }
+        if let specificSub = nonGenericSubtitle(subtitle, workspacePath: workspacePath) {
+            return specificSub
+        }
+        if let convID {
+            return shortConversationID(convID)
+        }
+        return folderName(from: workspacePath) ?? "当前终端会话"
+    }
+
+    private static func nonGenericSubtitle(_ raw: String?, workspacePath: String?) -> String? {
+        guard let trimmed = TerminalSessionInfo.nonEmpty(raw) else { return nil }
+        let genericTokens: Set<String> = [
+            "running", "thinking", "working", "active", "idle", "completed", "error",
+            "sessionstart", "preinvocation", "postinvocation", "pretooluse", "posttooluse", "stop",
+            "no_tool_call", "会话已结束", "会话已启动", "已中断",
+            "终端会话", "运行中", "思考中", "等待审批", "活跃", "空闲", "已完成", "异常",
+            "正在思考", "正在运行"
+        ]
+        let folder = folderName(from: workspacePath)
+        var candidate = trimmed
+        if let folder, candidate == folder {
+            return nil
+        }
+        if let folder, candidate.hasPrefix("\(folder) · ") {
+            candidate = String(candidate.dropFirst("\(folder) · ".count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !candidate.isEmpty else { return nil }
+        if genericTokens.contains(candidate.lowercased()) {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func shortConversationID(_ convID: String) -> String {
+        let trimmed = convID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count <= 8 {
+            return trimmed
+        }
+        return String(trimmed.prefix(8))
+    }
+
+    private static func folderName(from workspacePath: String?) -> String? {
+        guard let normalized = normalizedWorkspacePath(workspacePath) else { return nil }
+        let last = URL(fileURLWithPath: normalized).lastPathComponent
+        return (last.isEmpty || last == "/") ? nil : last
     }
 
     private static func pathsAreRelated(_ lhs: String, _ rhs: String) -> Bool {
@@ -368,11 +1380,54 @@ public struct IslandState: Equatable, Sendable {
             } else {
                 merged.terminalInfo = previous.terminalInfo
             }
+            if TerminalSessionInfo.nonEmpty(merged.conversationID) == nil {
+                merged.conversationID = previous.conversationID
+            }
+            if TerminalSessionInfo.nonEmpty(merged.parentConversationID) == nil {
+                merged.parentConversationID = previous.parentConversationID
+            }
+            if TerminalSessionInfo.nonEmpty(merged.conversationTitle) == nil {
+                merged.conversationTitle = previous.conversationTitle
+            }
+            if !merged.isAgentViewSession && previous.isAgentViewSession {
+                merged.isAgentViewSession = true
+            }
         }
         allAgents[merged.id] = merged
 
+        let resolvedConvID = Self.resolvedConversationID(for: merged)
+        if merged.source == .agyCLI && merged.isDeepIntegrated && !merged.isSubagent {
+            if let pid = merged.processIdentifier,
+               let convID = resolvedConvID,
+               agent.status == .active || agent.status == .thinking {
+                currentConversationIDByPID[pid] = convID
+                let siblingIDs = allAgents.compactMap { key, other -> String? in
+                    guard key != merged.id,
+                          other.source == .agyCLI,
+                          other.isDeepIntegrated,
+                          !other.isSubagent,
+                          other.processIdentifier == pid,
+                          other.status == .active else {
+                        return nil
+                    }
+                    return key
+                }
+                for siblingID in siblingIDs {
+                    allAgents[siblingID]?.status = .idle
+                }
+            }
+        }
+
         if merged.status == .completed || merged.status == .error || merged.status == .idle {
             clearInFlightTools(forAgentID: merged.id)
+            cleanupHierarchyOnStop(for: merged, resolvedConvID: resolvedConvID)
+            if merged.isSubagent {
+                return
+            }
+        }
+
+        if merged.isSubagent {
+            return
         }
 
         guard emitCompletionAlert,
@@ -414,7 +1469,82 @@ public struct IslandState: Equatable, Sendable {
     }
 
     public mutating func removeAgent(id: String) {
-        allAgents.removeValue(forKey: id)
+        guard let removed = allAgents.removeValue(forKey: id) else { return }
+        clearInFlightTools(forAgentID: id)
+        if let convID = Self.resolvedConversationID(for: removed) {
+            discoveredSubagentsByParentID.removeValue(forKey: convID)
+        }
+    }
+
+    public mutating func updateConversationMetadata(
+        conversationID: String,
+        title: String?,
+        parentConversationID: String?
+    ) {
+        guard let cleanConvID = TerminalSessionInfo.nonEmpty(conversationID) else {
+            return
+        }
+        let cleanTitle = TerminalSessionInfo.nonEmpty(title)
+        let cleanParent = TerminalSessionInfo.nonEmpty(parentConversationID)
+
+        if let cleanTitle {
+            conversationTitleByID[cleanConvID] = cleanTitle
+        }
+
+        let matchingKeys = allAgents.compactMap { key, agent -> String? in
+            guard agent.source == .agyCLI,
+                  agent.isDeepIntegrated,
+                  Self.resolvedConversationID(for: agent) == cleanConvID else {
+                return nil
+            }
+            return key
+        }
+        for key in matchingKeys {
+            guard var agent = allAgents[key] else { continue }
+            var changed = false
+            if let cleanTitle, agent.conversationTitle != cleanTitle {
+                agent.conversationTitle = cleanTitle
+                changed = true
+            }
+            if let cleanParent, cleanParent != cleanConvID, agent.parentConversationID != cleanParent {
+                agent.parentConversationID = cleanParent
+                changed = true
+            }
+            if changed {
+                allAgents[key] = agent
+            }
+        }
+
+        if let cleanTitle {
+            for parentKey in Array(discoveredSubagentsByParentID.keys) {
+                guard var nodes = discoveredSubagentsByParentID[parentKey] else { continue }
+                var changed = false
+                for idx in nodes.indices where nodes[idx].conversationID == cleanConvID {
+                    if nodes[idx].title != cleanTitle {
+                        nodes[idx].title = cleanTitle
+                        changed = true
+                    }
+                }
+                if changed {
+                    discoveredSubagentsByParentID[parentKey] = nodes
+                }
+            }
+        }
+    }
+
+    public mutating func syncDiscoveredSubagents(
+        parentConversationID: String,
+        subagents: [AgentSubagentNode]
+    ) {
+        guard let cleanParent = TerminalSessionInfo.nonEmpty(parentConversationID) else {
+            return
+        }
+        let active = subagents.filter { $0.status.isWorking || $0.status == .waitingApproval }
+        if active.isEmpty {
+            discoveredSubagentsByParentID.removeValue(forKey: cleanParent)
+        } else {
+            discoveredSubagentsByParentID[cleanParent] = active
+        }
     }
 
     @discardableResult
@@ -426,7 +1556,39 @@ public struct IslandState: Equatable, Sendable {
         agent.lastUpdated = now
         allAgents[id] = agent
         clearInFlightTools(forAgentID: id)
+        cleanupHierarchyOnStop(for: agent, resolvedConvID: Self.resolvedConversationID(for: agent))
         return true
+    }
+
+    private mutating func cleanupHierarchyOnStop(for agent: AgentInstance, resolvedConvID: String?) {
+        if agent.isSubagent {
+            if let parentID = TerminalSessionInfo.nonEmpty(agent.parentConversationID),
+               let subConvID = resolvedConvID,
+               var list = discoveredSubagentsByParentID[parentID] {
+                list.removeAll { $0.conversationID == subConvID }
+                if list.isEmpty {
+                    discoveredSubagentsByParentID.removeValue(forKey: parentID)
+                } else {
+                    discoveredSubagentsByParentID[parentID] = list
+                }
+            }
+            return
+        }
+        guard let convID = resolvedConvID else { return }
+        discoveredSubagentsByParentID.removeValue(forKey: convID)
+        let childIDs = allAgents.compactMap { key, other -> String? in
+            guard other.isSubagent,
+                  TerminalSessionInfo.nonEmpty(other.parentConversationID) == convID,
+                  other.status.isLiveRunning,
+                  other.status != .waitingApproval else {
+                return nil
+            }
+            return key
+        }
+        for childID in childIDs {
+            allAgents[childID]?.status = .idle
+            clearInFlightTools(forAgentID: childID)
+        }
     }
 
     public mutating func enrichDeepAgentTerminalInfo(from fallbackAgents: [AgentInstance]) {
@@ -444,6 +1606,7 @@ public struct IslandState: Equatable, Sendable {
 
         var matchedDeepIDs = Set<String>()
         var matchedFallbackIndices = Set<Int>()
+        var pidClaimedFallbackIndices = Set<Int>()
 
         func applyEnrichment(deepID: String, from fallback: AgentInstance) {
             guard var deepAgent = allAgents[deepID] else { return }
@@ -465,20 +1628,24 @@ public struct IslandState: Equatable, Sendable {
             matchedDeepIDs.insert(deepID)
         }
 
-        // Priority 1: Exact processIdentifier match.
+        // Priority 1: Exact processIdentifier match. Do NOT consume the fallback index so
+        // multiple conversations/subagents sharing the same PID are all enriched.
         for deepID in deepIDs {
             guard let pid = allAgents[deepID]?.processIdentifier else { continue }
             if let fallbackIndex = fallbackAgents.indices.first(where: {
-                !matchedFallbackIndices.contains($0) && fallbackAgents[$0].processIdentifier == pid
+                fallbackAgents[$0].processIdentifier == pid
             }) {
-                matchedFallbackIndices.insert(fallbackIndex)
+                pidClaimedFallbackIndices.insert(fallbackIndex)
                 applyEnrichment(deepID: deepID, from: fallbackAgents[fallbackIndex])
             }
         }
 
         // Priority 2: Matching non-empty (multiplexer, multiplexerSession, paneID).
+        // Only runs for deep entries without a known PID so a PID-bearing entry never steals
+        // another process's terminalInfo.
         for deepID in deepIDs where !matchedDeepIDs.contains(deepID) {
-            guard let deepTerm = allAgents[deepID]?.terminalInfo,
+            guard allAgents[deepID]?.processIdentifier == nil,
+                  let deepTerm = allAgents[deepID]?.terminalInfo,
                   TerminalSessionInfo.nonEmpty(deepTerm.paneID) != nil else {
                 continue
             }
@@ -494,16 +1661,19 @@ public struct IslandState: Equatable, Sendable {
             }
         }
 
-        // Priority 3: Unique standardized workspacePath match across remaining unmatched rows.
+        // Priority 3: Unique standardized workspacePath match across remaining unmatched
+        // nil-PID deep rows and unclaimed fallback rows.
         var unmatchedDeepByPath: [String: [String]] = [:]
         for deepID in deepIDs where !matchedDeepIDs.contains(deepID) {
+            guard allAgents[deepID]?.processIdentifier == nil else { continue }
             if let path = Self.normalizedWorkspacePath(allAgents[deepID]?.workspacePath) {
                 unmatchedDeepByPath[path, default: []].append(deepID)
             }
         }
 
         var unmatchedFallbackByPath: [String: [Int]] = [:]
-        for idx in fallbackAgents.indices where !matchedFallbackIndices.contains(idx) {
+        for idx in fallbackAgents.indices
+        where !matchedFallbackIndices.contains(idx) && !pidClaimedFallbackIndices.contains(idx) {
             if let path = Self.normalizedWorkspacePath(fallbackAgents[idx].workspacePath) {
                 unmatchedFallbackByPath[path, default: []].append(idx)
             }
@@ -524,7 +1694,8 @@ public struct IslandState: Equatable, Sendable {
         liveFallbackAgyAgents: [AgentInstance],
         excludingIDs: Set<String> = [],
         now: Date = Date(),
-        graceInterval: TimeInterval = 5.0
+        graceInterval: TimeInterval = 5.0,
+        isProcessAlive: (Int32) -> Bool = { _ in false }
     ) {
         let liveFallbackPIDs = Set(liveFallbackAgyAgents.compactMap(\.processIdentifier))
         let pendingApprovalAgentIDs = Set(approvalQueue.map(\.agentID))
@@ -538,6 +1709,9 @@ public struct IslandState: Equatable, Sendable {
             }
             if let pid = agent.processIdentifier {
                 if !liveFallbackPIDs.contains(pid) && !pendingApprovalAgentIDs.contains(id) {
+                    if now.timeIntervalSince(agent.lastUpdated) < graceInterval && isProcessAlive(pid) {
+                        return nil
+                    }
                     return id
                 }
                 return nil
@@ -553,8 +1727,22 @@ public struct IslandState: Equatable, Sendable {
             return id
         }
         for id in staleIDs {
-            allAgents.removeValue(forKey: id)
+            let removed = allAgents.removeValue(forKey: id)
             clearInFlightTools(forAgentID: id)
+            if let convID = removed.flatMap(Self.resolvedConversationID) {
+                discoveredSubagentsByParentID.removeValue(forKey: convID)
+            }
+        }
+
+        let remainingDeepPIDs = Set(
+            allAgents.values
+                .filter { $0.source == .agyCLI && $0.isDeepIntegrated && $0.status.isLiveRunning }
+                .compactMap(\.processIdentifier)
+        )
+        for pid in Array(currentConversationIDByPID.keys) {
+            if !liveFallbackPIDs.contains(pid) && !remainingDeepPIDs.contains(pid) && !isProcessAlive(pid) {
+                currentConversationIDByPID.removeValue(forKey: pid)
+            }
         }
     }
 
@@ -1418,7 +2606,12 @@ public final class IslandStore {
     public var policyEngine: ApprovalPolicyEngine { state.policyEngine }
     public var presentationMode: IslandPresentationMode { state.presentationMode }
     public var selectedTab: DockTab { state.selectedTab }
+    public var visibleAgentTree: [AgentTreeNode] { state.visibleAgentTree }
     public var visibleRunningAgents: [AgentInstance] { state.visibleRunningAgents }
+    public var preferredExpandedHeight: CGFloat { state.preferredExpandedHeight }
+    public var currentConversationIDByPID: [Int32: String] { state.currentConversationIDByPID }
+    public var conversationTitleByID: [String: String] { state.conversationTitleByID }
+    public var discoveredSubagentsByParentID: [String: [AgentSubagentNode]] { state.discoveredSubagentsByParentID }
     public var collapsedRunningCompanies: [AICompany] { state.collapsedRunningCompanies }
     public var hasWorkingAgent: Bool { state.hasWorkingAgent }
     public var pendingApprovalCount: Int { state.pendingApprovalCount }
@@ -1473,6 +2666,28 @@ public final class IslandStore {
         state.removeAgent(id: id)
     }
 
+    public func updateConversationMetadata(
+        conversationID: String,
+        title: String?,
+        parentConversationID: String?
+    ) {
+        state.updateConversationMetadata(
+            conversationID: conversationID,
+            title: title,
+            parentConversationID: parentConversationID
+        )
+    }
+
+    public func syncDiscoveredSubagents(
+        parentConversationID: String,
+        subagents: [AgentSubagentNode]
+    ) {
+        state.syncDiscoveredSubagents(
+            parentConversationID: parentConversationID,
+            subagents: subagents
+        )
+    }
+
     @discardableResult
     public func markAgentInterrupted(id: String, now: Date = Date()) -> Bool {
         let prevQueue = state.approvalQueue
@@ -1512,7 +2727,8 @@ public final class IslandStore {
         liveFallbackAgyAgents: [AgentInstance],
         excludingIDs: Set<String> = [],
         now: Date = Date(),
-        graceInterval: TimeInterval = 5.0
+        graceInterval: TimeInterval = 5.0,
+        isProcessAlive: (Int32) -> Bool = { _ in false }
     ) {
         let prevQueue = state.approvalQueue
         let prevRetained = state.retainedApprovals
@@ -1528,7 +2744,8 @@ public final class IslandStore {
             liveFallbackAgyAgents: liveFallbackAgyAgents,
             excludingIDs: excludingIDs,
             now: now,
-            graceInterval: graceInterval
+            graceInterval: graceInterval,
+            isProcessAlive: isProcessAlive
         )
 
         let currentAlertID: String?

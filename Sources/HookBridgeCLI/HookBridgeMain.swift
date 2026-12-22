@@ -115,15 +115,52 @@ struct HookBridgeMain {
         }
 
         let environment = ProcessInfo.processInfo.environment
-        let ancestorAgyPID = resolveAncestorAgyPID()
-        let tty = ancestorAgyPID.flatMap(resolveControllingTTY(for:)) ?? resolveControllingTTY(for: Darwin.getpid())
-        let terminalInfo = TerminalSessionInfo.fromEnvironment(environment, tty: tty)
+        let ancestorResolution = resolveAncestorAgyContext()
+        let ancestorAgyPID: Int32?
+        let isAgentViewSession: Bool
+        let parentConversationID: String?
+        let terminalInfo: TerminalSessionInfo?
+        let rawConversationID = input.conversationId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedConversationID = (rawConversationID?.isEmpty == false) ? rawConversationID! : "default"
+
+        switch ancestorResolution {
+        case .interactive(let pid, let isAgentView):
+            ancestorAgyPID = pid
+            isAgentViewSession = isAgentView
+            parentConversationID = AgyHookTranslator.resolveParentConversationID(
+                conversationID: resolvedConversationID,
+                environment: environment
+            )
+            let tty = resolveControllingTTY(for: pid) ?? resolveControllingTTY(for: Darwin.getpid())
+            terminalInfo = TerminalSessionInfo.fromEnvironment(environment, tty: tty)
+        case .sharedServer:
+            ancestorAgyPID = nil
+            isAgentViewSession = false
+            parentConversationID = AgyHookTranslator.resolveParentConversationID(
+                conversationID: resolvedConversationID,
+                environment: environment
+            )
+            // Do not read stale ZELLIJ_* / GHOSTTY_* / tty from the shared server daemon's environment.
+            terminalInfo = nil
+        case .nonSession:
+            writeStdout(AgyHookTranslator.encodePassThroughOutput())
+            return
+        case .unknown:
+            ancestorAgyPID = nil
+            isAgentViewSession = false
+            parentConversationID = nil
+            let tty = resolveControllingTTY(for: Darwin.getpid())
+            terminalInfo = TerminalSessionInfo.fromEnvironment(environment, tty: tty)
+        }
+
         let client = IslandSocketClient(socketPath: socketPath)
         var agent = AgyHookTranslator.makeAgentInstance(
             from: input,
             event: event,
             agentPID: ancestorAgyPID,
-            terminalInfo: terminalInfo
+            terminalInfo: terminalInfo,
+            parentConversationID: parentConversationID,
+            isAgentViewSession: isAgentViewSession
         )
         let runtimeInfo = AgyHookTranslator.makeSessionRuntimeInfo(
             from: input,
@@ -142,10 +179,14 @@ struct HookBridgeMain {
                     try client.sendOneWay(.toolActivity(finishedEvent), connectTimeout: 0.5)
                 }
                 try client.sendOneWay(.agentUpsert(agent), connectTimeout: 0.5)
-                if event != .Stop, let runtimeInfo {
+                if let runtimeInfo {
                     try? client.sendOneWay(.sessionRuntimeInfo(runtimeInfo), connectTimeout: 0.5)
                 }
-                if event == .Stop, let notice = AgyHookTranslator.makeCompletionNotice(from: input) {
+                if event == .Stop,
+                   let notice = AgyHookTranslator.makeCompletionNotice(
+                       from: input,
+                       isSubagent: parentConversationID != nil
+                   ) {
                     try client.sendOneWay(.extensionNotice(notice), connectTimeout: 0.5)
                 }
             } catch {
@@ -626,14 +667,19 @@ struct HookBridgeMain {
         return result
     }
 
+    private enum AncestorAgyResolution {
+        case interactive(pid: Int32, isAgentView: Bool)
+        case sharedServer
+        case nonSession(subcommand: String)
+        case unknown
+    }
+
     private static let nonSessionDaemonFlags: Set<String> = [
         "--daemon",
         "--managed-daemon"
     ]
 
     private static let nonSessionAgySubcommands: Set<String> = [
-        "server",
-        "agentview",
         "acp",
         "daemon",
         "mcp",
@@ -641,6 +687,30 @@ struct HookBridgeMain {
         "version",
         "remote-control",
         "mic-serve"
+    ]
+
+    private static let agySpaceSeparatedValueFlags: Set<String> = [
+        "--add-dir",
+        "--agent",
+        "--conversation",
+        "-r",
+        "--resume",
+        "--effort",
+        "--hub-port",
+        "-i",
+        "--prompt-interactive",
+        "--input-format",
+        "--json-schema",
+        "--log-file",
+        "--mode",
+        "--model",
+        "--output-format",
+        "-p",
+        "--print",
+        "--prompt",
+        "--print-timeout",
+        "--project",
+        "--settings"
     ]
 
     private static func shouldEmitToolStartedAfterApprovalError(_ error: Error) -> Bool {
@@ -667,9 +737,11 @@ struct HookBridgeMain {
         }
     }
 
-    private static func resolveAncestorAgyPID() -> Int32? {
+    private static func resolveAncestorAgyContext() -> AncestorAgyResolution {
         var currentPID = Darwin.getppid()
         var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        var sawSharedServer = false
+        var firstNonSessionSubcommand: String?
 
         for _ in 0..<8 {
             guard currentPID > 1 else { break }
@@ -681,8 +753,18 @@ struct HookBridgeMain {
                 let bytes = pathBuffer.prefix(Int(pathLen)).map { UInt8(bitPattern: $0) }
                 let path = String(decoding: bytes, as: UTF8.self)
                 let exeName = CLIExecutableNameNormalizer.normalize((path as NSString).lastPathComponent)
-                if exeName == "agy", !isNonSessionAgyProcess(pid: currentPID) {
-                    return currentPID
+                if exeName == "agy" {
+                    let classification = classifyAgyProcess(pid: currentPID)
+                    switch classification {
+                    case .interactive(let isAgentView):
+                        return .interactive(pid: currentPID, isAgentView: isAgentView)
+                    case .sharedServer:
+                        sawSharedServer = true
+                    case .nonSession(let subcommand):
+                        if firstNonSessionSubcommand == nil {
+                            firstNonSessionSubcommand = subcommand
+                        }
+                    }
                 }
             }
 
@@ -697,25 +779,61 @@ struct HookBridgeMain {
             }
             currentPID = parent
         }
-        return nil
+        if sawSharedServer {
+            return .sharedServer
+        }
+        if let firstNonSessionSubcommand {
+            return .nonSession(subcommand: firstNonSessionSubcommand)
+        }
+        return .unknown
     }
 
-    private static func isNonSessionAgyProcess(pid: Int32) -> Bool {
+    private enum AgyProcessClassification {
+        case interactive(isAgentView: Bool)
+        case sharedServer
+        case nonSession(subcommand: String)
+    }
+
+    private static func classifyAgyProcess(pid: Int32) -> AgyProcessClassification {
         let arguments = readProcessArguments(pid: pid)
         guard arguments.count > 1 else {
-            return false
+            return .interactive(isAgentView: false)
+        }
+        let subcommand = firstAgyPositionalSubcommand(in: arguments)
+        if subcommand == "server" {
+            return .sharedServer
         }
         let tail = arguments.dropFirst()
-        if tail.contains(where: { nonSessionDaemonFlags.contains($0.lowercased()) }) {
-            return true
+        if let daemonFlag = tail.first(where: { nonSessionDaemonFlags.contains($0.lowercased()) }) {
+            return .nonSession(subcommand: daemonFlag.lowercased())
         }
-        for arg in tail {
-            if arg.hasPrefix("-") {
+        if let subcommand, nonSessionAgySubcommands.contains(subcommand) {
+            return .nonSession(subcommand: subcommand)
+        }
+        return .interactive(isAgentView: subcommand == "agentview")
+    }
+
+    private static func firstAgyPositionalSubcommand(in arguments: [String]) -> String? {
+        guard arguments.count > 1 else {
+            return nil
+        }
+        var index = 1
+        while index < arguments.count {
+            let arg = arguments[index]
+            if arg == "--" {
+                return nil
+            }
+            if !arg.contains("=") && agySpaceSeparatedValueFlags.contains(arg) {
+                index += 2
                 continue
             }
-            return nonSessionAgySubcommands.contains(arg.lowercased())
+            if arg.hasPrefix("-") {
+                index += 1
+                continue
+            }
+            return arg.lowercased()
         }
-        return false
+        return nil
     }
 
     private static func readProcessArguments(pid: Int32) -> [String] {

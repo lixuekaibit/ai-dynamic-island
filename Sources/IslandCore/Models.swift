@@ -170,6 +170,8 @@ public struct TerminalSessionInfo: Hashable, Codable, Sendable {
     public var paneTitle: String?
     public var tty: String?
     public var isSplitPane: Bool
+    public var programTitle: String?
+    public var programState: String?
 
     public init(
         terminalApp: String? = nil,
@@ -180,7 +182,9 @@ public struct TerminalSessionInfo: Hashable, Codable, Sendable {
         paneID: String? = nil,
         paneTitle: String? = nil,
         tty: String? = nil,
-        isSplitPane: Bool = false
+        isSplitPane: Bool = false,
+        programTitle: String? = nil,
+        programState: String? = nil
     ) {
         self.terminalApp = terminalApp
         self.terminalID = terminalID
@@ -191,6 +195,8 @@ public struct TerminalSessionInfo: Hashable, Codable, Sendable {
         self.paneTitle = paneTitle
         self.tty = tty
         self.isSplitPane = isSplitPane
+        self.programTitle = programTitle
+        self.programState = programState
     }
 
     public static func fromEnvironment(
@@ -384,7 +390,9 @@ public struct TerminalSessionInfo: Hashable, Codable, Sendable {
             paneID: Self.nonEmpty(scanned.paneID) ?? Self.nonEmpty(paneID),
             paneTitle: Self.nonEmpty(scanned.paneTitle) ?? Self.nonEmpty(paneTitle),
             tty: Self.cleanedTTY(scanned.tty) ?? Self.cleanedTTY(tty),
-            isSplitPane: isSplitPane || scanned.isSplitPane
+            isSplitPane: isSplitPane || scanned.isSplitPane,
+            programTitle: Self.nonEmpty(scanned.programTitle) ?? Self.nonEmpty(programTitle),
+            programState: Self.nonEmpty(scanned.programState) ?? Self.nonEmpty(programState)
         )
     }
 
@@ -571,6 +579,20 @@ public struct AgentInstance: Identifiable, Hashable, Codable, Sendable {
     public var lastUpdated: Date
     public var isDeepIntegrated: Bool
     public var quickActionLabel: String
+    public var conversationID: String?
+    public var parentConversationID: String?
+    public var conversationTitle: String?
+    public var isAgentViewSession: Bool
+
+    public var isSubagent: Bool {
+        guard let parent = TerminalSessionInfo.nonEmpty(parentConversationID) else {
+            return false
+        }
+        guard let current = TerminalSessionInfo.nonEmpty(conversationID) else {
+            return true
+        }
+        return parent != current
+    }
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -586,6 +608,10 @@ public struct AgentInstance: Identifiable, Hashable, Codable, Sendable {
         case lastUpdated
         case isDeepIntegrated
         case quickActionLabel
+        case conversationID
+        case parentConversationID
+        case conversationTitle
+        case isAgentViewSession
     }
 
     public init(
@@ -601,7 +627,11 @@ public struct AgentInstance: Identifiable, Hashable, Codable, Sendable {
         terminalInfo: TerminalSessionInfo? = nil,
         lastUpdated: Date = Date(),
         isDeepIntegrated: Bool = false,
-        quickActionLabel: String = "打开"
+        quickActionLabel: String = "打开",
+        conversationID: String? = nil,
+        parentConversationID: String? = nil,
+        conversationTitle: String? = nil,
+        isAgentViewSession: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -616,6 +646,10 @@ public struct AgentInstance: Identifiable, Hashable, Codable, Sendable {
         self.lastUpdated = lastUpdated
         self.isDeepIntegrated = isDeepIntegrated
         self.quickActionLabel = quickActionLabel
+        self.conversationID = conversationID
+        self.parentConversationID = parentConversationID
+        self.conversationTitle = conversationTitle
+        self.isAgentViewSession = isAgentViewSession
     }
 
     public init(from decoder: Decoder) throws {
@@ -633,6 +667,85 @@ public struct AgentInstance: Identifiable, Hashable, Codable, Sendable {
         self.lastUpdated = try container.decode(Date.self, forKey: .lastUpdated)
         self.isDeepIntegrated = try container.decode(Bool.self, forKey: .isDeepIntegrated)
         self.quickActionLabel = try container.decode(String.self, forKey: .quickActionLabel)
+        self.conversationID = try container.decodeIfPresent(String.self, forKey: .conversationID)
+        self.parentConversationID = try container.decodeIfPresent(String.self, forKey: .parentConversationID)
+        self.conversationTitle = try container.decodeIfPresent(String.self, forKey: .conversationTitle)
+        self.isAgentViewSession = try container.decodeIfPresent(Bool.self, forKey: .isAgentViewSession) ?? false
+    }
+}
+
+public struct AgentSubagentNode: Identifiable, Hashable, Codable, Sendable {
+    public var id: String
+    public var conversationID: String
+    public var parentConversationID: String
+    public var title: String
+    public var status: AgentRunStatus
+    public var lastUpdated: Date
+
+    public init(
+        id: String,
+        conversationID: String,
+        parentConversationID: String,
+        title: String,
+        status: AgentRunStatus,
+        lastUpdated: Date = Date()
+    ) {
+        self.id = id
+        self.conversationID = conversationID
+        self.parentConversationID = parentConversationID
+        self.title = title
+        self.status = status
+        self.lastUpdated = lastUpdated
+    }
+}
+
+public struct AgentConversationNode: Identifiable, Hashable, Codable, Sendable {
+    public var id: String
+    public var conversationID: String?
+    public var title: String
+    public var subtitle: String?
+    public var status: AgentRunStatus
+    public var isCurrent: Bool
+    public var lastUpdated: Date
+    public var subagents: [AgentSubagentNode]
+
+    public init(
+        id: String,
+        conversationID: String? = nil,
+        title: String,
+        subtitle: String? = nil,
+        status: AgentRunStatus,
+        isCurrent: Bool,
+        lastUpdated: Date = Date(),
+        subagents: [AgentSubagentNode] = []
+    ) {
+        self.id = id
+        self.conversationID = conversationID
+        self.title = title
+        self.subtitle = subtitle
+        self.status = status
+        self.isCurrent = isCurrent
+        self.lastUpdated = lastUpdated
+        self.subagents = subagents
+    }
+}
+
+public struct AgentTreeNode: Identifiable, Hashable, Codable, Sendable {
+    public var id: String
+    public var agent: AgentInstance
+    public var conversations: [AgentConversationNode]
+    public var isAgentView: Bool
+
+    public init(
+        id: String,
+        agent: AgentInstance,
+        conversations: [AgentConversationNode] = [],
+        isAgentView: Bool = false
+    ) {
+        self.id = id
+        self.agent = agent
+        self.conversations = conversations
+        self.isAgentView = isAgentView
     }
 }
 
