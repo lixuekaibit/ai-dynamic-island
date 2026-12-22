@@ -543,4 +543,111 @@ final class AgyHookTranslatorTests: XCTestCase {
         XCTAssertEqual(lsOnly?.lsAddress, "localhost:9999")
         XCTAssertNil(lsOnly?.agentPID)
     }
+
+    func testMayRequireTerminalConfirmationForApprovalFiltering() {
+        let searchWeb = AgyHookInput(
+            conversationId: "c-search",
+            workspacePaths: ["/repo"],
+            cwd: "/repo",
+            toolCall: AgyToolCall(id: "t-search", name: "search_web", args: ["query": .string("swift")])
+        )
+        XCTAssertFalse(AgyHookTranslator.mayRequireTerminalConfirmation(input: searchWeb))
+
+        let askQuestion = AgyHookInput(
+            conversationId: "c-ask",
+            workspacePaths: ["/repo"],
+            cwd: "/repo",
+            toolCall: AgyToolCall(id: "t-ask", name: "ask_question", args: ["question": .string("Continue?")])
+        )
+        XCTAssertTrue(AgyHookTranslator.mayRequireTerminalConfirmation(input: askQuestion))
+
+        let insideRead = AgyHookInput(
+            conversationId: "c-read-in",
+            workspacePaths: ["/repo"],
+            cwd: "/repo",
+            toolCall: AgyToolCall(id: "t-read-in", name: "read_file", args: ["Path": .string("/repo/Package.swift")])
+        )
+        XCTAssertFalse(AgyHookTranslator.mayRequireTerminalConfirmation(input: insideRead))
+
+        let outsideRead = AgyHookInput(
+            conversationId: "c-read-out",
+            workspacePaths: ["/repo"],
+            cwd: "/repo",
+            toolCall: AgyToolCall(
+                id: "t-read-out",
+                name: "read_file",
+                args: ["Path": .string("/Users/dev/.gemini/config/hooks.json")]
+            )
+        )
+        XCTAssertTrue(AgyHookTranslator.mayRequireTerminalConfirmation(input: outsideRead))
+
+        let sandboxedCommand = AgyHookInput(
+            conversationId: "c-cmd-safe",
+            workspacePaths: ["/repo"],
+            cwd: "/repo",
+            toolCall: AgyToolCall(
+                id: "t-cmd-safe",
+                name: "run_command",
+                args: ["CommandLine": .string("swift test"), "BypassSandbox": .bool(false)]
+            )
+        )
+        XCTAssertFalse(AgyHookTranslator.mayRequireTerminalConfirmation(input: sandboxedCommand))
+
+        let bypassCommand = AgyHookInput(
+            conversationId: "c-cmd-bypass",
+            workspacePaths: ["/repo"],
+            cwd: "/repo",
+            toolCall: AgyToolCall(
+                id: "t-cmd-bypass",
+                name: "run_command",
+                args: ["CommandLine": .string("swift test"), "BypassSandbox": .bool(true)]
+            )
+        )
+        XCTAssertTrue(AgyHookTranslator.mayRequireTerminalConfirmation(input: bypassCommand))
+
+        let mcpInput = AgyHookInput(
+            conversationId: "c-mcp",
+            workspacePaths: ["/repo"],
+            cwd: "/repo",
+            toolCall: AgyToolCall(
+                id: "t-mcp",
+                name: "call_mcp_tool",
+                args: ["ServerName": .string("google-drive"), "ToolName": .string("search")]
+            )
+        )
+        XCTAssertTrue(AgyHookTranslator.mayRequireTerminalConfirmation(input: mcpInput))
+        let allowMCP = AgyPermissionSettings(allow: ["mcp(google-drive/*)"])
+        XCTAssertFalse(AgyHookTranslator.mayRequireTerminalConfirmation(input: mcpInput, nativeSettings: allowMCP))
+
+        let emptyTool = AgyHookInput(conversationId: "c-empty")
+        XCTAssertFalse(AgyHookTranslator.mayRequireTerminalConfirmation(input: emptyTool))
+    }
+
+    func testMakeToolActivityEventForwardsMayRequireApproval() {
+        let fixedDate = Date(timeIntervalSince1970: 1_735_000_000)
+        let input = AgyHookInput(
+            conversationId: "conv-fwd",
+            cwd: "/repo",
+            toolCall: AgyToolCall(id: "tc-fwd", name: "read_file", args: ["Path": .string("/repo/README.md")])
+        )
+
+        let defaultEvent = AgyHookTranslator.makeToolActivityEvent(from: input, phase: .started, now: fixedDate)
+        XCTAssertEqual(defaultEvent?.mayRequireApproval, true)
+
+        let falseEvent = AgyHookTranslator.makeToolActivityEvent(
+            from: input,
+            phase: .started,
+            mayRequireApproval: false,
+            now: fixedDate
+        )
+        XCTAssertEqual(falseEvent?.mayRequireApproval, false)
+
+        let trueEvent = AgyHookTranslator.makeToolActivityEvent(
+            from: input,
+            phase: .started,
+            mayRequireApproval: true,
+            now: fixedDate
+        )
+        XCTAssertEqual(trueEvent?.mayRequireApproval, true)
+    }
 }

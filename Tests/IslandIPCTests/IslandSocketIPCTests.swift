@@ -575,4 +575,116 @@ final class IslandSocketIPCTests: XCTestCase {
             }
         }
     }
+
+    func testToolActivityMayRequireApprovalRoundTripOverCodecAndSocket() async throws {
+        let fixedDate = Date(timeIntervalSince1970: 1_735_000_000.25)
+        let eventFalse = ToolActivityEvent(
+            toolCallID: "tc-flag-false",
+            agentID: "agy:conv-flag",
+            agentName: "agy CLI",
+            company: .google,
+            conversationID: "conv-flag",
+            toolName: "search_web",
+            preview: "swift testing",
+            workingDirectory: "/tmp/repo",
+            phase: .started,
+            isCommandTool: false,
+            mayRequireApproval: false,
+            timestamp: fixedDate
+        )
+        let eventTrue = ToolActivityEvent(
+            toolCallID: "tc-flag-true",
+            agentID: "agy:conv-flag",
+            agentName: "agy CLI",
+            company: .google,
+            conversationID: "conv-flag",
+            toolName: "ask_question",
+            preview: "Proceed?",
+            workingDirectory: "/tmp/repo",
+            phase: .started,
+            isCommandTool: false,
+            mayRequireApproval: true,
+            timestamp: fixedDate
+        )
+
+        // Direct IPCJSONCodec round-trip
+        let encodedFalse = try IPCJSONCodec.encodeLine(IPCEnvelope(timestamp: fixedDate, payload: .toolActivity(eventFalse)))
+        let decodedFalse = try IPCJSONCodec.decodeLine(encodedFalse)
+        if case .toolActivity(let decoded) = decodedFalse.payload {
+            XCTAssertEqual(decoded, eventFalse)
+            XCTAssertFalse(decoded.mayRequireApproval)
+        } else {
+            XCTFail("Expected toolActivity payload for false case")
+        }
+
+        let encodedTrue = try IPCJSONCodec.encodeLine(IPCEnvelope(timestamp: fixedDate, payload: .toolActivity(eventTrue)))
+        let decodedTrue = try IPCJSONCodec.decodeLine(encodedTrue)
+        if case .toolActivity(let decoded) = decodedTrue.payload {
+            XCTAssertEqual(decoded, eventTrue)
+            XCTAssertTrue(decoded.mayRequireApproval)
+        } else {
+            XCTFail("Expected toolActivity payload for true case")
+        }
+
+        // Unix socket round-trip
+        let socketPath = makeSocketPath()
+        let activities = AsyncRecorder<ToolActivityEvent>()
+        let server = IslandSocketServer(
+            socketPath: socketPath,
+            handlers: .init(
+                onToolActivity: { await activities.append($0) }
+            )
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let client = IslandSocketClient(socketPath: socketPath)
+        try client.sendOneWay(.toolActivity(eventFalse))
+        try client.sendOneWay(.toolActivity(eventTrue))
+
+        let received = try await activities.waitForCount(2)
+        XCTAssertEqual(received.count, 2)
+        let byID = Dictionary(uniqueKeysWithValues: received.map { ($0.toolCallID, $0) })
+        XCTAssertEqual(byID["tc-flag-false"]?.mayRequireApproval, false)
+        XCTAssertEqual(byID["tc-flag-true"]?.mayRequireApproval, true)
+    }
+
+    func testToolActivityLegacyPayloadWithoutMayRequireApprovalDefaultsToTrue() throws {
+        let legacyJSON = """
+        {
+          "messageID": "legacy-msg-1",
+          "payload": {
+            "toolActivity": {
+              "_0": {
+                "agentID": "agy:conv-legacy",
+                "agentName": "agy CLI",
+                "company": { "google": {} },
+                "conversationID": "conv-legacy",
+                "isCommandTool": true,
+                "phase": "started",
+                "preview": "swift test",
+                "timestamp": "2026-01-01T00:00:00.000Z",
+                "toolCallID": "tc-legacy-1",
+                "toolName": "run_command"
+              }
+            }
+          },
+          "protocolVersion": 1,
+          "timestamp": "2026-01-01T00:00:00.000Z"
+        }
+        """
+
+        let envelope = try IPCJSONCodec.decodeLine(Data(legacyJSON.utf8))
+        guard case .toolActivity(let event) = envelope.payload else {
+            XCTFail("Expected toolActivity payload, got \(envelope.payload)")
+            return
+        }
+
+        XCTAssertEqual(event.toolCallID, "tc-legacy-1")
+        XCTAssertEqual(event.agentID, "agy:conv-legacy")
+        XCTAssertEqual(event.toolName, "run_command")
+        XCTAssertEqual(event.phase, .started)
+        XCTAssertTrue(event.isCommandTool)
+        XCTAssertTrue(event.mayRequireApproval)
+    }
 }

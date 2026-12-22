@@ -996,7 +996,10 @@ public final class AppCoordinator: NSObject {
 
     private func handleIncomingToolActivity(_ event: ToolActivityEvent) {
         var baselineChildPIDs: Set<Int32> = []
-        if event.phase == .started && event.isCommandTool {
+        if event.phase == .started
+            && event.isCommandTool
+            && event.mayRequireApproval
+            && !ApprovalRiskClassifier.isNonInteractiveSafeTool(event.toolName) {
             let parentPIDs = candidateParentPIDs(
                 agentID: event.agentID,
                 explicitPID: event.agentPID,

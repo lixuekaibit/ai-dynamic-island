@@ -19,6 +19,7 @@ public struct InFlightToolRecord: Equatable, Sendable {
     public var agentPID: Int32?
     public var baselineChildPIDs: Set<Int32>
     public var isCommandTool: Bool
+    public var mayRequireApproval: Bool
     public var startedAt: Date
     public var hasNotifiedStall: Bool
     public var observedChildProcess: Bool
@@ -35,6 +36,7 @@ public struct InFlightToolRecord: Equatable, Sendable {
         agentPID: Int32? = nil,
         baselineChildPIDs: Set<Int32> = [],
         isCommandTool: Bool,
+        mayRequireApproval: Bool = true,
         startedAt: Date,
         hasNotifiedStall: Bool = false,
         observedChildProcess: Bool = false
@@ -50,6 +52,7 @@ public struct InFlightToolRecord: Equatable, Sendable {
         self.agentPID = agentPID
         self.baselineChildPIDs = baselineChildPIDs
         self.isCommandTool = isCommandTool
+        self.mayRequireApproval = mayRequireApproval
         self.startedAt = startedAt
         self.hasNotifiedStall = hasNotifiedStall
         self.observedChildProcess = observedChildProcess
@@ -311,7 +314,7 @@ public struct IslandState: Equatable, Sendable {
     }
 
     public var hasInFlightCommandTool: Bool {
-        inFlightTools.values.contains { $0.isCommandTool && !$0.observedChildProcess }
+        inFlightTools.values.contains { $0.isCommandTool && $0.mayRequireApproval && !$0.observedChildProcess }
     }
 
     public var savedApprovalRuleCount: Int {
@@ -1013,6 +1016,9 @@ public struct IslandState: Equatable, Sendable {
 
         switch event.phase {
         case .started:
+            if !event.mayRequireApproval || ApprovalRiskClassifier.isNonInteractiveSafeTool(event.toolName) {
+                return
+            }
             // Protect against out-of-order socket delivery where PostToolUse beats PreToolUse.
             if let finishedAt = recentlyFinishedToolIDs[trimmedID],
                event.timestamp <= finishedAt.addingTimeInterval(5.0) {
@@ -1030,6 +1036,7 @@ public struct IslandState: Equatable, Sendable {
                 agentPID: event.agentPID,
                 baselineChildPIDs: baselineChildPIDs,
                 isCommandTool: event.isCommandTool,
+                mayRequireApproval: event.mayRequireApproval,
                 startedAt: event.timestamp
             )
         case .finished:
@@ -1075,6 +1082,9 @@ public struct IslandState: Equatable, Sendable {
 
         for id in sortedIDs {
             guard var record = inFlightTools[id] else { continue }
+            if !record.mayRequireApproval || ApprovalRiskClassifier.isNonInteractiveSafeTool(record.toolName) {
+                continue
+            }
             if liveApprovalIDs.contains(record.toolCallID) {
                 continue
             }

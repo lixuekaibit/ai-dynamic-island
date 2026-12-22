@@ -240,10 +240,15 @@ public enum InstalledAICatalog {
         return nil
     }
 
-    public static func matchCLIAgent(executableName: String) -> KnownCLIAgent? {
-        let normalized = executableName
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
+    public static func matchCLIAgent(
+        executableName: String,
+        allowSelfUpdateSuffix: Bool = true
+    ) -> KnownCLIAgent? {
+        let normalized = allowSelfUpdateSuffix
+            ? CLIExecutableNameNormalizer.normalize(executableName)
+            : executableName
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
         guard !normalized.isEmpty else {
             return nil
         }
@@ -302,7 +307,7 @@ public enum InstalledAICatalog {
                     continue
                 }
 
-                if matchCLIAgent(executableName: item) != nil {
+                if matchCLIAgent(executableName: item, allowSelfUpdateSuffix: false) != nil {
                     discovered.insert(item.lowercased())
                 }
             }

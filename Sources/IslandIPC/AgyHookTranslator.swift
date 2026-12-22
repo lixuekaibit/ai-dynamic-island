@@ -279,10 +279,26 @@ public enum AgyHookTranslator {
         }
     }
 
+    public static func mayRequireTerminalConfirmation(
+        input: AgyHookInput,
+        mode: ApprovalManagementMode = .notifyOnly,
+        nativeSettings: AgyPermissionSettings = AgyPermissionSettings()
+    ) -> Bool {
+        guard let context = makeToolCallContext(from: input) else {
+            return false
+        }
+        return ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+            context,
+            mode: mode,
+            nativeSettings: nativeSettings
+        )
+    }
+
     public static func makeToolActivityEvent(
         from input: AgyHookInput,
         phase: ToolActivityEvent.Phase,
         agentPID: Int32? = nil,
+        mayRequireApproval: Bool = true,
         now: Date = Date()
     ) -> ToolActivityEvent? {
         guard let toolCall = input.toolCall,
@@ -308,6 +324,7 @@ public enum AgyHookTranslator {
             agentPID: agentPID,
             phase: phase,
             isCommandTool: ApprovalRiskClassifier.isCommandTool(toolName),
+            mayRequireApproval: mayRequireApproval,
             timestamp: now
         )
     }

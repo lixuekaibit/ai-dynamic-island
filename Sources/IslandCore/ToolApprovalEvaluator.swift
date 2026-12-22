@@ -159,6 +159,89 @@ public enum ToolApprovalEvaluator {
         return .requireApproval(riskLevel: effectiveRisk, reason: "未知工具权限审批")
     }
 
+    public static func mayRequireTerminalConfirmation(
+        _ context: ToolCallContext,
+        mode: ApprovalManagementMode,
+        nativeSettings: AgyPermissionSettings = AgyPermissionSettings()
+    ) -> Bool {
+        let normalizedTool = context.toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalizedTool.isEmpty else {
+            return false
+        }
+
+        let allowedRoots = buildAllowedRoots(from: context)
+        let risk = ApprovalRiskClassifier.classify(
+            toolName: context.toolName,
+            commandPreview: context.commandPreview,
+            targetPath: context.targetPath,
+            workspacePaths: allowedRoots,
+            cwd: context.cwd,
+            bypassSandbox: context.bypassSandbox
+        )
+
+        let nativeVerdict = nativeSettings.evaluate(
+            toolName: context.toolName,
+            commandPreview: context.commandPreview,
+            targetPath: context.targetPath,
+            targetURL: context.targetURL,
+            mcpServer: context.mcpServer,
+            mcpTool: context.mcpTool,
+            workspacePaths: context.workspacePaths,
+            cwd: context.cwd
+        )
+
+        if nativeVerdict == .deny {
+            return false
+        }
+        if nativeVerdict == .ask {
+            return true
+        }
+
+        if ApprovalRiskClassifier.isInteractiveUserPromptTool(normalizedTool) {
+            return true
+        }
+        if ApprovalRiskClassifier.isNonInteractiveSafeTool(normalizedTool) {
+            return false
+        }
+
+        if ApprovalRiskClassifier.isFileReadTool(normalizedTool) {
+            let trimmedPath = context.targetPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if trimmedPath.isEmpty || ApprovalRiskClassifier.isPathInsideRoots(trimmedPath, roots: allowedRoots) {
+                return false
+            }
+            return nativeVerdict != .allow
+        }
+
+        if nativeVerdict == .allow && !context.bypassSandbox && risk != .destructive {
+            return false
+        }
+
+        if ApprovalRiskClassifier.isDestructiveTool(normalizedTool) {
+            return true
+        }
+
+        if ApprovalRiskClassifier.isFileWriteTool(normalizedTool) {
+            let trimmedPath = context.targetPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let isInsideWorkspace = trimmedPath.isEmpty
+                || ApprovalRiskClassifier.isPathInsideRoots(trimmedPath, roots: allowedRoots)
+            if mode != .strict
+                && (nativeSettings.permissionMode == .acceptEdits || nativeSettings.permissionMode == .auto)
+                && isInsideWorkspace {
+                return false
+            }
+            return true
+        }
+
+        if ApprovalRiskClassifier.isCommandTool(normalizedTool) {
+            if context.bypassSandbox || risk == .destructive || risk == .externalPush || mode == .strict {
+                return true
+            }
+            return false
+        }
+
+        return true
+    }
+
     private static func buildAllowedRoots(from context: ToolCallContext) -> [String] {
         var roots: [String] = []
         for path in context.workspacePaths {

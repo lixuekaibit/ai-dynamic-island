@@ -172,10 +172,16 @@ struct HookBridgeMain {
                 if let runtimeInfo {
                     try? client.sendOneWay(.sessionRuntimeInfo(runtimeInfo), connectTimeout: 0.5)
                 }
+                let mayRequireApproval = AgyHookTranslator.mayRequireTerminalConfirmation(
+                    input: input,
+                    mode: mode,
+                    nativeSettings: nativeSettings
+                )
                 if let startedEvent = AgyHookTranslator.makeToolActivityEvent(
                     from: input,
                     phase: .started,
-                    agentPID: ancestorAgyPID
+                    agentPID: ancestorAgyPID,
+                    mayRequireApproval: mayRequireApproval
                 ) {
                     try client.sendOneWay(.toolActivity(startedEvent), connectTimeout: 0.5)
                 }
@@ -215,7 +221,10 @@ struct HookBridgeMain {
                let startedEvent = AgyHookTranslator.makeToolActivityEvent(
                    from: input,
                    phase: .started,
-                   agentPID: ancestorAgyPID
+                   agentPID: ancestorAgyPID,
+                   mayRequireApproval: response.permissionOverrides.allSatisfy {
+                       $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                   }
                ) {
                 try? client.sendOneWay(.toolActivity(startedEvent), connectTimeout: 0.5)
             }
@@ -228,7 +237,8 @@ struct HookBridgeMain {
                 if let startedEvent = AgyHookTranslator.makeToolActivityEvent(
                     from: input,
                     phase: .started,
-                    agentPID: ancestorAgyPID
+                    agentPID: ancestorAgyPID,
+                    mayRequireApproval: true
                 ) {
                     try? client.sendOneWay(.toolActivity(startedEvent), connectTimeout: 0.5)
                 }
@@ -670,7 +680,7 @@ struct HookBridgeMain {
             if pathLen > 0 {
                 let bytes = pathBuffer.prefix(Int(pathLen)).map { UInt8(bitPattern: $0) }
                 let path = String(decoding: bytes, as: UTF8.self)
-                let exeName = (path as NSString).lastPathComponent.lowercased()
+                let exeName = CLIExecutableNameNormalizer.normalize((path as NSString).lastPathComponent)
                 if exeName == "agy", !isNonSessionAgyProcess(pid: currentPID) {
                     return currentPID
                 }
