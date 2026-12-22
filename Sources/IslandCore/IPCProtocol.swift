@@ -36,6 +36,7 @@ public struct ToolActivityEvent: Codable, Equatable, Sendable {
     public var agentPID: Int32?
     public var phase: Phase
     public var isCommandTool: Bool
+    public var mayRequireApproval: Bool
     public var timestamp: Date
 
     private enum CodingKeys: String, CodingKey {
@@ -50,6 +51,7 @@ public struct ToolActivityEvent: Codable, Equatable, Sendable {
         case agentPID
         case phase
         case isCommandTool
+        case mayRequireApproval
         case timestamp
     }
 
@@ -65,6 +67,7 @@ public struct ToolActivityEvent: Codable, Equatable, Sendable {
         agentPID: Int32? = nil,
         phase: Phase,
         isCommandTool: Bool,
+        mayRequireApproval: Bool = true,
         timestamp: Date = Date()
     ) {
         self.toolCallID = toolCallID
@@ -78,6 +81,7 @@ public struct ToolActivityEvent: Codable, Equatable, Sendable {
         self.agentPID = agentPID
         self.phase = phase
         self.isCommandTool = isCommandTool
+        self.mayRequireApproval = mayRequireApproval
         self.timestamp = timestamp
     }
 
@@ -94,6 +98,7 @@ public struct ToolActivityEvent: Codable, Equatable, Sendable {
         self.agentPID = try container.decodeIfPresent(Int32.self, forKey: .agentPID)
         self.phase = try container.decode(Phase.self, forKey: .phase)
         self.isCommandTool = try container.decode(Bool.self, forKey: .isCommandTool)
+        self.mayRequireApproval = try container.decodeIfPresent(Bool.self, forKey: .mayRequireApproval) ?? true
         self.timestamp = try container.decode(Date.self, forKey: .timestamp)
     }
 }

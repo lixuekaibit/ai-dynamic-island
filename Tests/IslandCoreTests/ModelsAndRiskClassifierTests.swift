@@ -282,4 +282,27 @@ final class ModelsAndRiskClassifierTests: XCTestCase {
         let roundTripped = try decoder.decode(RetainedApprovalTask.self, from: encoder.encode(task))
         XCTAssertEqual(roundTripped, task)
     }
+
+    func testCLIExecutableNameNormalizerHandlesSelfUpdateSuffixesAndPreservesNonMatches() {
+        // Positive cases
+        XCTAssertEqual(CLIExecutableNameNormalizer.normalize("agy"), "agy")
+        XCTAssertEqual(CLIExecutableNameNormalizer.normalize("agy.1797957813389169000.old"), "agy")
+        XCTAssertEqual(CLIExecutableNameNormalizer.normalize("  AGY.1797957813389169000.OLD  "), "agy")
+        XCTAssertEqual(CLIExecutableNameNormalizer.normalize("agy.old"), "agy")
+        XCTAssertEqual(CLIExecutableNameNormalizer.normalize("codex.12345.bak"), "codex")
+        XCTAssertEqual(CLIExecutableNameNormalizer.normalize("claude.999.tmp"), "claude")
+        XCTAssertEqual(CLIExecutableNameNormalizer.normalize("agy.old.12345"), "agy")
+        XCTAssertEqual(CLIExecutableNameNormalizer.normalize(".agy.12345.old"), "agy")
+        XCTAssertEqual(CLIExecutableNameNormalizer.normalize("/Users/dev/.local/bin/agy.1797957813389169000.old"), "agy")
+
+        // Negative and edge cases
+        XCTAssertEqual(CLIExecutableNameNormalizer.normalize("agy.sh"), "agy.sh")
+        XCTAssertEqual(CLIExecutableNameNormalizer.normalize("agy.log"), "agy.log")
+        XCTAssertEqual(CLIExecutableNameNormalizer.normalize("agy.py"), "agy.py")
+        XCTAssertEqual(CLIExecutableNameNormalizer.normalize("agy-web-ui"), "agy-web-ui")
+        XCTAssertEqual(CLIExecutableNameNormalizer.normalize("aidi-hook-bridge"), "aidi-hook-bridge")
+        XCTAssertEqual(CLIExecutableNameNormalizer.normalize(".old"), ".old")
+        XCTAssertEqual(CLIExecutableNameNormalizer.normalize(""), "")
+        XCTAssertEqual(CLIExecutableNameNormalizer.normalize("   "), "")
+    }
 }

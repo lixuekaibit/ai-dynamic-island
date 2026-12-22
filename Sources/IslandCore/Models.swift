@@ -4,6 +4,36 @@ public enum IslandCoreModule {
     public static let version = "0.1.0"
 }
 
+public enum CLIExecutableNameNormalizer {
+    private static let selfUpdateSuffixPattern = #"(?:\.\d+)?\.(?:old|bak|tmp)(?:\.\d+)?$"#
+
+    public static func normalize(_ rawExecutableName: String) -> String {
+        let trimmed = rawExecutableName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        let baseName: String
+        if trimmed.contains("/") {
+            baseName = (trimmed as NSString).lastPathComponent
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            baseName = trimmed
+        }
+
+        let lowered = baseName.lowercased()
+        guard let suffixRange = lowered.range(of: selfUpdateSuffixPattern, options: .regularExpression) else {
+            return lowered
+        }
+
+        var stripped = lowered
+        stripped.removeSubrange(suffixRange)
+        if stripped.hasPrefix(".") {
+            stripped = String(stripped.drop { $0 == "." })
+        }
+
+        return stripped.isEmpty ? lowered : stripped
+    }
+}
+
 public enum AICompany: Hashable, Codable, Sendable {
     case google
     case openai
@@ -750,15 +780,22 @@ public enum ApprovalRiskClassifier {
         "ls"
     ]
 
-    private static let internalSafeTools: Set<String> = [
+    private static let nonInteractiveSafeTools: Set<String> = [
         "update_steps",
-        "ask_question",
         "manage_task",
         "manage_subagents",
+        "define_subagent",
+        "invoke_subagent",
         "send_message",
         "list_resources",
         "search_web",
-        "schedule"
+        "schedule",
+        "swarm",
+        "run_workflow"
+    ]
+
+    private static let interactiveUserPromptTools: Set<String> = [
+        "ask_question"
     ]
 
     private static let mcpTools: Set<String> = [
@@ -907,9 +944,18 @@ public enum ApprovalRiskClassifier {
             || normalized.hasPrefix("browser_")
     }
 
-    public static func isInternalSafeTool(_ toolName: String) -> Bool {
+    public static func isNonInteractiveSafeTool(_ toolName: String) -> Bool {
         let normalized = toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return internalSafeTools.contains(normalized)
+        return nonInteractiveSafeTools.contains(normalized)
+    }
+
+    public static func isInteractiveUserPromptTool(_ toolName: String) -> Bool {
+        let normalized = toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return interactiveUserPromptTools.contains(normalized)
+    }
+
+    public static func isInternalSafeTool(_ toolName: String) -> Bool {
+        isNonInteractiveSafeTool(toolName) || isInteractiveUserPromptTool(toolName)
     }
 
     public static func isPathInsideRoots(_ path: String, roots: [String]) -> Bool {

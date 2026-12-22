@@ -951,4 +951,67 @@ final class IslandDetectionTests: XCTestCase {
         )
         XCTAssertTrue(detector.hasNewChildProcess(forParentPIDs: [61054], excludingBaselinePIDs: baseline))
     }
+
+    func testMatchCLIAgentSupportsSelfUpdateSuffixesAndInstalledCLINamesStaysStrict() throws {
+        XCTAssertEqual(InstalledAICatalog.matchCLIAgent(executableName: "agy.1797957813389169000.old")?.id, "agy")
+        XCTAssertEqual(InstalledAICatalog.matchCLIAgent(executableName: "agy.old")?.id, "agy")
+        XCTAssertEqual(InstalledAICatalog.matchCLIAgent(executableName: "codex.12345.bak")?.id, "codex")
+        XCTAssertNil(InstalledAICatalog.matchCLIAgent(executableName: "agy.sh"))
+        XCTAssertNil(InstalledAICatalog.matchCLIAgent(executableName: "agy-web-ui"))
+        XCTAssertNil(
+            InstalledAICatalog.matchCLIAgent(
+                executableName: "agy.1797957813389169000.old",
+                allowSelfUpdateSuffix: false
+            )
+        )
+
+        let tempDir = try makeTempDirectory()
+        let fm = FileManager.default
+        for name in ["agy", "agy.1797957813389169000.old", "codex.12345.old"] {
+            let fileURL = tempDir.appendingPathComponent(name)
+            try "#!/bin/sh\n".write(to: fileURL, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fileURL.path)
+        }
+
+        let discovered = InstalledAICatalog.installedCLINames(in: [tempDir.path])
+        XCTAssertEqual(discovered, Set(["agy"]))
+    }
+
+    func testDetectRunningCLIAgentsIncludesSelfUpdatedAgySessionAlongsideFreshAgySession() {
+        let sharedWorkspace = "/Users/dev/workspace/ai-dynamic-island"
+        let query = StubProcessQuery(
+            cliProcesses: [
+                ObservedProcess(
+                    pid: 90441,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["agy"],
+                    workingDirectory: sharedWorkspace,
+                    controllingTTY: "ttys000"
+                ),
+                ObservedProcess(
+                    pid: 1075,
+                    executableName: "agy.1797957813389169000.old",
+                    executablePath: "/Users/dev/.local/bin/agy.1797957813389169000.old",
+                    arguments: ["agy"],
+                    workingDirectory: sharedWorkspace,
+                    controllingTTY: "ttys006"
+                ),
+                ObservedProcess(
+                    pid: 1076,
+                    executableName: "agy.1797957813389169000.old",
+                    executablePath: "/Users/dev/.local/bin/agy.1797957813389169000.old",
+                    arguments: ["agy", "server", "run"],
+                    workingDirectory: sharedWorkspace
+                )
+            ]
+        )
+
+        let agents = RunningAIDetector(query: query).detectRunningCLIAgents()
+        XCTAssertEqual(agents.count, 2)
+        XCTAssertTrue(agents.allSatisfy { $0.name == "agy CLI" })
+        XCTAssertEqual(Set(agents.compactMap(\.processIdentifier)), Set([1075, 90441]))
+        XCTAssertEqual(Set(agents.map(\.id)), Set(["cli:agy:1075", "cli:agy:90441"]))
+        XCTAssertFalse(agents.contains(where: { $0.processIdentifier == 1076 }))
+    }
 }

@@ -481,4 +481,466 @@ final class SmartManagedApprovalTests: XCTestCase {
         )
         XCTAssertEqual(store.presentationMode, .collapsed)
     }
+
+    func testApprovalRiskClassifierSafeAndInteractivePromptTools() {
+        let nonInteractiveTools = [
+            "update_steps",
+            "manage_task",
+            "manage_subagents",
+            "define_subagent",
+            "invoke_subagent",
+            "send_message",
+            "list_resources",
+            "search_web",
+            "schedule",
+            "swarm",
+            "run_workflow",
+            "  SEARCH_WEB  "
+        ]
+
+        for tool in nonInteractiveTools {
+            XCTAssertTrue(ApprovalRiskClassifier.isNonInteractiveSafeTool(tool), "Expected non-interactive safe: \(tool)")
+            XCTAssertFalse(ApprovalRiskClassifier.isInteractiveUserPromptTool(tool), "Expected not interactive prompt: \(tool)")
+            XCTAssertTrue(ApprovalRiskClassifier.isInternalSafeTool(tool), "Expected internal safe: \(tool)")
+        }
+
+        for promptTool in ["ask_question", "  ASK_QUESTION  "] {
+            XCTAssertFalse(ApprovalRiskClassifier.isNonInteractiveSafeTool(promptTool))
+            XCTAssertTrue(ApprovalRiskClassifier.isInteractiveUserPromptTool(promptTool))
+            XCTAssertTrue(ApprovalRiskClassifier.isInternalSafeTool(promptTool))
+        }
+
+        for regularTool in ["read_file", "edit_file", "run_command", "call_mcp_tool", "read_url"] {
+            XCTAssertFalse(ApprovalRiskClassifier.isNonInteractiveSafeTool(regularTool))
+            XCTAssertFalse(ApprovalRiskClassifier.isInteractiveUserPromptTool(regularTool))
+            XCTAssertFalse(ApprovalRiskClassifier.isInternalSafeTool(regularTool))
+        }
+    }
+
+    func testMayRequireTerminalConfirmationAcrossModes() {
+        let workspace = "/tmp/ws-confirm"
+        let allModes: [ApprovalManagementMode] = [.notifyOnly, .smartManaged, .strict]
+
+        let searchWeb = ToolCallContext(
+            toolName: "search_web",
+            commandPreview: "swift concurrency",
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let askQuestion = ToolCallContext(
+            toolName: "ask_question",
+            commandPreview: "Proceed with migration?",
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let invokeSubagent = ToolCallContext(
+            toolName: "invoke_subagent",
+            commandPreview: "research",
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let runWorkflow = ToolCallContext(
+            toolName: "run_workflow",
+            commandPreview: "verify",
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let swarm = ToolCallContext(
+            toolName: "swarm",
+            commandPreview: "status",
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let insideRead = ToolCallContext(
+            toolName: "read_file",
+            commandPreview: "\(workspace)/Sources/App.swift",
+            targetPath: "\(workspace)/Sources/App.swift",
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let outsideRead = ToolCallContext(
+            toolName: "read_file",
+            commandPreview: "/Users/dev/.gemini/config/hooks.json",
+            targetPath: "/Users/dev/.gemini/config/hooks.json",
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let insideEdit = ToolCallContext(
+            toolName: "edit_file",
+            commandPreview: "\(workspace)/Sources/App.swift",
+            targetPath: "\(workspace)/Sources/App.swift",
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let outsideEdit = ToolCallContext(
+            toolName: "edit_file",
+            commandPreview: "/Users/dev/other/File.swift",
+            targetPath: "/Users/dev/other/File.swift",
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let sandboxedCommand = ToolCallContext(
+            toolName: "run_command",
+            commandPreview: "swift test",
+            bypassSandbox: false,
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let bypassCommand = ToolCallContext(
+            toolName: "run_command",
+            commandPreview: "swift test",
+            bypassSandbox: true,
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let destructiveCommand = ToolCallContext(
+            toolName: "run_command",
+            commandPreview: "rm -rf /tmp/build",
+            bypassSandbox: false,
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let pushCommand = ToolCallContext(
+            toolName: "run_command",
+            commandPreview: "git push origin main",
+            bypassSandbox: false,
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let mcpCall = ToolCallContext(
+            toolName: "call_mcp_tool",
+            commandPreview: "google-drive/search",
+            mcpServer: "google-drive",
+            mcpTool: "search",
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let readURL = ToolCallContext(
+            toolName: "read_url",
+            commandPreview: "https://docs.antigravity.google/hooks",
+            targetURL: "https://docs.antigravity.google/hooks",
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let unknownTool = ToolCallContext(
+            toolName: "custom_external_tool",
+            commandPreview: "payload",
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let emptyTool = ToolCallContext(toolName: "   ")
+
+        let askSearchSettings = AgyPermissionSettings(ask: ["tool(search_web)"])
+        let askCommandSettings = AgyPermissionSettings(ask: ["command(swift test)"])
+        let allowOutsideReadSettings = AgyPermissionSettings(allow: ["read_file(/Users/dev/.gemini/config/*)"])
+        let acceptEditsSettings = AgyPermissionSettings(permissionMode: .acceptEdits)
+        let autoSettings = AgyPermissionSettings(permissionMode: .auto)
+        let denySettings = AgyPermissionSettings(
+            deny: [
+                "command(rm -rf)",
+                "command(swift test)",
+                "read_file(/Users/dev/.gemini/config/hooks.json)",
+                "tool(ask_question)"
+            ]
+        )
+        let allowExternalSettings = AgyPermissionSettings(
+            allow: ["mcp(google-drive/*)", "read_url(antigravity.google)"]
+        )
+
+        for mode in allModes {
+            // Non-interactive safe tools skip alerts unless native ask matches.
+            XCTAssertFalse(ToolApprovalEvaluator.mayRequireTerminalConfirmation(searchWeb, mode: mode), "mode=\(mode)")
+            XCTAssertTrue(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    searchWeb,
+                    mode: mode,
+                    nativeSettings: askSearchSettings
+                ),
+                "mode=\(mode)"
+            )
+            XCTAssertFalse(ToolApprovalEvaluator.mayRequireTerminalConfirmation(invokeSubagent, mode: mode), "mode=\(mode)")
+            XCTAssertFalse(ToolApprovalEvaluator.mayRequireTerminalConfirmation(runWorkflow, mode: mode), "mode=\(mode)")
+            XCTAssertFalse(ToolApprovalEvaluator.mayRequireTerminalConfirmation(swarm, mode: mode), "mode=\(mode)")
+
+            // ask_question retains terminal confirmation reminder.
+            XCTAssertTrue(ToolApprovalEvaluator.mayRequireTerminalConfirmation(askQuestion, mode: mode), "mode=\(mode)")
+
+            // Read tools respect workspace boundary and native allow.
+            XCTAssertFalse(ToolApprovalEvaluator.mayRequireTerminalConfirmation(insideRead, mode: mode), "mode=\(mode)")
+            XCTAssertTrue(ToolApprovalEvaluator.mayRequireTerminalConfirmation(outsideRead, mode: mode), "mode=\(mode)")
+            XCTAssertFalse(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    outsideRead,
+                    mode: mode,
+                    nativeSettings: allowOutsideReadSettings
+                ),
+                "mode=\(mode)"
+            )
+
+            // File edit confirmation depends on permission mode and Island mode.
+            XCTAssertTrue(ToolApprovalEvaluator.mayRequireTerminalConfirmation(insideEdit, mode: mode), "mode=\(mode)")
+            XCTAssertTrue(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    outsideEdit,
+                    mode: mode,
+                    nativeSettings: acceptEditsSettings
+                ),
+                "mode=\(mode)"
+            )
+            XCTAssertEqual(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    insideEdit,
+                    mode: mode,
+                    nativeSettings: acceptEditsSettings
+                ),
+                mode == .strict,
+                "mode=\(mode)"
+            )
+            XCTAssertEqual(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    insideEdit,
+                    mode: mode,
+                    nativeSettings: autoSettings
+                ),
+                mode == .strict,
+                "mode=\(mode)"
+            )
+
+            // Command tools: sandboxed normal passes in notifyOnly/smartManaged, strict requires confirmation.
+            XCTAssertEqual(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(sandboxedCommand, mode: mode),
+                mode == .strict,
+                "mode=\(mode)"
+            )
+            XCTAssertTrue(ToolApprovalEvaluator.mayRequireTerminalConfirmation(bypassCommand, mode: mode), "mode=\(mode)")
+            XCTAssertTrue(ToolApprovalEvaluator.mayRequireTerminalConfirmation(destructiveCommand, mode: mode), "mode=\(mode)")
+            XCTAssertTrue(ToolApprovalEvaluator.mayRequireTerminalConfirmation(pushCommand, mode: mode), "mode=\(mode)")
+            XCTAssertTrue(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    sandboxedCommand,
+                    mode: mode,
+                    nativeSettings: askCommandSettings
+                ),
+                "mode=\(mode)"
+            )
+
+            // Native deny suppresses confirmation across all modes.
+            XCTAssertFalse(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    bypassCommand,
+                    mode: mode,
+                    nativeSettings: denySettings
+                ),
+                "mode=\(mode)"
+            )
+            XCTAssertFalse(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    destructiveCommand,
+                    mode: mode,
+                    nativeSettings: denySettings
+                ),
+                "mode=\(mode)"
+            )
+            XCTAssertFalse(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    outsideRead,
+                    mode: mode,
+                    nativeSettings: denySettings
+                ),
+                "mode=\(mode)"
+            )
+            XCTAssertFalse(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    askQuestion,
+                    mode: mode,
+                    nativeSettings: denySettings
+                ),
+                "mode=\(mode)"
+            )
+
+            // External MCP and URL tools alert by default unless allowed by native settings.
+            XCTAssertTrue(ToolApprovalEvaluator.mayRequireTerminalConfirmation(mcpCall, mode: mode), "mode=\(mode)")
+            XCTAssertTrue(ToolApprovalEvaluator.mayRequireTerminalConfirmation(readURL, mode: mode), "mode=\(mode)")
+            XCTAssertFalse(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    mcpCall,
+                    mode: mode,
+                    nativeSettings: allowExternalSettings
+                ),
+                "mode=\(mode)"
+            )
+            XCTAssertFalse(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    readURL,
+                    mode: mode,
+                    nativeSettings: allowExternalSettings
+                ),
+                "mode=\(mode)"
+            )
+
+            // Unknown external tools alert by default; empty tool name never alerts.
+            XCTAssertTrue(ToolApprovalEvaluator.mayRequireTerminalConfirmation(unknownTool, mode: mode), "mode=\(mode)")
+            XCTAssertFalse(ToolApprovalEvaluator.mayRequireTerminalConfirmation(emptyTool, mode: mode), "mode=\(mode)")
+        }
+    }
+
+    func testStallWatchdogFiltersNonApprovalAndNonInteractiveTools() {
+        var state = IslandState()
+
+        // 1. search_web is ignored both with mayRequireApproval: false and defensively with true.
+        let searchFalse = ToolActivityEvent(
+            toolCallID: "tc-search-false",
+            agentID: "agy:conv-s",
+            agentName: "agy CLI",
+            company: .google,
+            conversationID: "conv-s",
+            toolName: "search_web",
+            preview: "swift testing",
+            phase: .started,
+            isCommandTool: false,
+            mayRequireApproval: false,
+            timestamp: fixedDate
+        )
+        let searchTrue = ToolActivityEvent(
+            toolCallID: "tc-search-true",
+            agentID: "agy:conv-s",
+            agentName: "agy CLI",
+            company: .google,
+            conversationID: "conv-s",
+            toolName: "search_web",
+            preview: "swift actor",
+            phase: .started,
+            isCommandTool: false,
+            mayRequireApproval: true,
+            timestamp: fixedDate
+        )
+        state.handleToolActivity(searchFalse)
+        state.handleToolActivity(searchTrue)
+
+        // 2. Workspace read_file and sandboxed run_command with mayRequireApproval: false are skipped.
+        let workspaceRead = ToolActivityEvent(
+            toolCallID: "tc-ws-read",
+            agentID: "agy:conv-w",
+            agentName: "agy CLI",
+            company: .google,
+            conversationID: "conv-w",
+            toolName: "read_file",
+            preview: "/tmp/ws/Sources/App.swift",
+            phase: .started,
+            isCommandTool: false,
+            mayRequireApproval: false,
+            timestamp: fixedDate
+        )
+        let sandboxedCmd = ToolActivityEvent(
+            toolCallID: "tc-sandbox-cmd",
+            agentID: "agy:conv-w",
+            agentName: "agy CLI",
+            company: .google,
+            conversationID: "conv-w",
+            toolName: "run_command",
+            preview: "swift test",
+            phase: .started,
+            isCommandTool: true,
+            mayRequireApproval: false,
+            timestamp: fixedDate
+        )
+        state.handleToolActivity(workspaceRead)
+        state.handleToolActivity(sandboxedCmd)
+
+        XCTAssertTrue(state.inFlightTools.isEmpty)
+        XCTAssertFalse(state.hasInFlightCommandTool)
+        XCTAssertTrue(state.detectStalledTools(now: fixedDate.addingTimeInterval(6.0)).isEmpty)
+        XCTAssertEqual(state.presentationMode, .collapsed)
+
+        // 3. Direct InFlightToolRecord with mayRequireApproval: false or search_web is defensively skipped.
+        state.inFlightTools["tc-direct-false"] = InFlightToolRecord(
+            toolCallID: "tc-direct-false",
+            agentID: "agy:conv-d",
+            agentName: "agy CLI",
+            company: .google,
+            conversationID: "conv-d",
+            toolName: "run_command",
+            preview: "swift build",
+            isCommandTool: true,
+            mayRequireApproval: false,
+            startedAt: fixedDate
+        )
+        state.inFlightTools["tc-direct-search"] = InFlightToolRecord(
+            toolCallID: "tc-direct-search",
+            agentID: "agy:conv-d",
+            agentName: "agy CLI",
+            company: .google,
+            conversationID: "conv-d",
+            toolName: "search_web",
+            preview: "swift macro",
+            isCommandTool: false,
+            mayRequireApproval: true,
+            startedAt: fixedDate
+        )
+        XCTAssertFalse(state.hasInFlightCommandTool)
+        XCTAssertTrue(state.detectStalledTools(now: fixedDate.addingTimeInterval(6.0)).isEmpty)
+        XCTAssertTrue(state.extensionNotices.isEmpty)
+        XCTAssertEqual(state.presentationMode, .collapsed)
+        state.inFlightTools.removeAll()
+
+        // 4. ask_question and approval-eligible tools produce persistent alerts at 1.5s and auto-dismiss on finish.
+        let cases: [(id: String, toolName: String, preview: String, isCommandTool: Bool)] = [
+            ("tc-ask-1", "ask_question", "Confirm deployment?", false),
+            ("tc-out-read-1", "read_file", "/Users/dev/.gemini/config/hooks.json", false),
+            ("tc-mcp-1", "call_mcp_tool", "google-drive/search", false),
+            ("tc-bypass-1", "run_command", "git status", true)
+        ]
+
+        for (index, item) in cases.enumerated() {
+            let start = fixedDate.addingTimeInterval(TimeInterval(index * 10))
+            let started = ToolActivityEvent(
+                toolCallID: item.id,
+                agentID: "agy:conv-\(index)",
+                agentName: "agy CLI",
+                company: .google,
+                conversationID: "conv-\(index)",
+                toolName: item.toolName,
+                preview: item.preview,
+                phase: .started,
+                isCommandTool: item.isCommandTool,
+                mayRequireApproval: true,
+                timestamp: start
+            )
+            state.handleToolActivity(started)
+            XCTAssertNotNil(state.inFlightTools[item.id])
+            XCTAssertEqual(state.hasInFlightCommandTool, item.isCommandTool)
+
+            // Before 1.5s threshold: no stall notice yet.
+            XCTAssertTrue(
+                state.detectStalledTools(
+                    now: start.addingTimeInterval(1.4),
+                    recordHasNewChildProcess: { _ in false }
+                ).isEmpty
+            )
+
+            // After 1.5s threshold: persistent terminal-wait notice is created and shown.
+            let generated = state.detectStalledTools(
+                now: start.addingTimeInterval(1.6),
+                recordHasNewChildProcess: { _ in false }
+            )
+            let expectedNoticeID = "terminal-wait:\(item.id)"
+            XCTAssertEqual(generated.map(\.id), [expectedNoticeID])
+            XCTAssertEqual(generated.first?.badgeText, "终端待确认")
+            XCTAssertEqual(generated.first?.persistUntilDismissed, true)
+            if case .extensionAlert(let active) = state.presentationMode {
+                XCTAssertEqual(active.id, expectedNoticeID)
+            } else {
+                XCTFail("Expected alert \(expectedNoticeID) to be presented")
+            }
+
+            // Finish clears record, dismisses alert, and collapses island.
+            var finished = started
+            finished.phase = .finished
+            finished.timestamp = start.addingTimeInterval(3.0)
+            state.handleToolActivity(finished)
+            XCTAssertNil(state.inFlightTools[item.id])
+            XCTAssertFalse(state.extensionNotices.contains(where: { $0.id == expectedNoticeID }))
+            XCTAssertEqual(state.presentationMode, .collapsed)
+        }
+    }
 }
