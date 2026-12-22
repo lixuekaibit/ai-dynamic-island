@@ -501,4 +501,78 @@ final class ScreenGeometryAndIPCTests: XCTestCase {
             )
         )
     }
+
+    func testExpandedGeometryHonorsAndClampsExpandedHeight() {
+        let screen = ScreenMetrics(
+            frame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            visibleFrame: CGRect(x: 0, y: 60, width: 1512, height: 888),
+            safeAreaTop: 32,
+            auxiliaryTopLeftWidth: 650,
+            auxiliaryTopRightWidth: 650,
+            backingScaleFactor: 2.0
+        )
+
+        XCTAssertEqual(
+            IslandGeometryCalculator.contentSize(
+                for: .expanded(.running),
+                runningCompanyCount: 1,
+                hasPhysicalNotch: true,
+                expandedHeight: nil
+            ),
+            CGSize(width: 452, height: 264)
+        )
+        XCTAssertEqual(
+            IslandGeometryCalculator.contentSize(
+                for: .expanded(.running),
+                runningCompanyCount: 1,
+                hasPhysicalNotch: true,
+                expandedHeight: 200
+            ),
+            CGSize(width: 452, height: 264)
+        )
+        XCTAssertEqual(
+            IslandGeometryCalculator.contentSize(
+                for: .expanded(.running),
+                runningCompanyCount: 1,
+                hasPhysicalNotch: true,
+                expandedHeight: 332
+            ),
+            CGSize(width: 452, height: 332)
+        )
+        XCTAssertEqual(
+            IslandGeometryCalculator.contentSize(
+                for: .expanded(.running),
+                runningCompanyCount: 1,
+                hasPhysicalNotch: true,
+                expandedHeight: 450
+            ),
+            CGSize(width: 452, height: 392)
+        )
+
+        let defaultLayout = IslandGeometryCalculator.layoutFrame(
+            for: .expanded(.running),
+            runningCompanyCount: 1,
+            screen: screen
+        )
+        XCTAssertEqual(defaultLayout.contentSize, CGSize(width: 452, height: 264))
+        XCTAssertEqual(defaultLayout.windowFrame.maxY, screen.frame.maxY, accuracy: 0.001)
+
+        let customLayout = IslandGeometryCalculator.layoutFrame(
+            for: .expanded(.running),
+            runningCompanyCount: 1,
+            screen: screen,
+            expandedHeight: 340
+        )
+        XCTAssertEqual(customLayout.contentSize, CGSize(width: 452, height: 340))
+        XCTAssertEqual(customLayout.windowFrame.maxY, screen.frame.maxY, accuracy: 0.001)
+
+        let clampedHighLayout = IslandGeometryCalculator.layoutFrame(
+            for: .expanded(.running),
+            runningCompanyCount: 1,
+            screen: screen,
+            expandedHeight: 500
+        )
+        XCTAssertEqual(clampedHighLayout.contentSize, CGSize(width: 452, height: 392))
+        XCTAssertEqual(clampedHighLayout.windowFrame.maxY, screen.frame.maxY, accuracy: 0.001)
+    }
 }

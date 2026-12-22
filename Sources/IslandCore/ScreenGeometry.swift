@@ -62,7 +62,8 @@ public enum IslandGeometryCalculator {
         runningCompanyCount: Int,
         hasPhysicalNotch: Bool,
         hasWorkingAgent: Bool = false,
-        hasPendingApprovals: Bool = false
+        hasPendingApprovals: Bool = false,
+        expandedHeight: CGFloat? = nil
     ) -> CGSize {
         switch mode {
         case .collapsed:
@@ -85,7 +86,8 @@ public enum IslandGeometryCalculator {
         case .alertPeek:
             return CGSize(width: 340, height: 36)
         case .expanded:
-            return CGSize(width: 452, height: 264)
+            let height = expandedHeight.map { max(264, min(392, $0)) } ?? 264
+            return CGSize(width: 452, height: height)
         case .approval:
             return CGSize(width: 444, height: 206)
         case .confirmation:
@@ -100,14 +102,16 @@ public enum IslandGeometryCalculator {
         runningCompanyCount: Int,
         screen: ScreenMetrics,
         hasWorkingAgent: Bool = false,
-        hasPendingApprovals: Bool = false
+        hasPendingApprovals: Bool = false,
+        expandedHeight: CGFloat? = nil
     ) -> IslandLayoutFrame {
         var size = contentSize(
             for: mode,
             runningCompanyCount: runningCompanyCount,
             hasPhysicalNotch: screen.hasPhysicalNotch,
             hasWorkingAgent: hasWorkingAgent,
-            hasPendingApprovals: hasPendingApprovals
+            hasPendingApprovals: hasPendingApprovals,
+            expandedHeight: expandedHeight
         )
 
         let earRadius: CGFloat

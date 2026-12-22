@@ -275,7 +275,7 @@ final class IslandDetectionTests: XCTestCase {
         XCTAssertNil(byID["cli:claude:406"])
     }
 
-    func testDetectorCountsMultipleInteractiveAgySessionsAndSkipsDaemonAndAgentView() {
+    func testDetectorCountsMultipleInteractiveAgySessionsIncludingAgentViewAndSkipsDaemons() {
         let query = StubProcessQuery(
             desktopApps: [
                 ObservedDesktopApp(
@@ -305,13 +305,20 @@ final class IslandDetectionTests: XCTestCase {
                     executableName: "agy",
                     executablePath: "/Users/dev/.local/bin/agy",
                     arguments: ["agy", "agentview"],
-                    workingDirectory: "/Users/dev"
+                    workingDirectory: "/Users/dev/workspace/agentview-app"
                 ),
                 ObservedProcess(
                     pid: 95809,
                     executableName: "agy",
                     executablePath: "/Users/dev/.local/bin/agy",
                     arguments: ["/Users/dev/.local/bin/agy", "--log-file=/tmp/cli-server.log", "server", "run"],
+                    workingDirectory: "/Users/dev"
+                ),
+                ObservedProcess(
+                    pid: 95810,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["agy", "acp", "--stdio"],
                     workingDirectory: "/Users/dev"
                 )
             ]
@@ -322,13 +329,80 @@ final class IslandDetectionTests: XCTestCase {
         let cli = detector.detectRunningCLIAgents()
 
         XCTAssertEqual(desktop.count, 1)
-        XCTAssertEqual(cli.count, 2)
-        XCTAssertEqual(desktop.count + cli.count, 3)
+        XCTAssertEqual(cli.count, 3)
+        XCTAssertEqual(desktop.count + cli.count, 4)
 
-        let cliIDs = Set(cli.map(\.id))
-        XCTAssertEqual(cliIDs, ["cli:agy:34222", "cli:agy:84605"])
-        XCTAssertTrue(cli.contains(where: { $0.subtitle.contains("ai-dynamic-island") }))
-        XCTAssertTrue(cli.contains(where: { $0.subtitle.contains("python-exe") }))
+        let byID = Dictionary(uniqueKeysWithValues: cli.map { ($0.id, $0) })
+        XCTAssertEqual(Set(byID.keys), ["cli:agy:34222", "cli:agy:84605", "cli:agy:95762"])
+        XCTAssertEqual(byID["cli:agy:34222"]?.isAgentViewSession, false)
+        XCTAssertEqual(byID["cli:agy:84605"]?.isAgentViewSession, false)
+        XCTAssertEqual(byID["cli:agy:95762"]?.isAgentViewSession, true)
+        XCTAssertTrue(byID["cli:agy:34222"]?.subtitle.contains("ai-dynamic-island") == true)
+        XCTAssertTrue(byID["cli:agy:84605"]?.subtitle.contains("python-exe") == true)
+        XCTAssertTrue(byID["cli:agy:95762"]?.subtitle.contains("agentview-app") == true)
+    }
+
+    func testDetectorFlagValueAwareAgySubcommandParsing() {
+        let query = StubProcessQuery(
+            cliProcesses: [
+                ObservedProcess(
+                    pid: 7001,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["agy", "--agent", "agent"],
+                    workingDirectory: "/Users/dev/workspace/a"
+                ),
+                ObservedProcess(
+                    pid: 7002,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["agy", "--project", "help"],
+                    workingDirectory: "/Users/dev/workspace/b"
+                ),
+                ObservedProcess(
+                    pid: 7003,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["agy", "-p", "update"],
+                    workingDirectory: "/Users/dev/workspace/c"
+                ),
+                ObservedProcess(
+                    pid: 7004,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["agy", "--model", "models"],
+                    workingDirectory: "/Users/dev/workspace/d"
+                ),
+                ObservedProcess(
+                    pid: 7005,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["agy", "--log-file", "/tmp/cli.log", "server", "run"],
+                    workingDirectory: "/Users/dev/workspace/e"
+                ),
+                ObservedProcess(
+                    pid: 7006,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["agy", "--model", "pro", "agentview"],
+                    workingDirectory: "/Users/dev/workspace/f"
+                )
+            ]
+        )
+
+        let cli = RunningAIDetector(query: query).detectRunningCLIAgents()
+        let byID = Dictionary(uniqueKeysWithValues: cli.map { ($0.id, $0) })
+
+        XCTAssertEqual(
+            Set(byID.keys),
+            ["cli:agy:7001", "cli:agy:7002", "cli:agy:7003", "cli:agy:7004", "cli:agy:7006"]
+        )
+        XCTAssertNil(byID["cli:agy:7005"])
+        XCTAssertEqual(byID["cli:agy:7001"]?.isAgentViewSession, false)
+        XCTAssertEqual(byID["cli:agy:7002"]?.isAgentViewSession, false)
+        XCTAssertEqual(byID["cli:agy:7003"]?.isAgentViewSession, false)
+        XCTAssertEqual(byID["cli:agy:7004"]?.isAgentViewSession, false)
+        XCTAssertEqual(byID["cli:agy:7006"]?.isAgentViewSession, true)
     }
 
     func testDetectorExcludesCodexDaemonsAndHelpersWhileKeepingInteractiveSessions() {

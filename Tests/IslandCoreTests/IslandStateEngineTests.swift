@@ -1305,4 +1305,1696 @@ final class IslandStateEngineTests: XCTestCase {
         )
         XCTAssertNil(store.allAgents["agy:store-orphan"])
     }
+
+    func testVisibleAgentTreeIdleAgyAndAgentViewAlwaysHaveSingleCurrentConversation() {
+        var state = IslandState()
+        state.upsertAgent(
+            makeAgent(id: "desktop:gemini", name: "Gemini", company: .google, source: .macApp, status: .active),
+            now: fixedDate
+        )
+        state.upsertAgent(
+            AgentInstance(
+                id: "cli:agy:101",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .active,
+                subtitle: "repo-plain · 终端会话",
+                workspacePath: "/tmp/repo-plain",
+                processIdentifier: 101,
+                terminalInfo: TerminalSessionInfo(
+                    multiplexer: "Zellij",
+                    multiplexerSession: "work",
+                    paneID: "1",
+                    paneTitle: "agy-plain",
+                    programTitle: "Fix notch animation",
+                    programState: "idle"
+                ),
+                lastUpdated: fixedDate,
+                isDeepIntegrated: false,
+                isAgentViewSession: false
+            ),
+            now: fixedDate
+        )
+        state.upsertAgent(
+            AgentInstance(
+                id: "cli:agy:102",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .active,
+                subtitle: "repo-agentview · agentview 会话",
+                workspacePath: "/tmp/repo-agentview",
+                processIdentifier: 102,
+                terminalInfo: TerminalSessionInfo(
+                    multiplexer: "Zellij",
+                    multiplexerSession: "work",
+                    paneID: "2",
+                    paneTitle: "agy-view"
+                ),
+                lastUpdated: fixedDate,
+                isDeepIntegrated: false,
+                isAgentViewSession: true
+            ),
+            now: fixedDate
+        )
+
+        let tree = state.visibleAgentTree
+        XCTAssertEqual(tree.count, 3)
+        let byID = Dictionary(uniqueKeysWithValues: tree.map { ($0.id, $0) })
+
+        let desktopNode = byID["desktop:gemini"]
+        XCTAssertEqual(desktopNode?.conversations.count, 0)
+
+        let plainNode = byID["cli:agy:101"]
+        XCTAssertEqual(plainNode?.isAgentView, false)
+        XCTAssertEqual(plainNode?.conversations.count, 1)
+        XCTAssertEqual(plainNode?.conversations.first?.isCurrent, true)
+        XCTAssertEqual(plainNode?.conversations.first?.status, .active)
+        XCTAssertEqual(plainNode?.conversations.first?.title, "Fix notch animation")
+        XCTAssertTrue(plainNode?.conversations.first?.subagents.isEmpty == true)
+
+        let viewNode = byID["cli:agy:102"]
+        XCTAssertEqual(viewNode?.isAgentView, true)
+        XCTAssertEqual(viewNode?.conversations.count, 1)
+        XCTAssertEqual(viewNode?.conversations.first?.isCurrent, true)
+        XCTAssertEqual(viewNode?.conversations.first?.status, .active)
+        XCTAssertEqual(viewNode?.conversations.first?.title, "repo-agentview")
+    }
+
+    @MainActor
+    func testVisibleAgentTreeAgentViewSwitchingConcurrentWorkAndRollup() {
+        let store = IslandStore()
+        store.upsertAgent(
+            makeAgent(id: "desktop:gemini", name: "Gemini", company: .google, source: .macApp, status: .active),
+            now: fixedDate
+        )
+        store.upsertAgent(
+            AgentInstance(
+                id: "cli:agy:100",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .active,
+                subtitle: "ai-dynamic-island · agentview 会话",
+                workspacePath: "/tmp/ai-dynamic-island",
+                processIdentifier: 100,
+                lastUpdated: fixedDate,
+                isDeepIntegrated: false,
+                isAgentViewSession: true
+            ),
+            now: fixedDate
+        )
+
+        // Conv A starts thinking, then switches to Conv B via SessionStart while Conv A runs in background.
+        store.upsertAgent(
+            AgentInstance(
+                id: "agy:conv-A",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .thinking,
+                subtitle: "Thinking",
+                workspacePath: "/tmp/ai-dynamic-island",
+                processIdentifier: 100,
+                lastUpdated: fixedDate.addingTimeInterval(1),
+                isDeepIntegrated: true,
+                conversationID: "conv-A",
+                conversationTitle: "Task A",
+                isAgentViewSession: true
+            ),
+            now: fixedDate.addingTimeInterval(1)
+        )
+        XCTAssertEqual(store.visibleAgentTree.count, 2)
+        XCTAssertEqual(store.visibleAgentTree.first(where: { $0.id == "cli:agy:100" })?.agent.status, .thinking)
+
+        store.upsertAgent(
+            AgentInstance(
+                id: "agy:conv-A",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "Running tool",
+                workspacePath: "/tmp/ai-dynamic-island",
+                processIdentifier: 100,
+                lastUpdated: fixedDate.addingTimeInterval(2),
+                isDeepIntegrated: true,
+                conversationID: "conv-A",
+                conversationTitle: "Task A",
+                isAgentViewSession: true
+            ),
+            now: fixedDate.addingTimeInterval(2)
+        )
+        store.upsertAgent(
+            AgentInstance(
+                id: "agy:conv-B",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .active,
+                subtitle: "SessionStart",
+                workspacePath: "/tmp/ai-dynamic-island",
+                processIdentifier: 100,
+                lastUpdated: fixedDate.addingTimeInterval(3),
+                isDeepIntegrated: true,
+                conversationID: "conv-B",
+                conversationTitle: "Task B",
+                isAgentViewSession: true
+            ),
+            now: fixedDate.addingTimeInterval(3)
+        )
+
+        // Conv A spawns 2 Level-3 subagents (1 hook-based, 1 probe-discovered).
+        store.upsertAgent(
+            AgentInstance(
+                id: "agy:sub-hook",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "Run tests",
+                workspacePath: "/tmp/ai-dynamic-island",
+                processIdentifier: 100,
+                lastUpdated: fixedDate.addingTimeInterval(4),
+                isDeepIntegrated: true,
+                conversationID: "sub-hook",
+                parentConversationID: "conv-A",
+                conversationTitle: "Hook Subagent"
+            ),
+            now: fixedDate.addingTimeInterval(4)
+        )
+        store.syncDiscoveredSubagents(
+            parentConversationID: "conv-A",
+            subagents: [
+                AgentSubagentNode(
+                    id: "agy:sub-disc",
+                    conversationID: "sub-disc",
+                    parentConversationID: "conv-A",
+                    title: "Discovered Subagent",
+                    status: .running,
+                    lastUpdated: fixedDate.addingTimeInterval(5)
+                )
+            ]
+        )
+        store.updateConversationMetadata(
+            conversationID: "sub-disc",
+            title: "Renamed Discovered Subagent",
+            parentConversationID: "conv-A"
+        )
+
+        // Level-1 count stays constant at 2 (1 desktop + 1 real terminal).
+        let tree = store.visibleAgentTree
+        XCTAssertEqual(tree.count, 2)
+        guard let root = tree.first(where: { $0.id == "cli:agy:100" }) else {
+            return XCTFail("Expected cli:agy:100 root")
+        }
+        XCTAssertTrue(root.isAgentView)
+        XCTAssertEqual(root.agent.status, .running)
+        XCTAssertEqual(root.conversations.count, 2)
+
+        XCTAssertEqual(root.conversations[0].conversationID, "conv-B")
+        XCTAssertTrue(root.conversations[0].isCurrent)
+        XCTAssertEqual(root.conversations[0].status, .active)
+        XCTAssertTrue(root.conversations[0].subagents.isEmpty)
+
+        XCTAssertEqual(root.conversations[1].conversationID, "conv-A")
+        XCTAssertFalse(root.conversations[1].isCurrent)
+        XCTAssertEqual(root.conversations[1].status, .running)
+        XCTAssertEqual(
+            Set(root.conversations[1].subagents.map(\.conversationID)),
+            Set(["sub-hook", "sub-disc"])
+        )
+        XCTAssertEqual(
+            root.conversations[1].subagents.first(where: { $0.conversationID == "sub-disc" })?.title,
+            "Renamed Discovered Subagent"
+        )
+
+        // Subagent entering waitingApproval rolls up both Conv A and Level-1 root.
+        store.upsertAgent(
+            AgentInstance(
+                id: "agy:sub-hook",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .waitingApproval,
+                subtitle: "Needs approval",
+                workspacePath: "/tmp/ai-dynamic-island",
+                processIdentifier: 100,
+                lastUpdated: fixedDate.addingTimeInterval(6),
+                isDeepIntegrated: true,
+                conversationID: "sub-hook",
+                parentConversationID: "conv-A",
+                conversationTitle: "Hook Subagent"
+            ),
+            now: fixedDate.addingTimeInterval(6)
+        )
+        let rollupRoot = store.visibleAgentTree.first(where: { $0.id == "cli:agy:100" })
+        XCTAssertEqual(store.visibleAgentTree.count, 2)
+        XCTAssertEqual(rollupRoot?.agent.status, .waitingApproval)
+        XCTAssertEqual(rollupRoot?.conversations[1].status, .waitingApproval)
+    }
+
+    func testVisibleAgentTreeAutoRemovesCompletedSubagentsAndBackgroundConversations() {
+        var state = IslandState()
+        state.upsertAgent(
+            AgentInstance(
+                id: "cli:agy:100",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .active,
+                subtitle: "repo",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 100,
+                lastUpdated: fixedDate,
+                isDeepIntegrated: false,
+                isAgentViewSession: true
+            ),
+            now: fixedDate
+        )
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:conv-A",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "Working A",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 100,
+                lastUpdated: fixedDate.addingTimeInterval(1),
+                isDeepIntegrated: true,
+                conversationID: "conv-A",
+                conversationTitle: "Conv A",
+                isAgentViewSession: true
+            ),
+            now: fixedDate.addingTimeInterval(1)
+        )
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:conv-B",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .active,
+                subtitle: "SessionStart",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 100,
+                lastUpdated: fixedDate.addingTimeInterval(2),
+                isDeepIntegrated: true,
+                conversationID: "conv-B",
+                conversationTitle: "Conv B",
+                isAgentViewSession: true
+            ),
+            now: fixedDate.addingTimeInterval(2)
+        )
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:sub-hook",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "Hook sub",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 100,
+                lastUpdated: fixedDate.addingTimeInterval(3),
+                isDeepIntegrated: true,
+                conversationID: "sub-hook",
+                parentConversationID: "conv-A",
+                conversationTitle: "Hook Sub"
+            ),
+            now: fixedDate.addingTimeInterval(3)
+        )
+        state.syncDiscoveredSubagents(
+            parentConversationID: "conv-A",
+            subagents: [
+                AgentSubagentNode(
+                    id: "agy:sub-disc",
+                    conversationID: "sub-disc",
+                    parentConversationID: "conv-A",
+                    title: "Disc Sub",
+                    status: .running,
+                    lastUpdated: fixedDate.addingTimeInterval(4)
+                )
+            ]
+        )
+
+        // Hook subagent finishes -> disappears from Level 3, discovered subagent remains.
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:sub-hook",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .completed,
+                subtitle: "Done",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 100,
+                lastUpdated: fixedDate.addingTimeInterval(5),
+                isDeepIntegrated: true,
+                conversationID: "sub-hook",
+                parentConversationID: "conv-A"
+            ),
+            now: fixedDate.addingTimeInterval(5)
+        )
+        let afterHookDone = state.visibleAgentTree.first?.conversations.first(where: { $0.conversationID == "conv-A" })
+        XCTAssertEqual(afterHookDone?.subagents.map(\.conversationID), ["sub-disc"])
+
+        // Probe reports no active subagents -> discovered subagent disappears.
+        state.syncDiscoveredSubagents(parentConversationID: "conv-A", subagents: [])
+        let afterSyncEmpty = state.visibleAgentTree.first?.conversations.first(where: { $0.conversationID == "conv-A" })
+        XCTAssertTrue(afterSyncEmpty?.subagents.isEmpty == true)
+
+        // Background Conv A finishes via Stop/.completed -> disappears leaving only current Conv B.
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:conv-A",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .completed,
+                subtitle: "Done A",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 100,
+                lastUpdated: fixedDate.addingTimeInterval(6),
+                isDeepIntegrated: true,
+                conversationID: "conv-A"
+            ),
+            now: fixedDate.addingTimeInterval(6),
+            emitCompletionAlert: false
+        )
+        XCTAssertEqual(
+            state.visibleAgentTree.first?.conversations.map(\.conversationID),
+            ["conv-B"]
+        )
+
+        // Restart background Conv A with a discovered subagent, then interrupt it -> disappears again.
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:conv-A",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "Working again",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 100,
+                lastUpdated: fixedDate.addingTimeInterval(7),
+                isDeepIntegrated: true,
+                conversationID: "conv-A"
+            ),
+            now: fixedDate.addingTimeInterval(7)
+        )
+        state.syncDiscoveredSubagents(
+            parentConversationID: "conv-A",
+            subagents: [
+                AgentSubagentNode(
+                    id: "agy:sub-stale",
+                    conversationID: "sub-stale",
+                    parentConversationID: "conv-A",
+                    title: "Stale Sub",
+                    status: .running,
+                    lastUpdated: fixedDate.addingTimeInterval(7)
+                )
+            ]
+        )
+        XCTAssertTrue(state.markAgentInterrupted(id: "agy:conv-A", now: fixedDate.addingTimeInterval(8)))
+        XCTAssertEqual(
+            state.visibleAgentTree.first?.conversations.map(\.conversationID),
+            ["conv-B"]
+        )
+        XCTAssertNil(state.discoveredSubagentsByParentID["conv-A"])
+
+        // Current Conv B finishes -> stays in Level 2 as .active (idle).
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:conv-B",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .completed,
+                subtitle: "Done B",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 100,
+                lastUpdated: fixedDate.addingTimeInterval(9),
+                isDeepIntegrated: true,
+                conversationID: "conv-B"
+            ),
+            now: fixedDate.addingTimeInterval(9),
+            emitCompletionAlert: false
+        )
+        let finalConvs = state.visibleAgentTree.first?.conversations ?? []
+        XCTAssertEqual(finalConvs.count, 1)
+        XCTAssertEqual(finalConvs.first?.conversationID, "conv-B")
+        XCTAssertEqual(finalConvs.first?.isCurrent, true)
+        XCTAssertEqual(finalConvs.first?.status, .active)
+    }
+
+    func testVisibleAgentTreeCrossPIDIsolationInSameWorkspace() {
+        var state = IslandState()
+        let term100 = TerminalSessionInfo(
+            terminalApp: "Ghostty",
+            multiplexer: "Zellij",
+            multiplexerSession: "work",
+            paneID: "0",
+            paneTitle: "agy-100",
+            tty: "ttys001",
+            isSplitPane: true
+        )
+        let term200 = TerminalSessionInfo(
+            terminalApp: "Ghostty",
+            multiplexer: "Zellij",
+            multiplexerSession: "work",
+            paneID: "1",
+            paneTitle: "agy-200",
+            tty: "ttys002",
+            isSplitPane: true
+        )
+        let fallback100 = AgentInstance(
+            id: "cli:agy:100",
+            name: "agy CLI",
+            company: .google,
+            source: .agyCLI,
+            status: .active,
+            subtitle: "shared-repo",
+            workspacePath: "/tmp/shared-repo",
+            processIdentifier: 100,
+            terminalInfo: term100,
+            lastUpdated: fixedDate,
+            isDeepIntegrated: false
+        )
+        let fallback200 = AgentInstance(
+            id: "cli:agy:200",
+            name: "agy CLI",
+            company: .google,
+            source: .agyCLI,
+            status: .active,
+            subtitle: "shared-repo",
+            workspacePath: "/tmp/shared-repo",
+            processIdentifier: 200,
+            terminalInfo: term200,
+            lastUpdated: fixedDate,
+            isDeepIntegrated: false
+        )
+        state.upsertAgent(fallback100, now: fixedDate)
+        state.upsertAgent(fallback200, now: fixedDate)
+
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:pid100-A",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "Conv A",
+                workspacePath: "/tmp/shared-repo",
+                processIdentifier: 100,
+                terminalInfo: nil,
+                lastUpdated: fixedDate.addingTimeInterval(1),
+                isDeepIntegrated: true,
+                conversationID: "pid100-A"
+            ),
+            now: fixedDate.addingTimeInterval(1)
+        )
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:pid100-B",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .active,
+                subtitle: "Conv B",
+                workspacePath: "/tmp/shared-repo",
+                processIdentifier: 100,
+                terminalInfo: nil,
+                lastUpdated: fixedDate.addingTimeInterval(2),
+                isDeepIntegrated: true,
+                conversationID: "pid100-B"
+            ),
+            now: fixedDate.addingTimeInterval(2)
+        )
+
+        state.enrichDeepAgentTerminalInfo(from: [fallback100, fallback200])
+
+        XCTAssertEqual(state.allAgents["agy:pid100-A"]?.terminalInfo?.paneID, "0")
+        XCTAssertEqual(state.allAgents["agy:pid100-A"]?.terminalInfo?.paneTitle, "agy-100")
+        XCTAssertEqual(state.allAgents["agy:pid100-B"]?.terminalInfo?.paneID, "0")
+        XCTAssertEqual(state.allAgents["agy:pid100-B"]?.terminalInfo?.paneTitle, "agy-100")
+
+        let tree = state.visibleAgentTree
+        XCTAssertEqual(tree.count, 2)
+        let byID = Dictionary(uniqueKeysWithValues: tree.map { ($0.id, $0) })
+
+        XCTAssertEqual(byID["cli:agy:100"]?.agent.terminalInfo?.paneID, "0")
+        XCTAssertEqual(byID["cli:agy:100"]?.conversations.count, 2)
+
+        XCTAssertEqual(byID["cli:agy:200"]?.agent.terminalInfo?.paneID, "1")
+        XCTAssertEqual(byID["cli:agy:200"]?.agent.terminalInfo?.paneTitle, "agy-200")
+        XCTAssertEqual(byID["cli:agy:200"]?.conversations.count, 1)
+    }
+
+    func testPruneOrphanedDeepAgySessionsRespectsIsProcessAliveAndCleansHierarchyState() {
+        let now = fixedDate.addingTimeInterval(10)
+        let recent = now.addingTimeInterval(-2)
+
+        var state = IslandState()
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:conv-500",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .active,
+                subtitle: "SessionStart",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 500,
+                lastUpdated: recent,
+                isDeepIntegrated: true,
+                conversationID: "conv-500"
+            ),
+            now: recent
+        )
+        state.syncDiscoveredSubagents(
+            parentConversationID: "conv-500",
+            subagents: [
+                AgentSubagentNode(
+                    id: "agy:sub-500",
+                    conversationID: "sub-500",
+                    parentConversationID: "conv-500",
+                    title: "Sub 500",
+                    status: .running,
+                    lastUpdated: recent
+                )
+            ]
+        )
+
+        XCTAssertEqual(state.currentConversationIDByPID[500], "conv-500")
+        XCTAssertEqual(state.discoveredSubagentsByParentID["conv-500"]?.count, 1)
+
+        // Alive process within graceInterval is NOT pruned.
+        state.pruneOrphanedDeepAgySessions(
+            liveFallbackAgyAgents: [],
+            excludingIDs: [],
+            now: now,
+            graceInterval: 5.0,
+            isProcessAlive: { $0 == 500 }
+        )
+        XCTAssertNotNil(state.allAgents["agy:conv-500"])
+        XCTAssertEqual(state.currentConversationIDByPID[500], "conv-500")
+        XCTAssertEqual(state.discoveredSubagentsByParentID["conv-500"]?.count, 1)
+
+        // Dead process IS pruned and cleans up tracking maps.
+        state.pruneOrphanedDeepAgySessions(
+            liveFallbackAgyAgents: [],
+            excludingIDs: [],
+            now: now,
+            graceInterval: 5.0,
+            isProcessAlive: { _ in false }
+        )
+        XCTAssertNil(state.allAgents["agy:conv-500"])
+        XCTAssertNil(state.currentConversationIDByPID[500])
+        XCTAssertNil(state.discoveredSubagentsByParentID["conv-500"])
+    }
+
+    func testPreferredExpandedHeightElasticBounds() {
+        var state = IslandState()
+        XCTAssertEqual(state.preferredExpandedHeight, 264)
+
+        state.selectTab(.translate)
+        XCTAssertEqual(state.preferredExpandedHeight, 264)
+        state.selectTab(.unhandled)
+        XCTAssertEqual(state.preferredExpandedHeight, 264)
+
+        state.selectTab(.running)
+        state.upsertAgent(
+            AgentInstance(
+                id: "cli:agy:1",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .active,
+                subtitle: "repo-1",
+                workspacePath: "/tmp/repo-1",
+                processIdentifier: 1,
+                lastUpdated: fixedDate,
+                isDeepIntegrated: false
+            ),
+            now: fixedDate
+        )
+        XCTAssertEqual(state.preferredExpandedHeight, 264)
+
+        state.upsertAgent(
+            AgentInstance(
+                id: "cli:agy:2",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .active,
+                subtitle: "repo-2",
+                workspacePath: "/tmp/repo-2",
+                processIdentifier: 2,
+                lastUpdated: fixedDate,
+                isDeepIntegrated: false
+            ),
+            now: fixedDate
+        )
+        let twoTerminalsHeight = state.preferredExpandedHeight
+        XCTAssertGreaterThanOrEqual(twoTerminalsHeight, 304)
+
+        // Switching off .running always resets to 264.
+        state.selectTab(.translate)
+        XCTAssertEqual(state.preferredExpandedHeight, 264)
+        state.selectTab(.running)
+
+        // Expanding tree with extra conversations and subagents grows elastically up to 386.
+        for idx in 1...3 {
+            let convID = "conv-grow-\(idx)"
+            state.upsertAgent(
+                AgentInstance(
+                    id: "agy:\(convID)",
+                    name: "agy CLI",
+                    company: .google,
+                    source: .agyCLI,
+                    status: .running,
+                    subtitle: "Working \(idx)",
+                    workspacePath: "/tmp/repo-1",
+                    processIdentifier: 1,
+                    lastUpdated: fixedDate.addingTimeInterval(Double(idx)),
+                    isDeepIntegrated: true,
+                    conversationID: convID
+                ),
+                now: fixedDate.addingTimeInterval(Double(idx))
+            )
+            state.syncDiscoveredSubagents(
+                parentConversationID: convID,
+                subagents: (1...3).map { subIdx in
+                    AgentSubagentNode(
+                        id: "agy:\(convID)-sub-\(subIdx)",
+                        conversationID: "\(convID)-sub-\(subIdx)",
+                        parentConversationID: convID,
+                        title: "Sub \(subIdx)",
+                        status: .running,
+                        lastUpdated: fixedDate.addingTimeInterval(Double(idx))
+                    )
+                }
+            )
+        }
+        XCTAssertGreaterThan(state.preferredExpandedHeight, twoTerminalsHeight)
+        XCTAssertEqual(state.preferredExpandedHeight, 386)
+    }
+
+    func testSubagentCompletionDoesNotEmitTopLevelAlert() {
+        var state = IslandState()
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:parent-1",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "Parent working",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 100,
+                lastUpdated: fixedDate,
+                isDeepIntegrated: true,
+                conversationID: "parent-1"
+            ),
+            now: fixedDate
+        )
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:sub-1",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "Sub working",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 100,
+                lastUpdated: fixedDate,
+                isDeepIntegrated: true,
+                conversationID: "sub-1",
+                parentConversationID: "parent-1"
+            ),
+            now: fixedDate
+        )
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:sub-1",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .completed,
+                subtitle: "Sub done",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 100,
+                lastUpdated: fixedDate.addingTimeInterval(1),
+                isDeepIntegrated: true,
+                conversationID: "sub-1",
+                parentConversationID: "parent-1"
+            ),
+            now: fixedDate.addingTimeInterval(1)
+        )
+        XCTAssertEqual(state.presentationMode, .collapsed)
+        XCTAssertTrue(state.extensionNotices.isEmpty)
+
+        // Error transition on subagent also suppresses top-level alert.
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:sub-1",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "Sub retry",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 100,
+                lastUpdated: fixedDate.addingTimeInterval(2),
+                isDeepIntegrated: true,
+                conversationID: "sub-1",
+                parentConversationID: "parent-1"
+            ),
+            now: fixedDate.addingTimeInterval(2)
+        )
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:sub-1",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .error,
+                subtitle: "Sub error",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 100,
+                lastUpdated: fixedDate.addingTimeInterval(3),
+                isDeepIntegrated: true,
+                conversationID: "sub-1",
+                parentConversationID: "parent-1"
+            ),
+            now: fixedDate.addingTimeInterval(3)
+        )
+        XCTAssertEqual(state.presentationMode, .collapsed)
+        XCTAssertTrue(state.extensionNotices.isEmpty)
+    }
+
+    func testVisibleAgentTreeSharedServerMatchesByProgramTitleAndProgramState() {
+        // Subcase 1: programTitle match locks shared-server conversation onto agy 1 (higher PID) instead of idle agy 2.
+        var titleState = IslandState()
+        let idleFallback = AgentInstance(
+            id: "cli:agy:14551",
+            name: "agy CLI",
+            company: .google,
+            source: .agyCLI,
+            status: .active,
+            subtitle: "repo · 终端会话",
+            workspacePath: "/tmp/repo",
+            processIdentifier: 14551,
+            terminalInfo: TerminalSessionInfo(
+                multiplexer: "Zellij",
+                multiplexerSession: "work",
+                paneID: "2",
+                paneTitle: "agy 2",
+                programTitle: "Idle helper",
+                programState: "Idle"
+            ),
+            lastUpdated: fixedDate,
+            isDeepIntegrated: false,
+            isAgentViewSession: false
+        )
+        let workingAgentView = AgentInstance(
+            id: "cli:agy:31555",
+            name: "agy CLI",
+            company: .google,
+            source: .agyCLI,
+            status: .running,
+            subtitle: "repo · agentview 会话",
+            workspacePath: "/tmp/repo",
+            processIdentifier: 31555,
+            terminalInfo: TerminalSessionInfo(
+                multiplexer: "Zellij",
+                multiplexerSession: "work",
+                paneID: "1",
+                paneTitle: "agy 1",
+                programTitle: "Refactor tree hierarchy",
+                programState: "Working"
+            ),
+            lastUpdated: fixedDate,
+            isDeepIntegrated: false,
+            isAgentViewSession: true
+        )
+        titleState.upsertAgent(idleFallback, now: fixedDate)
+        titleState.upsertAgent(workingAgentView, now: fixedDate)
+        titleState.upsertAgent(
+            AgentInstance(
+                id: "agy:shared-title",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "PreToolUse",
+                workspacePath: "/tmp/repo-other",
+                processIdentifier: nil,
+                terminalInfo: nil,
+                lastUpdated: fixedDate.addingTimeInterval(1),
+                isDeepIntegrated: true,
+                conversationID: "shared-title",
+                conversationTitle: "Refactor tree hierarchy"
+            ),
+            now: fixedDate.addingTimeInterval(1)
+        )
+
+        let titleTree = Dictionary(uniqueKeysWithValues: titleState.visibleAgentTree.map { ($0.id, $0) })
+        XCTAssertEqual(titleTree.count, 2)
+        XCTAssertEqual(titleTree["cli:agy:31555"]?.agent.status, .running)
+        XCTAssertEqual(titleTree["cli:agy:31555"]?.conversations.map(\.conversationID), ["shared-title"])
+        XCTAssertEqual(titleTree["cli:agy:14551"]?.agent.status, .active)
+        XCTAssertEqual(titleTree["cli:agy:14551"]?.conversations.first?.title, "Idle helper")
+
+        // Subcase 2: Without conversation title yet, programState == "Working" disambiguates agy 1 from idle agy 2.
+        var stateMatch = IslandState()
+        stateMatch.upsertAgent(idleFallback, now: fixedDate)
+        stateMatch.upsertAgent(workingAgentView, now: fixedDate)
+        stateMatch.upsertAgent(
+            AgentInstance(
+                id: "agy:shared-untitled",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "PreToolUse",
+                workspacePath: "/tmp/repo",
+                processIdentifier: nil,
+                terminalInfo: nil,
+                lastUpdated: fixedDate.addingTimeInterval(1),
+                isDeepIntegrated: true,
+                conversationID: "shared-untitled",
+                conversationTitle: nil
+            ),
+            now: fixedDate.addingTimeInterval(1)
+        )
+
+        let stateTree = Dictionary(uniqueKeysWithValues: stateMatch.visibleAgentTree.map { ($0.id, $0) })
+        XCTAssertEqual(stateTree.count, 2)
+        XCTAssertEqual(stateTree["cli:agy:31555"]?.agent.status, .running)
+        XCTAssertEqual(stateTree["cli:agy:31555"]?.conversations.count, 1)
+        XCTAssertEqual(stateTree["cli:agy:31555"]?.conversations.first?.conversationID, "shared-untitled")
+        XCTAssertEqual(stateTree["cli:agy:31555"]?.conversations.first?.isCurrent, true)
+        XCTAssertEqual(stateTree["cli:agy:14551"]?.agent.status, .active)
+        XCTAssertEqual(stateTree["cli:agy:14551"]?.conversations.first?.title, "Idle helper")
+
+        // Subcase 3: Truncated programTitle (>= 8 chars prefix match) still locks onto agy 1.
+        var prefixState = IslandState()
+        var truncatedView = workingAgentView
+        truncatedView.terminalInfo?.programTitle = "Refactor tree hi"
+        prefixState.upsertAgent(idleFallback, now: fixedDate)
+        prefixState.upsertAgent(truncatedView, now: fixedDate)
+        prefixState.upsertAgent(
+            AgentInstance(
+                id: "agy:shared-prefix",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "PreToolUse",
+                workspacePath: "/tmp/repo-other",
+                processIdentifier: nil,
+                terminalInfo: nil,
+                lastUpdated: fixedDate.addingTimeInterval(1),
+                isDeepIntegrated: true,
+                conversationID: "shared-prefix",
+                conversationTitle: "Refactor tree hierarchy and synthesis"
+            ),
+            now: fixedDate.addingTimeInterval(1)
+        )
+        let prefixTree = Dictionary(uniqueKeysWithValues: prefixState.visibleAgentTree.map { ($0.id, $0) })
+        XCTAssertEqual(prefixTree["cli:agy:31555"]?.conversations.map(\.conversationID), ["shared-prefix"])
+        XCTAssertEqual(prefixTree["cli:agy:14551"]?.agent.status, .active)
+    }
+
+    func testVisibleAgentTreeSharedServerAgentViewSwitchAwaySynthesizesCurrentIdle() {
+        var state = IslandState()
+        state.upsertAgent(
+            makeAgent(id: "desktop:gemini", name: "Gemini", company: .google, source: .macApp, status: .active),
+            now: fixedDate
+        )
+        state.upsertAgent(
+            AgentInstance(
+                id: "cli:agy:14551",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .active,
+                subtitle: "repo · 终端会话",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 14551,
+                terminalInfo: TerminalSessionInfo(
+                    multiplexer: "Zellij",
+                    multiplexerSession: "work",
+                    paneID: "2",
+                    paneTitle: "agy 2",
+                    programTitle: "Other chat",
+                    programState: "Idle"
+                ),
+                lastUpdated: fixedDate,
+                isDeepIntegrated: false,
+                isAgentViewSession: false
+            ),
+            now: fixedDate
+        )
+        state.upsertAgent(
+            AgentInstance(
+                id: "cli:agy:31555",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .active,
+                subtitle: "repo · agentview 会话",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 31555,
+                terminalInfo: TerminalSessionInfo(
+                    multiplexer: "Zellij",
+                    multiplexerSession: "work",
+                    paneID: "1",
+                    paneTitle: "agy 1",
+                    programTitle: "Conv B",
+                    programState: "Idle"
+                ),
+                lastUpdated: fixedDate,
+                isDeepIntegrated: false,
+                isAgentViewSession: true
+            ),
+            now: fixedDate
+        )
+
+        // Shared-server Conv A keeps working while agentview is switched to idle Conv B.
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:conv-A",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "Working",
+                workspacePath: "/tmp/repo",
+                processIdentifier: nil,
+                terminalInfo: nil,
+                lastUpdated: fixedDate.addingTimeInterval(1),
+                isDeepIntegrated: true,
+                conversationID: "conv-A",
+                conversationTitle: "Conv A"
+            ),
+            now: fixedDate.addingTimeInterval(1)
+        )
+
+        let tree = state.visibleAgentTree
+        XCTAssertEqual(tree.count, 3)
+        let byID = Dictionary(uniqueKeysWithValues: tree.map { ($0.id, $0) })
+
+        guard let viewNode = byID["cli:agy:31555"] else {
+            return XCTFail("Expected cli:agy:31555 root")
+        }
+        XCTAssertEqual(viewNode.agent.status, .running)
+        XCTAssertEqual(viewNode.conversations.count, 2)
+        XCTAssertEqual(viewNode.conversations[0].title, "Conv B")
+        XCTAssertTrue(viewNode.conversations[0].isCurrent)
+        XCTAssertEqual(viewNode.conversations[0].status, .active)
+        XCTAssertEqual(viewNode.conversations[1].conversationID, "conv-A")
+        XCTAssertEqual(viewNode.conversations[1].title, "Conv A")
+        XCTAssertFalse(viewNode.conversations[1].isCurrent)
+        XCTAssertEqual(viewNode.conversations[1].status, .running)
+
+        XCTAssertEqual(byID["cli:agy:14551"]?.agent.status, .active)
+        XCTAssertEqual(byID["cli:agy:14551"]?.conversations.count, 1)
+        XCTAssertEqual(byID["cli:agy:14551"]?.conversations.first?.title, "Other chat")
+
+        // When Conv A finishes, only idle Conv B remains under agy 1.
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:conv-A",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .completed,
+                subtitle: "Done",
+                workspacePath: "/tmp/repo",
+                processIdentifier: nil,
+                terminalInfo: nil,
+                lastUpdated: fixedDate.addingTimeInterval(2),
+                isDeepIntegrated: true,
+                conversationID: "conv-A",
+                conversationTitle: "Conv A"
+            ),
+            now: fixedDate.addingTimeInterval(2),
+            emitCompletionAlert: false
+        )
+
+        let afterDoneTree = state.visibleAgentTree
+        XCTAssertEqual(afterDoneTree.count, 3)
+        let afterDoneView = afterDoneTree.first(where: { $0.id == "cli:agy:31555" })
+        XCTAssertEqual(afterDoneView?.agent.status, .active)
+        XCTAssertEqual(afterDoneView?.conversations.count, 1)
+        XCTAssertEqual(afterDoneView?.conversations.first?.title, "Conv B")
+        XCTAssertTrue(afterDoneView?.conversations.first?.isCurrent == true)
+        XCTAssertEqual(afterDoneView?.conversations.first?.status, .active)
+    }
+
+    func testVisibleAgentTreeMultipleSharedServerConversationsAttachToAgentViewWithoutPhantomRoots() {
+        var state = IslandState()
+        state.upsertAgent(
+            AgentInstance(
+                id: "cli:agy:14551",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .active,
+                subtitle: "repo · 终端会话",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 14551,
+                terminalInfo: TerminalSessionInfo(
+                    multiplexer: "Zellij",
+                    multiplexerSession: "work",
+                    paneID: "2",
+                    paneTitle: "agy 2",
+                    programTitle: "Idle terminal",
+                    programState: "Idle"
+                ),
+                lastUpdated: fixedDate,
+                isDeepIntegrated: false,
+                isAgentViewSession: false
+            ),
+            now: fixedDate
+        )
+        state.upsertAgent(
+            AgentInstance(
+                id: "cli:agy:31555",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "repo · agentview 会话",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 31555,
+                terminalInfo: TerminalSessionInfo(
+                    multiplexer: "Zellij",
+                    multiplexerSession: "work",
+                    paneID: "1",
+                    paneTitle: "agy 1",
+                    programTitle: "Task Alpha",
+                    programState: "Working"
+                ),
+                lastUpdated: fixedDate,
+                isDeepIntegrated: false,
+                isAgentViewSession: true
+            ),
+            now: fixedDate
+        )
+
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:alpha",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "Working",
+                workspacePath: "/tmp/repo",
+                processIdentifier: nil,
+                terminalInfo: nil,
+                lastUpdated: fixedDate.addingTimeInterval(1),
+                isDeepIntegrated: true,
+                conversationID: "alpha",
+                conversationTitle: "Task Alpha"
+            ),
+            now: fixedDate.addingTimeInterval(1)
+        )
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:beta",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "Working",
+                workspacePath: "/tmp/repo",
+                processIdentifier: nil,
+                terminalInfo: nil,
+                lastUpdated: fixedDate.addingTimeInterval(2),
+                isDeepIntegrated: true,
+                conversationID: "beta",
+                conversationTitle: "Task Beta"
+            ),
+            now: fixedDate.addingTimeInterval(2)
+        )
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:gamma",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .thinking,
+                subtitle: "Thinking",
+                workspacePath: "/tmp/other-repo",
+                processIdentifier: nil,
+                terminalInfo: nil,
+                lastUpdated: fixedDate.addingTimeInterval(3),
+                isDeepIntegrated: true,
+                conversationID: "gamma",
+                conversationTitle: "Task Gamma"
+            ),
+            now: fixedDate.addingTimeInterval(3)
+        )
+
+        let tree = state.visibleAgentTree
+        XCTAssertEqual(tree.count, 2)
+        let byID = Dictionary(uniqueKeysWithValues: tree.map { ($0.id, $0) })
+
+        guard let viewNode = byID["cli:agy:31555"] else {
+            return XCTFail("Expected cli:agy:31555 root")
+        }
+        XCTAssertEqual(viewNode.agent.status, .running)
+        XCTAssertEqual(viewNode.conversations.count, 3)
+        // programTitle match marks Task Alpha as current even though Task Gamma is newer.
+        XCTAssertEqual(viewNode.conversations.first?.conversationID, "alpha")
+        XCTAssertTrue(viewNode.conversations.first?.isCurrent == true)
+        XCTAssertEqual(
+            Set(viewNode.conversations.dropFirst().compactMap(\.conversationID)),
+            Set(["beta", "gamma"])
+        )
+        XCTAssertTrue(viewNode.conversations.dropFirst().allSatisfy { !$0.isCurrent })
+
+        // Idle agy 2 stays completely untouched.
+        XCTAssertEqual(byID["cli:agy:14551"]?.agent.status, .active)
+        XCTAssertEqual(byID["cli:agy:14551"]?.conversations.count, 1)
+        XCTAssertEqual(byID["cli:agy:14551"]?.conversations.first?.title, "Idle terminal")
+
+        // Single agentview fallback with multiple working conversations also stays at 1 root.
+        var singleState = IslandState()
+        singleState.upsertAgent(
+            AgentInstance(
+                id: "cli:agy:31555",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "repo · agentview 会话",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 31555,
+                terminalInfo: TerminalSessionInfo(
+                    multiplexer: "Zellij",
+                    multiplexerSession: "work",
+                    paneID: "1",
+                    paneTitle: "agy 1",
+                    programTitle: "Task Alpha",
+                    programState: "Working"
+                ),
+                lastUpdated: fixedDate,
+                isDeepIntegrated: false,
+                isAgentViewSession: true
+            ),
+            now: fixedDate
+        )
+        for (id, title) in [("c1", "Task Alpha"), ("c2", "Task Two"), ("c3", "Task Three")] {
+            singleState.upsertAgent(
+                AgentInstance(
+                    id: "agy:\(id)",
+                    name: "agy CLI",
+                    company: .google,
+                    source: .agyCLI,
+                    status: .running,
+                    subtitle: "Working",
+                    workspacePath: "/tmp/repo",
+                    processIdentifier: nil,
+                    terminalInfo: nil,
+                    lastUpdated: fixedDate.addingTimeInterval(1),
+                    isDeepIntegrated: true,
+                    conversationID: id,
+                    conversationTitle: title
+                ),
+                now: fixedDate.addingTimeInterval(1)
+            )
+        }
+        XCTAssertEqual(singleState.visibleAgentTree.count, 1)
+        XCTAssertEqual(singleState.visibleAgentTree.first?.conversations.count, 3)
+        XCTAssertEqual(singleState.visibleAgentTree.first?.conversations.first?.conversationID, "c1")
+    }
+
+    func testConversationTitlePrecedenceAndProtectionAgainstRawPrompt() {
+        var state = IslandState()
+        state.upsertAgent(
+            AgentInstance(
+                id: "cli:agy:200",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .active,
+                subtitle: "repo · agentview 会话",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 200,
+                terminalInfo: TerminalSessionInfo(
+                    multiplexer: "Zellij",
+                    multiplexerSession: "main",
+                    paneID: "1",
+                    paneTitle: "agy 1",
+                    programTitle: "[ai-dynamic-island] fix agent treeview",
+                    programState: "Working"
+                ),
+                lastUpdated: fixedDate,
+                isDeepIntegrated: false,
+                isAgentViewSession: true
+            ),
+            now: fixedDate
+        )
+
+        // Hook upsert with raw chat prompt must NOT pollute conversationTitleByID.
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:conv-title-test",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .thinking,
+                subtitle: "PreInvocation",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 200,
+                lastUpdated: fixedDate.addingTimeInterval(1),
+                isDeepIntegrated: true,
+                conversationID: "conv-title-test",
+                conversationTitle: "方案b",
+                isAgentViewSession: true
+            ),
+            now: fixedDate.addingTimeInterval(1)
+        )
+        XCTAssertNil(state.conversationTitleByID["conv-title-test"])
+        // programTitle beats raw entry.conversationTitle.
+        XCTAssertEqual(
+            state.visibleAgentTree.first?.conversations.first?.title,
+            "[ai-dynamic-island] fix agent treeview"
+        )
+
+        // Official GetConversation title beats both programTitle and entry.conversationTitle.
+        state.updateConversationMetadata(
+            conversationID: "conv-title-test",
+            title: "[ai-dynamic-island] official title",
+            parentConversationID: nil
+        )
+        XCTAssertEqual(state.conversationTitleByID["conv-title-test"], "[ai-dynamic-island] official title")
+        XCTAssertEqual(
+            state.visibleAgentTree.first?.conversations.first?.title,
+            "[ai-dynamic-island] official title"
+        )
+
+        // Subsequent hook upsert with raw prompt must NOT overwrite conversationTitleByID.
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:conv-title-test",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "PostToolUse",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 200,
+                lastUpdated: fixedDate.addingTimeInterval(2),
+                isDeepIntegrated: true,
+                conversationID: "conv-title-test",
+                conversationTitle: "在空闲时候显示对话名字",
+                isAgentViewSession: true
+            ),
+            now: fixedDate.addingTimeInterval(2)
+        )
+        XCTAssertEqual(state.conversationTitleByID["conv-title-test"], "[ai-dynamic-island] official title")
+        XCTAssertEqual(
+            state.visibleAgentTree.first?.conversations.first?.title,
+            "[ai-dynamic-island] official title"
+        )
+
+        // Without programTitle or official title, entry.conversationTitle is still used as fallback.
+        var fallbackState = IslandState()
+        fallbackState.upsertAgent(
+            AgentInstance(
+                id: "cli:agy:201",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .active,
+                subtitle: "repo · 终端会话",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 201,
+                lastUpdated: fixedDate,
+                isDeepIntegrated: false
+            ),
+            now: fixedDate
+        )
+        fallbackState.upsertAgent(
+            AgentInstance(
+                id: "agy:conv-entry-only",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .thinking,
+                subtitle: "PreInvocation",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 201,
+                lastUpdated: fixedDate.addingTimeInterval(1),
+                isDeepIntegrated: true,
+                conversationID: "conv-entry-only",
+                conversationTitle: "临时用户输入"
+            ),
+            now: fixedDate.addingTimeInterval(1)
+        )
+        XCTAssertNil(fallbackState.conversationTitleByID["conv-entry-only"])
+        XCTAssertEqual(
+            fallbackState.visibleAgentTree.first?.conversations.first?.title,
+            "临时用户输入"
+        )
+    }
+
+    func testIdleTerminalConversationTitleAndCleanSubtitleAfterStop() {
+        // Subcase A: Zellij idle terminal after Stop (shared server, dedupedDeepByKey empty) displays programTitle.
+        var zellijState = IslandState()
+        zellijState.upsertAgent(
+            AgentInstance(
+                id: "cli:agy:301",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .active,
+                subtitle: "repo · 终端会话",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 301,
+                terminalInfo: TerminalSessionInfo(
+                    multiplexer: "Zellij",
+                    multiplexerSession: "work",
+                    paneID: "1",
+                    paneTitle: "agy 1",
+                    programTitle: "[agy-harness] learn,loop optimization",
+                    programState: "Idle"
+                ),
+                lastUpdated: fixedDate,
+                isDeepIntegrated: false
+            ),
+            now: fixedDate
+        )
+        zellijState.upsertAgent(
+            AgentInstance(
+                id: "agy:shared-done",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .completed,
+                subtitle: "NO_TOOL_CALL",
+                workspacePath: "/tmp/repo",
+                processIdentifier: nil,
+                lastUpdated: fixedDate.addingTimeInterval(1),
+                isDeepIntegrated: true,
+                conversationID: "shared-done",
+                conversationTitle: "方案b"
+            ),
+            now: fixedDate.addingTimeInterval(1),
+            emitCompletionAlert: false
+        )
+        let zellijNode = zellijState.visibleAgentTree.first
+        XCTAssertEqual(zellijNode?.agent.subtitle, "repo · 终端会话")
+        XCTAssertEqual(zellijNode?.conversations.first?.title, "[agy-harness] learn,loop optimization")
+        XCTAssertNil(zellijNode?.conversations.first?.subtitle)
+
+        // Subcase B: Non-Zellij idle terminal (programTitle nil) after Stop falls back to official conversationTitleByID.
+        var nonZellijState = IslandState()
+        nonZellijState.upsertAgent(
+            AgentInstance(
+                id: "cli:agy:302",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .active,
+                subtitle: "repo · 终端会话",
+                workspacePath: "/tmp/unique-repo",
+                processIdentifier: 302,
+                lastUpdated: fixedDate,
+                isDeepIntegrated: false
+            ),
+            now: fixedDate
+        )
+        nonZellijState.upsertAgent(
+            AgentInstance(
+                id: "agy:non-zellij-old",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .completed,
+                subtitle: "NO_TOOL_CALL",
+                workspacePath: "/tmp/unique-repo",
+                processIdentifier: nil,
+                lastUpdated: fixedDate.addingTimeInterval(1),
+                isDeepIntegrated: true,
+                conversationID: "non-zellij-old",
+                conversationTitle: "旧问题"
+            ),
+            now: fixedDate.addingTimeInterval(1),
+            emitCompletionAlert: false
+        )
+        nonZellijState.updateConversationMetadata(
+            conversationID: "non-zellij-old",
+            title: "[unique-repo] older official",
+            parentConversationID: nil
+        )
+        nonZellijState.upsertAgent(
+            AgentInstance(
+                id: "agy:non-zellij-latest",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .completed,
+                subtitle: "NO_TOOL_CALL",
+                workspacePath: "/tmp/unique-repo",
+                processIdentifier: nil,
+                lastUpdated: fixedDate.addingTimeInterval(2),
+                isDeepIntegrated: true,
+                conversationID: "non-zellij-latest",
+                conversationTitle: "方案b"
+            ),
+            now: fixedDate.addingTimeInterval(2),
+            emitCompletionAlert: false
+        )
+        nonZellijState.updateConversationMetadata(
+            conversationID: "non-zellij-latest",
+            title: "[unique-repo] latest official",
+            parentConversationID: nil
+        )
+        // Entry with raw prompt only and no official conversationTitleByID must be skipped.
+        nonZellijState.upsertAgent(
+            AgentInstance(
+                id: "agy:non-zellij-unofficial",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .completed,
+                subtitle: "NO_TOOL_CALL",
+                workspacePath: "/tmp/unique-repo",
+                processIdentifier: nil,
+                lastUpdated: fixedDate.addingTimeInterval(3),
+                isDeepIntegrated: true,
+                conversationID: "non-zellij-unofficial",
+                conversationTitle: "在空闲时候显示对话名字"
+            ),
+            now: fixedDate.addingTimeInterval(3),
+            emitCompletionAlert: false
+        )
+        let nonZellijNode = nonZellijState.visibleAgentTree.first
+        XCTAssertEqual(nonZellijNode?.agent.subtitle, "repo · 终端会话")
+        XCTAssertEqual(nonZellijNode?.conversations.first?.title, "[unique-repo] latest official")
+
+        // Subcase C: Interactive idle/stopped terminals in the same workspace stay isolated by PID.
+        var multiState = IslandState()
+        multiState.upsertAgent(
+            AgentInstance(
+                id: "cli:agy:401",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .active,
+                subtitle: "shared · agentview 会话",
+                workspacePath: "/tmp/shared",
+                processIdentifier: 401,
+                lastUpdated: fixedDate,
+                isDeepIntegrated: false,
+                isAgentViewSession: true
+            ),
+            now: fixedDate
+        )
+        multiState.upsertAgent(
+            AgentInstance(
+                id: "cli:agy:402",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .active,
+                subtitle: "shared · 终端会话",
+                workspacePath: "/tmp/shared",
+                processIdentifier: 402,
+                lastUpdated: fixedDate,
+                isDeepIntegrated: false
+            ),
+            now: fixedDate
+        )
+        multiState.upsertAgent(
+            AgentInstance(
+                id: "agy:pid-401-conv",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .completed,
+                subtitle: "NO_TOOL_CALL",
+                workspacePath: "/tmp/shared",
+                processIdentifier: 401,
+                lastUpdated: fixedDate.addingTimeInterval(1),
+                isDeepIntegrated: true,
+                conversationID: "pid-401-conv",
+                conversationTitle: "方案b",
+                isAgentViewSession: true
+            ),
+            now: fixedDate.addingTimeInterval(1),
+            emitCompletionAlert: false
+        )
+        multiState.updateConversationMetadata(
+            conversationID: "pid-401-conv",
+            title: "[shared] terminal 401 official",
+            parentConversationID: nil
+        )
+        multiState.upsertAgent(
+            AgentInstance(
+                id: "agy:nil-pid-shared",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .completed,
+                subtitle: "NO_TOOL_CALL",
+                workspacePath: "/tmp/shared",
+                processIdentifier: nil,
+                lastUpdated: fixedDate.addingTimeInterval(2),
+                isDeepIntegrated: true,
+                conversationID: "nil-pid-shared"
+            ),
+            now: fixedDate.addingTimeInterval(2),
+            emitCompletionAlert: false
+        )
+        multiState.updateConversationMetadata(
+            conversationID: "nil-pid-shared",
+            title: "[shared] ambiguous nil-pid",
+            parentConversationID: nil
+        )
+        let multiByID = Dictionary(uniqueKeysWithValues: multiState.visibleAgentTree.map { ($0.id, $0) })
+        XCTAssertEqual(multiByID["cli:agy:401"]?.conversations.first?.title, "[shared] terminal 401 official")
+        XCTAssertEqual(multiByID["cli:agy:402"]?.conversations.first?.title, "shared")
+
+        // Subcase D: Attached idle deep entry with NO_TOOL_CALL / generic stop codes keeps Level 1 & Level 2 clean.
+        var attachedState = IslandState()
+        attachedState.upsertAgent(
+            AgentInstance(
+                id: "cli:agy:501",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .active,
+                subtitle: "demo · agentview 会话",
+                workspacePath: "/tmp/demo",
+                processIdentifier: 501,
+                lastUpdated: fixedDate,
+                isDeepIntegrated: false,
+                isAgentViewSession: true
+            ),
+            now: fixedDate
+        )
+        attachedState.upsertAgent(
+            AgentInstance(
+                id: "agy:attached-stop",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .active,
+                subtitle: "会话已启动",
+                workspacePath: "/tmp/demo",
+                processIdentifier: 501,
+                lastUpdated: fixedDate.addingTimeInterval(1),
+                isDeepIntegrated: true,
+                conversationID: "attached-stop",
+                conversationTitle: "方案b",
+                isAgentViewSession: true
+            ),
+            now: fixedDate.addingTimeInterval(1)
+        )
+        attachedState.upsertAgent(
+            AgentInstance(
+                id: "agy:attached-stop",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .completed,
+                subtitle: "NO_TOOL_CALL",
+                workspacePath: "/tmp/demo",
+                processIdentifier: 501,
+                lastUpdated: fixedDate.addingTimeInterval(2),
+                isDeepIntegrated: true,
+                conversationID: "attached-stop",
+                conversationTitle: "方案b",
+                isAgentViewSession: true
+            ),
+            now: fixedDate.addingTimeInterval(2),
+            emitCompletionAlert: false
+        )
+        attachedState.updateConversationMetadata(
+            conversationID: "attached-stop",
+            title: "[demo] real idle conversation",
+            parentConversationID: nil
+        )
+        let attachedNode = attachedState.visibleAgentTree.first
+        XCTAssertEqual(attachedNode?.agent.subtitle, "demo · agentview 会话")
+        XCTAssertEqual(attachedNode?.conversations.first?.title, "[demo] real idle conversation")
+        XCTAssertNil(attachedNode?.conversations.first?.subtitle)
+
+        // Subcase E: Generic termination subtitles ("NO_TOOL_CALL", "会话已结束", "会话已启动", "已中断") never become titles.
+        for genericSub in ["NO_TOOL_CALL", "会话已结束", "会话已启动", "已中断"] {
+            var genState = IslandState()
+            genState.upsertAgent(
+                AgentInstance(
+                    id: "cli:agy:601",
+                    name: "agy CLI",
+                    company: .google,
+                    source: .agyCLI,
+                    status: .active,
+                    subtitle: "demo · agentview 会话",
+                    workspacePath: "/tmp/demo",
+                    processIdentifier: 601,
+                    lastUpdated: fixedDate,
+                    isDeepIntegrated: false,
+                    isAgentViewSession: true
+                ),
+                now: fixedDate
+            )
+            genState.upsertAgent(
+                AgentInstance(
+                    id: "agy:abcdef123456",
+                    name: "agy CLI",
+                    company: .google,
+                    source: .agyCLI,
+                    status: .active,
+                    subtitle: genericSub,
+                    workspacePath: "/tmp/demo",
+                    processIdentifier: 601,
+                    lastUpdated: fixedDate.addingTimeInterval(1),
+                    isDeepIntegrated: true,
+                    conversationID: "abcdef123456",
+                    conversationTitle: nil,
+                    isAgentViewSession: true
+                ),
+                now: fixedDate.addingTimeInterval(1)
+            )
+            let node = genState.visibleAgentTree.first
+            XCTAssertEqual(node?.agent.subtitle, "demo · agentview 会话", "Expected clean fallback subtitle for \(genericSub)")
+            XCTAssertEqual(node?.conversations.first?.title, "abcdef12", "Unexpected generic title for \(genericSub)")
+            XCTAssertNil(node?.conversations.first?.subtitle, "Expected nil Level-2 subtitle for \(genericSub)")
+        }
+    }
 }

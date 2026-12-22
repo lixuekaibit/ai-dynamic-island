@@ -13,7 +13,7 @@ public enum DisplaySelectionMode: String, CaseIterable, Sendable {
 
 @MainActor
 public final class NotchPanelController {
-    public static let canvasSize = CGSize(width: 520, height: 320)
+    public static let canvasSize = CGSize(width: 520, height: 430)
 
     public let store: IslandStore
     public let callbacks: IslandActionCallbacks
@@ -194,7 +194,8 @@ public final class NotchPanelController {
             runningCompanyCount: store.collapsedRunningCompanies.count,
             screen: displayContext.screenMetrics,
             hasWorkingAgent: store.hasWorkingAgent,
-            hasPendingApprovals: store.hasAnyPendingOrRetainedApprovals
+            hasPendingApprovals: store.hasAnyPendingOrRetainedApprovals,
+            expandedHeight: store.preferredExpandedHeight
         )
     }
 
@@ -228,6 +229,8 @@ public final class NotchPanelController {
             _ = store.hasWorkingAgent
             _ = store.pendingApprovalCount
             _ = store.retainedApprovalCount
+            _ = store.preferredExpandedHeight
+            _ = store.visibleAgentTree
             _ = displayContext.screenMetrics
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in

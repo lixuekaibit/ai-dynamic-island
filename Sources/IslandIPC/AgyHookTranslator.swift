@@ -391,14 +391,33 @@ public enum AgyHookTranslator {
         )
     }
 
+    public static func resolveParentConversationID(
+        conversationID: String,
+        environment: [String: String]
+    ) -> String? {
+        let cleanConversationID = nonEmpty(conversationID)
+        for key in ["ANTIGRAVITY_ROOT_CONVERSATION_ID", "ANTIGRAVITY_PARENT_CONVERSATION_ID"] {
+            if let candidate = nonEmpty(environment[key]), candidate != cleanConversationID {
+                return candidate
+            }
+        }
+        return nil
+    }
+
     public static func makeAgentInstance(
         from input: AgyHookInput,
         event: AgyHookEvent,
         agentPID: Int32? = nil,
         terminalInfo: TerminalSessionInfo? = nil,
+        parentConversationID: String? = nil,
+        isAgentViewSession: Bool = false,
         now: Date = Date()
     ) -> AgentInstance {
         let conversationID = nonEmpty(input.conversationId) ?? "default"
+        let cleanParentID = nonEmpty(parentConversationID).flatMap { $0 == conversationID ? nil : $0 }
+        let conversationTitle = nonEmpty(input.lastUserInput).map {
+            collapseWhitespaceAndTruncate($0, limit: 64)
+        }
         let workspacePath = firstNonEmpty(input.workspacePaths) ?? nonEmpty(input.cwd)
         let status: AgentRunStatus
         switch event {
@@ -436,7 +455,11 @@ public enum AgyHookTranslator {
             terminalInfo: terminalInfo,
             lastUpdated: now,
             isDeepIntegrated: true,
-            quickActionLabel: "聚焦终端"
+            quickActionLabel: "聚焦终端",
+            conversationID: conversationID,
+            parentConversationID: cleanParentID,
+            conversationTitle: conversationTitle,
+            isAgentViewSession: isAgentViewSession
         )
     }
 
@@ -492,8 +515,12 @@ public enum AgyHookTranslator {
 
     public static func makeCompletionNotice(
         from input: AgyHookInput,
+        isSubagent: Bool = false,
         now: Date = Date()
     ) -> ExtensionNotice? {
+        if isSubagent {
+            return nil
+        }
         if isUserCanceled(input) {
             return nil
         }

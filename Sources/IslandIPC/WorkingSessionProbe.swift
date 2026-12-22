@@ -8,6 +8,28 @@ public enum ConversationRunState: String, Equatable, Sendable {
     case unknown
 }
 
+public struct ConversationSnapshot: Equatable, Sendable {
+    public var conversationID: String
+    public var runState: ConversationRunState
+    public var title: String?
+    public var parentConversationID: String?
+    public var rootConversationID: String?
+
+    public init(
+        conversationID: String,
+        runState: ConversationRunState,
+        title: String? = nil,
+        parentConversationID: String? = nil,
+        rootConversationID: String? = nil
+    ) {
+        self.conversationID = conversationID
+        self.runState = runState
+        self.title = title
+        self.parentConversationID = parentConversationID
+        self.rootConversationID = rootConversationID
+    }
+}
+
 public enum WorkingSessionProbeOutcome: Equatable, Sendable {
     case stillWorking
     case interruptedOrIdle
@@ -32,36 +54,96 @@ public enum WorkingSessionProbe {
         "[::1]"
     ]
 
+    public static func parseConversationSnapshot(_ data: Data) -> ConversationSnapshot? {
+        guard !data.isEmpty,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+
+        let conversation = (root["conversation"] as? [String: Any]) ?? root
+        guard let conversationID = trimmedNonEmpty(conversation["id"] as? String) else {
+            return nil
+        }
+
+        let stateObject = conversation["state"] as? [String: Any]
+        let runState = parseRunState(from: stateObject)
+        let annotations = conversation["annotations"] as? [String: Any]
+        let title = trimmedNonEmpty(annotations?["title"] as? String)
+            ?? trimmedNonEmpty(stateObject?["summary"] as? String)
+        let metadata = conversation["metadata"] as? [String: Any]
+        let parentConversationID = trimmedNonEmpty(metadata?["parentConversationId"] as? String)
+        let rootConversationID = trimmedNonEmpty(metadata?["rootConversationId"] as? String)
+
+        return ConversationSnapshot(
+            conversationID: conversationID,
+            runState: runState,
+            title: title,
+            parentConversationID: parentConversationID,
+            rootConversationID: rootConversationID
+        )
+    }
+
     public static func parseGetConversationResponse(_ data: Data) -> ConversationRunState {
+        if let snapshot = parseConversationSnapshot(data) {
+            return snapshot.runState
+        }
         guard !data.isEmpty,
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return .unknown
         }
 
-        let stateObject: [String: Any]?
-        if let conversation = root["conversation"] as? [String: Any],
-           let nestedState = conversation["state"] as? [String: Any] {
-            stateObject = nestedState
-        } else {
-            stateObject = root["state"] as? [String: Any]
+        let conversation = (root["conversation"] as? [String: Any]) ?? root
+        return parseRunState(from: conversation["state"] as? [String: Any])
+    }
+
+    public static func parseListSubagentsResponse(
+        _ data: Data,
+        parentConversationID: String,
+        now: Date = Date()
+    ) -> [AgentSubagentNode] {
+        guard !data.isEmpty,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let conversations = root["conversations"] as? [[String: Any]] else {
+            return []
         }
 
-        guard let rawRunState = (stateObject?["runState"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-              !rawRunState.isEmpty else {
-            return .unknown
+        let cleanParentID = trimmedNonEmpty(parentConversationID) ?? parentConversationID
+        var nodes: [AgentSubagentNode] = []
+        nodes.reserveCapacity(conversations.count)
+
+        for entry in conversations {
+            guard let id = trimmedNonEmpty(entry["id"] as? String),
+                  id != cleanParentID else {
+                continue
+            }
+            let stateObject = entry["state"] as? [String: Any]
+            guard parseRunState(from: stateObject) == .running else {
+                continue
+            }
+            let annotations = entry["annotations"] as? [String: Any]
+            let title = trimmedNonEmpty(annotations?["title"] as? String)
+                ?? trimmedNonEmpty(stateObject?["summary"] as? String)
+                ?? "子任务"
+            let rawUpdateTime = trimmedNonEmpty(stateObject?["lastModifiedTime"] as? String)
+                ?? trimmedNonEmpty(entry["updateTime"] as? String)
+                ?? trimmedNonEmpty(stateObject?["updateTime"] as? String)
+                ?? trimmedNonEmpty(entry["updatedAt"] as? String)
+                ?? trimmedNonEmpty(stateObject?["updatedAt"] as? String)
+            let lastUpdated = rawUpdateTime.flatMap(parseISO8601Date) ?? now
+
+            nodes.append(
+                AgentSubagentNode(
+                    id: "agy:\(id)",
+                    conversationID: id,
+                    parentConversationID: cleanParentID,
+                    title: title,
+                    status: .running,
+                    lastUpdated: lastUpdated
+                )
+            )
         }
 
-        switch rawRunState {
-        case ConversationRunState.running.rawValue:
-            return .running
-        case ConversationRunState.cancelling.rawValue:
-            return .cancelling
-        case ConversationRunState.idle.rawValue:
-            return .idle
-        default:
-            return .unknown
-        }
+        return nodes
     }
 
     public static func isLoopbackAddress(_ lsAddress: String) -> Bool {
@@ -103,52 +185,68 @@ public enum WorkingSessionProbe {
         return allowedLoopbackHosts.contains(host)
     }
 
+    public static func queryConversationSnapshot(
+        lsAddress: String,
+        csrfToken: String?,
+        conversationID: String,
+        timeout: TimeInterval = 1.0
+    ) async -> ConversationSnapshot? {
+        let trimmedConversationID = conversationID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedConversationID.isEmpty,
+              let data = await postLoopbackJSON(
+                  lsAddress: lsAddress,
+                  path: "/product.v1.ConversationService/GetConversation",
+                  csrfToken: csrfToken,
+                  payload: ["conversationId": trimmedConversationID],
+                  timeout: timeout
+              ) else {
+            return nil
+        }
+        return parseConversationSnapshot(data)
+    }
+
     public static func queryConversationRunState(
         lsAddress: String,
         csrfToken: String?,
         conversationID: String,
         timeout: TimeInterval = 1.0
     ) async -> ConversationRunState {
-        let trimmedAddress = lsAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedConversationID = conversationID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isLoopbackAddress(trimmedAddress), !trimmedConversationID.isEmpty else {
+        guard !trimmedConversationID.isEmpty,
+              let data = await postLoopbackJSON(
+                  lsAddress: lsAddress,
+                  path: "/product.v1.ConversationService/GetConversation",
+                  csrfToken: csrfToken,
+                  payload: ["conversationId": trimmedConversationID],
+                  timeout: timeout
+              ) else {
             return .unknown
         }
+        return parseGetConversationResponse(data)
+    }
 
-        let sanitizedAddress = sanitizeLoopbackAddress(trimmedAddress)
-        guard let url = URL(string: "http://\(sanitizedAddress)/product.v1.ConversationService/GetConversation"),
-              let body = try? JSONSerialization.data(withJSONObject: ["conversationId": trimmedConversationID]) else {
-            return .unknown
+    public static func listActiveSubagents(
+        lsAddress: String,
+        csrfToken: String?,
+        parentConversationID: String,
+        timeout: TimeInterval = 1.0,
+        now: Date = Date()
+    ) async -> [AgentSubagentNode] {
+        let trimmedParentID = parentConversationID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedParentID.isEmpty,
+              let data = await postLoopbackJSON(
+                  lsAddress: lsAddress,
+                  path: "/product.v1.ConversationService/ListConversations",
+                  csrfToken: csrfToken,
+                  payload: [
+                      "parentConversationId": trimmedParentID,
+                      "pageSize": 20
+                  ],
+                  timeout: timeout
+              ) else {
+            return []
         }
-
-        var request = URLRequest(url: url, timeoutInterval: timeout)
-        request.httpMethod = "POST"
-        request.httpBody = body
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
-        if let token = csrfToken?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
-            request.setValue(token, forHTTPHeaderField: "x-antigravity-csrf-token")
-        }
-
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = timeout
-        configuration.timeoutIntervalForResource = timeout
-        configuration.httpCookieAcceptPolicy = .never
-        configuration.httpShouldSetCookies = false
-
-        let session = URLSession(configuration: configuration)
-        defer { session.finishTasksAndInvalidate() }
-
-        do {
-            let (data, response) = try await session.data(for: request)
-            guard let httpResponse = response as? HTTPURLResponse,
-                  httpResponse.statusCode == 200 else {
-                return .unknown
-            }
-            return parseGetConversationResponse(data)
-        } catch {
-            return .unknown
-        }
+        return parseListSubagentsResponse(data, parentConversationID: trimmedParentID, now: now)
     }
 
     public static func inspectTranscriptTail(
@@ -259,6 +357,78 @@ public enum WorkingSessionProbe {
         }
 
         return .inconclusive
+    }
+
+    private static func postLoopbackJSON(
+        lsAddress: String,
+        path: String,
+        csrfToken: String?,
+        payload: [String: Any],
+        timeout: TimeInterval
+    ) async -> Data? {
+        let trimmedAddress = lsAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isLoopbackAddress(trimmedAddress) else {
+            return nil
+        }
+
+        let sanitizedAddress = sanitizeLoopbackAddress(trimmedAddress)
+        guard let url = URL(string: "http://\(sanitizedAddress)\(path)"),
+              let body = try? JSONSerialization.data(withJSONObject: payload) else {
+            return nil
+        }
+
+        var request = URLRequest(url: url, timeoutInterval: timeout)
+        request.httpMethod = "POST"
+        request.httpBody = body
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
+        if let token = csrfToken?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
+            request.setValue(token, forHTTPHeaderField: "x-antigravity-csrf-token")
+        }
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = timeout
+        configuration.timeoutIntervalForResource = timeout
+        configuration.httpCookieAcceptPolicy = .never
+        configuration.httpShouldSetCookies = false
+
+        let session = URLSession(configuration: configuration)
+        defer { session.finishTasksAndInvalidate() }
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let httpResponse = response as? HTTPURLResponse,
+                  httpResponse.statusCode == 200 else {
+                return nil
+            }
+            return data
+        } catch {
+            return nil
+        }
+    }
+
+    private static func parseRunState(from stateObject: [String: Any]?) -> ConversationRunState {
+        guard let rawRunState = trimmedNonEmpty(stateObject?["runState"] as? String) else {
+            return .unknown
+        }
+        switch rawRunState {
+        case ConversationRunState.running.rawValue:
+            return .running
+        case ConversationRunState.cancelling.rawValue:
+            return .cancelling
+        case ConversationRunState.idle.rawValue:
+            return .idle
+        default:
+            return .unknown
+        }
+    }
+
+    private static func trimmedNonEmpty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
     }
 
     private static func sanitizeLoopbackAddress(_ trimmedAddress: String) -> String {

@@ -27,6 +27,8 @@ public final class AppCoordinator: NSObject {
     private var workingWatchdogTask: Task<Void, Never>?
     private var sessionRuntimeInfoByAgentID: [String: AgentSessionRuntimeInfo] = [:]
     private var workingSinceByAgentID: [String: Date] = [:]
+    private var inFlightMetadataFetchConversationIDs: Set<String> = []
+    private var lastMetadataRefreshAtByConvID: [String: Date] = [:]
     private var completionSoundEnabled: Bool = true
     private var configuredApprovalTimeoutSeconds: Int = 300
     private var configuredApprovalMode: ApprovalManagementMode = .notifyOnly
@@ -300,7 +302,10 @@ public final class AppCoordinator: NSObject {
 
         store.pruneOrphanedDeepAgySessions(
             liveFallbackAgyAgents: fallbackAgyAgents,
-            excludingIDs: demoIDs
+            excludingIDs: demoIDs,
+            isProcessAlive: { pid in
+                Darwin.kill(pid, 0) == 0 || errno != ESRCH
+            }
         )
 
         let liveAgentIDs = Set(store.allAgents.keys)
@@ -308,6 +313,16 @@ public final class AppCoordinator: NSObject {
         workingSinceByAgentID = workingSinceByAgentID.filter { liveAgentIDs.contains($0.key) }
         sessionRuntimeInfoByAgentID = sessionRuntimeInfoByAgentID.filter { id, info in
             liveAgentIDs.contains(id) || now.timeIntervalSince(info.observedAt) < 5.0
+        }
+        let activeConvIDs = Set(
+            sessionRuntimeInfoByAgentID.values.map {
+                $0.conversationID.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        )
+        lastMetadataRefreshAtByConvID = lastMetadataRefreshAtByConvID.filter { convID, refreshedAt in
+            activeConvIDs.contains(convID)
+                || inFlightMetadataFetchConversationIDs.contains(convID)
+                || now.timeIntervalSince(refreshedAt) < 300.0
         }
         syncWorkingWatchdogTask()
     }
@@ -914,6 +929,50 @@ public final class AppCoordinator: NSObject {
         } else {
             sessionRuntimeInfoByAgentID[info.agentID] = info
         }
+        if let resolved = sessionRuntimeInfoByAgentID[info.agentID],
+           let lsAddress = resolved.lsAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !lsAddress.isEmpty {
+            let conversationID = resolved.conversationID.trimmingCharacters(in: .whitespacesAndNewlines)
+            let now = Date()
+            let needsRefresh: Bool = {
+                guard !conversationID.isEmpty,
+                      !inFlightMetadataFetchConversationIDs.contains(conversationID) else {
+                    return false
+                }
+                if store.conversationTitleByID[conversationID] == nil {
+                    return true
+                }
+                guard let lastRefresh = lastMetadataRefreshAtByConvID[conversationID] else {
+                    return true
+                }
+                return now.timeIntervalSince(lastRefresh) >= 10.0
+            }()
+            if needsRefresh {
+                inFlightMetadataFetchConversationIDs.insert(conversationID)
+                lastMetadataRefreshAtByConvID[conversationID] = now
+                let csrfToken = resolved.csrfToken
+                Task { @MainActor [weak self] in
+                    let snapshot = await Task.detached(priority: .utility) {
+                        await WorkingSessionProbe.queryConversationSnapshot(
+                            lsAddress: lsAddress,
+                            csrfToken: csrfToken,
+                            conversationID: conversationID
+                        )
+                    }.value
+                    guard let self else { return }
+                    self.inFlightMetadataFetchConversationIDs.remove(conversationID)
+                    guard let snapshot else { return }
+                    self.lastMetadataRefreshAtByConvID[conversationID] = Date()
+                    let rootParent = snapshot.rootConversationID.flatMap { $0 == snapshot.conversationID ? nil : $0 }
+                    let derivedParentID = snapshot.parentConversationID.flatMap { $0 == snapshot.conversationID ? nil : $0 } ?? rootParent
+                    self.store.updateConversationMetadata(
+                        conversationID: conversationID,
+                        title: snapshot.title,
+                        parentConversationID: derivedParentID
+                    )
+                }
+            }
+        }
         syncWorkingWatchdogTask()
     }
 
@@ -971,14 +1030,62 @@ public final class AppCoordinator: NSObject {
                 continue
             }
             let workingSince = workingSinceByAgentID[agent.id] ?? agent.lastUpdated
-            let outcome = await Task.detached(priority: .utility) {
-                await WorkingSessionProbe.probe(
-                    runtimeInfo: runtimeInfo,
-                    workingSince: workingSince
-                )
+            let isSubagent = agent.isSubagent
+            let probeResult = await Task.detached(priority: .utility) { () -> (outcome: WorkingSessionProbeOutcome, snapshot: ConversationSnapshot?, subagents: [AgentSubagentNode]?) in
+                var fetchedSnapshot: ConversationSnapshot?
+                if let lsAddress = runtimeInfo.lsAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !lsAddress.isEmpty {
+                    fetchedSnapshot = await WorkingSessionProbe.queryConversationSnapshot(
+                        lsAddress: lsAddress,
+                        csrfToken: runtimeInfo.csrfToken,
+                        conversationID: runtimeInfo.conversationID
+                    )
+                    if let snapshot = fetchedSnapshot {
+                        switch snapshot.runState {
+                        case .idle, .cancelling:
+                            return (.interruptedOrIdle, snapshot, [])
+                        case .running:
+                            if isSubagent {
+                                return (.stillWorking, snapshot, nil)
+                            }
+                            let subagents = await WorkingSessionProbe.listActiveSubagents(
+                                lsAddress: lsAddress,
+                                csrfToken: runtimeInfo.csrfToken,
+                                parentConversationID: runtimeInfo.conversationID
+                            )
+                            return (.stillWorking, snapshot, subagents)
+                        case .unknown:
+                            break
+                        }
+                    }
+                }
+
+                if let path = runtimeInfo.transcriptPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !path.isEmpty {
+                    let tailOutcome = WorkingSessionProbe.inspectTranscriptTail(
+                        atPath: path,
+                        workingSince: workingSince
+                    )
+                    return (tailOutcome, fetchedSnapshot, nil)
+                }
+
+                return (.inconclusive, fetchedSnapshot, nil)
             }.value
 
             guard !Task.isCancelled else { return }
+            guard store.allAgents[agent.id] != nil else {
+                continue
+            }
+            if let snapshot = probeResult.snapshot {
+                lastMetadataRefreshAtByConvID[runtimeInfo.conversationID] = Date()
+                let rootParent = snapshot.rootConversationID.flatMap { $0 == snapshot.conversationID ? nil : $0 }
+                let derivedParentID = snapshot.parentConversationID.flatMap { $0 == snapshot.conversationID ? nil : $0 } ?? rootParent
+                store.updateConversationMetadata(
+                    conversationID: runtimeInfo.conversationID,
+                    title: snapshot.title,
+                    parentConversationID: derivedParentID
+                )
+            }
             guard let currentAgent = store.allAgents[agent.id],
                   currentAgent.status.isWorking else {
                 continue
@@ -987,9 +1094,22 @@ public final class AppCoordinator: NSObject {
             guard currentWorkingSince == workingSince else {
                 continue
             }
-            if outcome == .interruptedOrIdle {
+            if probeResult.outcome == .interruptedOrIdle {
                 _ = store.markAgentInterrupted(id: agent.id)
                 workingSinceByAgentID.removeValue(forKey: agent.id)
+                if !currentAgent.isSubagent {
+                    store.syncDiscoveredSubagents(
+                        parentConversationID: runtimeInfo.conversationID,
+                        subagents: []
+                    )
+                }
+            } else if probeResult.outcome == .stillWorking,
+                      !currentAgent.isSubagent,
+                      let subagents = probeResult.subagents {
+                store.syncDiscoveredSubagents(
+                    parentConversationID: runtimeInfo.conversationID,
+                    subagents: subagents
+                )
             }
         }
     }
@@ -1346,7 +1466,9 @@ public final class AppCoordinator: NSObject {
                     isSplitPane: true
                 ),
                 isDeepIntegrated: true,
-                quickActionLabel: "聚焦终端"
+                quickActionLabel: "聚焦终端",
+                conversationID: "demo-session",
+                conversationTitle: "AI 灵动岛树形视图重构"
             ),
             AgentInstance(
                 id: "demo:codex",
@@ -1397,12 +1519,25 @@ public final class AppCoordinator: NSObject {
         for agent in demoAgents {
             store.upsertAgent(agent)
         }
+        store.syncDiscoveredSubagents(
+            parentConversationID: "demo-session",
+            subagents: [
+                AgentSubagentNode(
+                    id: "agy:demo-subagent",
+                    conversationID: "demo-subagent",
+                    parentConversationID: "demo-session",
+                    title: "运行检测与 IPC 适配",
+                    status: .running
+                )
+            ]
+        )
         demoAgentsLoaded = true
     }
 
     public func clearDemoRunningAgents() {
         demoWorkingTask?.cancel()
         demoWorkingTask = nil
+        store.syncDiscoveredSubagents(parentConversationID: "demo-session", subagents: [])
         for id in demoAgentIDs {
             store.removeAgent(id: id)
             workingSinceByAgentID.removeValue(forKey: id)

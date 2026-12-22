@@ -370,7 +370,6 @@ public struct RunningAIDetector: Sendable {
 
     private static let nonSessionAgySubcommands: Set<String> = [
         "server",
-        "agentview",
         "help",
         "version",
         "usage",
@@ -389,6 +388,30 @@ public struct RunningAIDetector: Sendable {
         "remote-control",
         "mic-serve",
         "acp"
+    ]
+
+    private static let agySpaceSeparatedValueFlags: Set<String> = [
+        "--add-dir",
+        "--agent",
+        "--conversation",
+        "-r",
+        "--resume",
+        "--effort",
+        "--hub-port",
+        "-i",
+        "--prompt-interactive",
+        "--input-format",
+        "--json-schema",
+        "--log-file",
+        "--mode",
+        "--model",
+        "--output-format",
+        "-p",
+        "--print",
+        "--prompt",
+        "--print-timeout",
+        "--project",
+        "--settings"
     ]
 
     private static let nonSessionCodexSubcommands: Set<String> = [
@@ -493,7 +516,17 @@ public struct RunningAIDetector: Sendable {
 
             // Emit one AgentInstance per running interactive CLI session so multi-terminal workflows are counted accurately.
             let source: AgentSourceKind = entry.id == "agy" ? .agyCLI : .cliProcess
-            let subtitle = Self.sessionSubtitle(for: entry, workingDirectory: process.workingDirectory)
+            let isAgentView = (entry.id == "agy" && Self.firstPositionalSubcommand(in: process.arguments, entryID: entry.id) == "agentview")
+            let subtitle: String
+            if isAgentView {
+                if let folder = Self.folderName(from: process.workingDirectory) {
+                    subtitle = "\(folder) · agentview 会话"
+                } else {
+                    subtitle = "Antigravity Agent View"
+                }
+            } else {
+                subtitle = Self.sessionSubtitle(for: entry, workingDirectory: process.workingDirectory)
+            }
             var terminalInfo = TerminalSessionInfo.fromEnvironment(
                 process.environment,
                 tty: process.controllingTTY
@@ -525,6 +558,8 @@ public struct RunningAIDetector: Sendable {
                             info.multiplexerSession = resolvedSession
                         }
                         info.isSplitPane = matchedPane.isSplitPane
+                        info.programTitle = matchedPane.programTitle
+                        info.programState = matchedPane.programState
                     }
                 } else if mux == "tmux" {
                     let socketPath = TerminalMetadataParser.extractTmuxSocketPath(from: process.environment["TMUX"])
@@ -554,13 +589,21 @@ public struct RunningAIDetector: Sendable {
                 terminalInfo = info
             }
 
+            let status: AgentRunStatus
+            if entry.id == "agy",
+               terminalInfo?.programState?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "working" {
+                status = .running
+            } else {
+                status = .active
+            }
+
             sessionAgents.append(
                 AgentInstance(
                     id: "cli:\(entry.id):\(process.pid)",
                     name: entry.name,
                     company: entry.company,
                     source: source,
-                    status: .active,
+                    status: status,
                     subtitle: subtitle,
                     workspacePath: process.workingDirectory,
                     processIdentifier: process.pid,
@@ -568,7 +611,8 @@ public struct RunningAIDetector: Sendable {
                     terminalInfo: terminalInfo,
                     lastUpdated: now,
                     isDeepIntegrated: false,
-                    quickActionLabel: entry.quickActionLabel
+                    quickActionLabel: entry.quickActionLabel,
+                    isAgentViewSession: isAgentView
                 )
             )
         }
@@ -634,7 +678,7 @@ public struct RunningAIDetector: Sendable {
         executablePath: String,
         arguments: [String]
     ) -> Bool {
-        let subcommand = firstPositionalSubcommand(in: arguments)
+        let subcommand = firstPositionalSubcommand(in: arguments, entryID: entryID)
         let hasDaemonFlag = arguments.dropFirst().contains {
             nonSessionDaemonFlags.contains($0.lowercased())
         }
@@ -666,13 +710,23 @@ public struct RunningAIDetector: Sendable {
         }
     }
 
-    private static func firstPositionalSubcommand(in arguments: [String]) -> String? {
+    private static func firstPositionalSubcommand(in arguments: [String], entryID: String) -> String? {
         guard arguments.count > 1 else {
             return nil
         }
-        // Inspect positional subcommand tokens (ignoring leading flags like --log-file=...).
-        for arg in arguments.dropFirst() {
+        let isAgy = (entryID == "agy")
+        var index = 1
+        while index < arguments.count {
+            let arg = arguments[index]
+            if arg == "--" {
+                return nil
+            }
+            if isAgy && !arg.contains("=") && agySpaceSeparatedValueFlags.contains(arg) {
+                index += 2
+                continue
+            }
             if arg.hasPrefix("-") {
+                index += 1
                 continue
             }
             return arg.lowercased()
@@ -680,13 +734,17 @@ public struct RunningAIDetector: Sendable {
         return nil
     }
 
-    private static func sessionSubtitle(for entry: KnownCLIAgent, workingDirectory: String?) -> String {
+    private static func folderName(from workingDirectory: String?) -> String? {
         guard let dir = workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
               !dir.isEmpty else {
-            return entry.subtitle
+            return nil
         }
-        let folderName = URL(fileURLWithPath: dir).lastPathComponent
-        if folderName.isEmpty || folderName == "/" {
+        let folder = URL(fileURLWithPath: dir).lastPathComponent
+        return (folder.isEmpty || folder == "/") ? nil : folder
+    }
+
+    private static func sessionSubtitle(for entry: KnownCLIAgent, workingDirectory: String?) -> String {
+        guard let folderName = folderName(from: workingDirectory) else {
             return entry.subtitle
         }
         return "\(folderName) · 终端会话"

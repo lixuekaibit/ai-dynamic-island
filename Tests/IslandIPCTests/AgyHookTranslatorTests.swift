@@ -650,4 +650,92 @@ final class AgyHookTranslatorTests: XCTestCase {
         )
         XCTAssertEqual(trueEvent?.mayRequireApproval, true)
     }
+
+    func testResolveParentConversationIDAndHierarchyFields() {
+        let fixedDate = Date(timeIntervalSince1970: 1_735_000_000)
+
+        XCTAssertEqual(
+            AgyHookTranslator.resolveParentConversationID(
+                conversationID: "child-1",
+                environment: [
+                    "ANTIGRAVITY_ROOT_CONVERSATION_ID": "root-1",
+                    "ANTIGRAVITY_PARENT_CONVERSATION_ID": "parent-1"
+                ]
+            ),
+            "root-1"
+        )
+        XCTAssertEqual(
+            AgyHookTranslator.resolveParentConversationID(
+                conversationID: "child-1",
+                environment: [
+                    "ANTIGRAVITY_ROOT_CONVERSATION_ID": "child-1",
+                    "ANTIGRAVITY_PARENT_CONVERSATION_ID": "parent-1"
+                ]
+            ),
+            "parent-1"
+        )
+        XCTAssertNil(
+            AgyHookTranslator.resolveParentConversationID(
+                conversationID: "child-1",
+                environment: [
+                    "ANTIGRAVITY_ROOT_CONVERSATION_ID": "child-1",
+                    "ANTIGRAVITY_PARENT_CONVERSATION_ID": "child-1"
+                ]
+            )
+        )
+        XCTAssertNil(
+            AgyHookTranslator.resolveParentConversationID(
+                conversationID: "child-1",
+                environment: [:]
+            )
+        )
+
+        let childInput = AgyHookInput(
+            conversationId: "sub-42",
+            workspacePaths: ["/repo/app"],
+            lastUserInput: "  Run   the   verification   suite\nand report back  "
+        )
+        let subagent = AgyHookTranslator.makeAgentInstance(
+            from: childInput,
+            event: .PreInvocation,
+            agentPID: 777,
+            parentConversationID: "root-99",
+            isAgentViewSession: true,
+            now: fixedDate
+        )
+        XCTAssertEqual(subagent.conversationID, "sub-42")
+        XCTAssertEqual(subagent.parentConversationID, "root-99")
+        XCTAssertEqual(subagent.conversationTitle, "Run the verification suite and report back")
+        XCTAssertTrue(subagent.isAgentViewSession)
+        XCTAssertTrue(subagent.isSubagent)
+
+        let selfParentAgent = AgyHookTranslator.makeAgentInstance(
+            from: childInput,
+            event: .PreInvocation,
+            parentConversationID: "sub-42",
+            isAgentViewSession: false,
+            now: fixedDate
+        )
+        XCTAssertEqual(selfParentAgent.conversationID, "sub-42")
+        XCTAssertNil(selfParentAgent.parentConversationID)
+        XCTAssertFalse(selfParentAgent.isAgentViewSession)
+        XCTAssertFalse(selfParentAgent.isSubagent)
+
+        let completionInput = AgyHookInput(
+            conversationId: "sub-42",
+            lastUserInput: "Finish sub task",
+            terminationReason: "NO_TOOL_CALL",
+            fullyIdle: true
+        )
+        XCTAssertNil(AgyHookTranslator.makeCompletionNotice(from: completionInput, isSubagent: true, now: fixedDate))
+        XCTAssertNotNil(AgyHookTranslator.makeCompletionNotice(from: completionInput, isSubagent: false, now: fixedDate))
+
+        let errorInput = AgyHookInput(
+            conversationId: "sub-42",
+            error: "Boom",
+            terminationReason: "ERROR",
+            fullyIdle: true
+        )
+        XCTAssertNil(AgyHookTranslator.makeCompletionNotice(from: errorInput, isSubagent: true, now: fixedDate))
+    }
 }

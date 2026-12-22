@@ -58,6 +58,163 @@ final class WorkingSessionProbeTests: XCTestCase {
         XCTAssertEqual(WorkingSessionProbe.parseGetConversationResponse(Data()), .unknown)
     }
 
+    func testParseConversationSnapshotTitleAndHierarchy() {
+        let withAnnotationTitle = Data(
+            """
+            {
+              "conversation": {
+                "id": "conv-123",
+                "annotations": { "title": "  Annotated Title  " },
+                "state": { "runState": "RUN_STATE_RUNNING", "summary": "Fallback Summary" },
+                "metadata": {
+                  "parentConversationId": "parent-1",
+                  "rootConversationId": "root-1"
+                }
+              }
+            }
+            """.utf8
+        )
+        let snapshot1 = WorkingSessionProbe.parseConversationSnapshot(withAnnotationTitle)
+        XCTAssertEqual(
+            snapshot1,
+            ConversationSnapshot(
+                conversationID: "conv-123",
+                runState: .running,
+                title: "Annotated Title",
+                parentConversationID: "parent-1",
+                rootConversationID: "root-1"
+            )
+        )
+
+        let summaryFallback = Data(
+            """
+            {
+              "id": "conv-456",
+              "annotations": { "title": "   " },
+              "state": { "runState": "RUN_STATE_IDLE", "summary": "Summary Title" },
+              "metadata": {
+                "rootConversationId": "root-2"
+              }
+            }
+            """.utf8
+        )
+        let snapshot2 = WorkingSessionProbe.parseConversationSnapshot(summaryFallback)
+        XCTAssertEqual(
+            snapshot2,
+            ConversationSnapshot(
+                conversationID: "conv-456",
+                runState: .idle,
+                title: "Summary Title",
+                parentConversationID: nil,
+                rootConversationID: "root-2"
+            )
+        )
+
+        let missingID = Data(#"{"conversation":{"state":{"runState":"RUN_STATE_RUNNING"}}}"#.utf8)
+        XCTAssertNil(WorkingSessionProbe.parseConversationSnapshot(missingID))
+        XCTAssertNil(WorkingSessionProbe.parseConversationSnapshot(Data()))
+        XCTAssertNil(WorkingSessionProbe.parseConversationSnapshot(Data("invalid".utf8)))
+    }
+
+    func testParseListSubagentsResponseFiltersRunningAndExcludesSelf() {
+        let fallbackNow = Date(timeIntervalSince1970: 1_750_000_000)
+        let modifiedDate = Date(timeIntervalSince1970: 1_750_000_123)
+        let modifiedISO = isoString(modifiedDate)
+
+        let json = Data(
+            """
+            {
+              "conversations": [
+                {
+                  "id": "parent-1",
+                  "annotations": { "title": "Self Parent" },
+                  "state": { "runState": "RUN_STATE_RUNNING" }
+                },
+                {
+                  "id": "sub-1",
+                  "annotations": { "title": "Build Runner" },
+                  "state": {
+                    "runState": "RUN_STATE_RUNNING",
+                    "summary": "Ignored summary",
+                    "lastModifiedTime": "\(modifiedISO)"
+                  }
+                },
+                {
+                  "id": "sub-2",
+                  "annotations": { "title": "   " },
+                  "state": {
+                    "runState": "RUN_STATE_RUNNING",
+                    "summary": "Summary Fallback"
+                  }
+                },
+                {
+                  "id": "sub-3",
+                  "state": { "runState": "RUN_STATE_RUNNING" }
+                },
+                {
+                  "id": "sub-idle",
+                  "annotations": { "title": "Idle Sub" },
+                  "state": { "runState": "RUN_STATE_IDLE" }
+                },
+                {
+                  "id": "sub-cancelling",
+                  "annotations": { "title": "Cancelling Sub" },
+                  "state": { "runState": "RUN_STATE_CANCELLING" }
+                },
+                {
+                  "id": "sub-unknown",
+                  "state": { "runState": "RUN_STATE_OTHER" }
+                }
+              ]
+            }
+            """.utf8
+        )
+
+        let nodes = WorkingSessionProbe.parseListSubagentsResponse(
+            json,
+            parentConversationID: "parent-1",
+            now: fallbackNow
+        )
+        XCTAssertEqual(nodes.count, 3)
+
+        XCTAssertEqual(
+            nodes[0],
+            AgentSubagentNode(
+                id: "agy:sub-1",
+                conversationID: "sub-1",
+                parentConversationID: "parent-1",
+                title: "Build Runner",
+                status: .running,
+                lastUpdated: modifiedDate
+            )
+        )
+        XCTAssertEqual(
+            nodes[1],
+            AgentSubagentNode(
+                id: "agy:sub-2",
+                conversationID: "sub-2",
+                parentConversationID: "parent-1",
+                title: "Summary Fallback",
+                status: .running,
+                lastUpdated: fallbackNow
+            )
+        )
+        XCTAssertEqual(
+            nodes[2],
+            AgentSubagentNode(
+                id: "agy:sub-3",
+                conversationID: "sub-3",
+                parentConversationID: "parent-1",
+                title: "子任务",
+                status: .running,
+                lastUpdated: fallbackNow
+            )
+        )
+
+        XCTAssertTrue(WorkingSessionProbe.parseListSubagentsResponse(Data(), parentConversationID: "parent-1").isEmpty)
+        XCTAssertTrue(WorkingSessionProbe.parseListSubagentsResponse(Data("{}".utf8), parentConversationID: "parent-1").isEmpty)
+    }
+
     // MARK: - isLoopbackAddress
 
     func testIsLoopbackAddress() {
