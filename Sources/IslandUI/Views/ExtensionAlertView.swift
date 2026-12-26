@@ -61,16 +61,44 @@ struct ExtensionAlertView: View {
                     Spacer(minLength: 4)
                 }
 
-                Text(notice.body)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(IslandPalette.textSecondary)
-                    .lineLimit(2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button {
+                    store.openUnhandledNotice(id: notice.id)
+                } label: {
+                    Text(notice.body)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(IslandPalette.textSecondary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("点击查看提醒全文")
+                .accessibilityHint("打开提醒详情查看全文")
 
             Spacer(minLength: 0)
 
             HStack(spacing: 8) {
-                Spacer()
+                if shouldShowExpandButton {
+                    Button {
+                        store.openUnhandledNotice(id: notice.id)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "doc.text")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text("查看全文")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(IslandPalette.textSecondary)
+                        .padding(.horizontal, 11)
+                        .frame(height: 30)
+                    }
+                    .buttonStyle(
+                        IslandPillButtonStyle(borderColor: IslandPalette.cardBorder.opacity(0.60))
+                    )
+                }
+
+                Spacer(minLength: 4)
 
                 if let actionLabel = notice.actionLabel, !actionLabel.isEmpty {
                     Button {
@@ -110,6 +138,11 @@ struct ExtensionAlertView: View {
         .onDisappear {
             store.setExtensionAlertHovered(false)
         }
+    }
+
+    private var shouldShowExpandButton: Bool {
+        let hasAction = !(notice.actionLabel?.isEmpty ?? true)
+        return !hasAction || notice.body.contains("\n") || notice.body.count > 70
     }
 
     private var isAmberAlert: Bool {

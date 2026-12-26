@@ -61,14 +61,17 @@ public struct IslandRootView: View {
             screen: displayContext.screenMetrics,
             hasWorkingAgent: store.hasWorkingAgent,
             hasPendingApprovals: hasPendingApprovals,
-            expandedHeight: store.preferredExpandedHeight
+            expandedHeight: store.preferredExpandedHeight,
+            hasUnhandledReminders: store.hasUnhandledReminders
         )
+        let centerReminder = store.centerReminderNotice
         let earRadius = Self.earRadius(for: layout.attachmentStyle)
         let topMargin = Self.topMargin(for: layout.attachmentStyle)
         let isNotch = earRadius > 0 || Self.isNotchStyle(layout.attachmentStyle)
         let borderColor = Self.borderColor(
             for: mode,
-            hasParkedLiveApprovals: hasParkedLiveApprovals
+            hasParkedLiveApprovals: hasParkedLiveApprovals,
+            centerReminder: centerReminder
         )
         let showSpecular = Self.showsSpecularSheen(for: mode)
         let fillShape = IslandSilhouetteShape(
@@ -120,8 +123,12 @@ public struct IslandRootView: View {
                         endRadius: showSpecular ? 140 : 90
                     )
 
-                    // Status-tinted translucent aura during approval / confirmation / alert
-                    if let statusTint = statusGlassTint(for: mode) {
+                    // Status-tinted translucent aura during approval / confirmation / alert / reminder
+                    if let statusTint = statusGlassTint(
+                        for: mode,
+                        hasParkedLiveApprovals: hasParkedLiveApprovals,
+                        centerReminder: centerReminder
+                    ) {
                         statusTint
                     }
 
@@ -146,23 +153,43 @@ public struct IslandRootView: View {
                     y: shadowOffsetY(for: mode)
                 )
                 .shadow(
-                    color: ambientGlowColor(for: mode, hasParkedLiveApprovals: hasParkedLiveApprovals),
-                    radius: ambientGlowRadius(for: mode, hasParkedLiveApprovals: hasParkedLiveApprovals),
+                    color: ambientGlowColor(
+                        for: mode,
+                        hasParkedLiveApprovals: hasParkedLiveApprovals,
+                        centerReminder: centerReminder
+                    ),
+                    radius: ambientGlowRadius(
+                        for: mode,
+                        hasParkedLiveApprovals: hasParkedLiveApprovals,
+                        centerReminder: centerReminder
+                    ),
                     x: 0,
                     y: 2
                 )
                 .overlay {
-                    if Self.usesDefaultGlassBorder(for: mode, hasParkedLiveApprovals: hasParkedLiveApprovals) {
+                    if Self.usesDefaultGlassBorder(
+                        for: mode,
+                        hasParkedLiveApprovals: hasParkedLiveApprovals,
+                        centerReminder: centerReminder
+                    ) {
                         strokeShape
                             .stroke(
                                 IslandPalette.panelBorderGradient,
-                                lineWidth: borderLineWidth(for: mode, hasParkedLiveApprovals: hasParkedLiveApprovals)
+                                lineWidth: borderLineWidth(
+                                    for: mode,
+                                    hasParkedLiveApprovals: hasParkedLiveApprovals,
+                                    centerReminder: centerReminder
+                                )
                             )
                     } else {
                         strokeShape
                             .stroke(
                                 borderColor,
-                                lineWidth: borderLineWidth(for: mode, hasParkedLiveApprovals: hasParkedLiveApprovals)
+                                lineWidth: borderLineWidth(
+                                    for: mode,
+                                    hasParkedLiveApprovals: hasParkedLiveApprovals,
+                                    centerReminder: centerReminder
+                                )
                             )
                     }
                 }
@@ -193,13 +220,18 @@ public struct IslandRootView: View {
         .animation(animation(for: mode), value: mode)
         .animation(animation(for: mode), value: layout)
         .animation(animation(for: mode), value: hasParkedLiveApprovals)
+        .animation(animation(for: mode), value: store.unhandledNoticeCount)
+        .animation(animation(for: mode), value: store.centerReminderNotice?.id)
     }
 
     @ViewBuilder
     private func contentView(for mode: IslandPresentationMode) -> some View {
         switch mode {
         case .collapsed:
-            CollapsedIslandView(store: store)
+            CollapsedIslandView(
+                store: store,
+                screenMetrics: displayContext.screenMetrics
+            )
         case .alertPeek(let request):
             AlertPeekIslandView(
                 request: request,
@@ -277,7 +309,11 @@ public struct IslandRootView: View {
         }
     }
 
-    private func statusGlassTint(for mode: IslandPresentationMode) -> Color? {
+    private func statusGlassTint(
+        for mode: IslandPresentationMode,
+        hasParkedLiveApprovals: Bool = false,
+        centerReminder: ExtensionNotice? = nil
+    ) -> Color? {
         switch mode {
         case .alertPeek, .approval:
             return IslandPalette.amber.opacity(0.07)
@@ -294,18 +330,24 @@ public struct IslandRootView: View {
             case .info:
                 return notice.priority == .urgent ? IslandPalette.amber.opacity(0.07) : nil
             }
-        case .collapsed, .expanded:
+        case .collapsed:
+            guard !hasParkedLiveApprovals, let reminder = centerReminder else {
+                return nil
+            }
+            return Self.collapsedReminderAccent(for: reminder).tint
+        case .expanded:
             return nil
         }
     }
 
     private static func usesDefaultGlassBorder(
         for mode: IslandPresentationMode,
-        hasParkedLiveApprovals: Bool = false
+        hasParkedLiveApprovals: Bool = false,
+        centerReminder: ExtensionNotice? = nil
     ) -> Bool {
         switch mode {
         case .collapsed:
-            return !hasParkedLiveApprovals
+            return !hasParkedLiveApprovals && centerReminder == nil
         case .expanded:
             return true
         case .extensionAlert(let notice):
@@ -341,7 +383,8 @@ public struct IslandRootView: View {
 
     private func ambientGlowColor(
         for mode: IslandPresentationMode,
-        hasParkedLiveApprovals: Bool = false
+        hasParkedLiveApprovals: Bool = false,
+        centerReminder: ExtensionNotice? = nil
     ) -> Color {
         switch mode {
         case .alertPeek, .approval:
@@ -366,9 +409,13 @@ public struct IslandRootView: View {
                 return .clear
             }
         case .collapsed:
-            return hasParkedLiveApprovals
-                ? IslandPalette.amber.opacity(0.18)
-                : IslandPalette.panelTopRightGlowCore.opacity(0.10)
+            if hasParkedLiveApprovals {
+                return IslandPalette.amber.opacity(0.18)
+            }
+            if let reminder = centerReminder {
+                return Self.collapsedReminderAccent(for: reminder).glow
+            }
+            return IslandPalette.panelTopRightGlowCore.opacity(0.10)
         case .expanded:
             return IslandPalette.panelTopRightGlowCore.opacity(0.22)
         }
@@ -376,7 +423,8 @@ public struct IslandRootView: View {
 
     private func ambientGlowRadius(
         for mode: IslandPresentationMode,
-        hasParkedLiveApprovals: Bool = false
+        hasParkedLiveApprovals: Bool = false,
+        centerReminder: ExtensionNotice? = nil
     ) -> CGFloat {
         switch mode {
         case .alertPeek, .approval, .confirmation, .extensionAlert:
@@ -384,13 +432,17 @@ public struct IslandRootView: View {
         case .expanded:
             return 14
         case .collapsed:
-            return hasParkedLiveApprovals ? 9 : 6
+            if hasParkedLiveApprovals {
+                return 9
+            }
+            return centerReminder != nil ? 8 : 6
         }
     }
 
     private func borderLineWidth(
         for mode: IslandPresentationMode,
-        hasParkedLiveApprovals: Bool = false
+        hasParkedLiveApprovals: Bool = false,
+        centerReminder: ExtensionNotice? = nil
     ) -> CGFloat {
         switch mode {
         case .alertPeek, .approval, .confirmation:
@@ -403,7 +455,10 @@ public struct IslandRootView: View {
                 return notice.priority != .normal ? 1.05 : 0.95
             }
         case .collapsed:
-            return hasParkedLiveApprovals ? 1.1 : 0.95
+            if hasParkedLiveApprovals {
+                return 1.1
+            }
+            return centerReminder != nil ? 1.02 : 0.95
         case .expanded:
             return 0.95
         }
@@ -411,13 +466,18 @@ public struct IslandRootView: View {
 
     static func borderColor(
         for mode: IslandPresentationMode,
-        hasParkedLiveApprovals: Bool = false
+        hasParkedLiveApprovals: Bool = false,
+        centerReminder: ExtensionNotice? = nil
     ) -> Color {
         switch mode {
         case .collapsed:
-            return hasParkedLiveApprovals
-                ? IslandPalette.amberBorder
-                : IslandPalette.normalBorder
+            if hasParkedLiveApprovals {
+                return IslandPalette.amberBorder
+            }
+            if let reminder = centerReminder {
+                return collapsedReminderAccent(for: reminder).border
+            }
+            return IslandPalette.normalBorder
         case .expanded:
             return IslandPalette.normalBorder
         case .alertPeek, .approval:
@@ -443,6 +503,30 @@ public struct IslandRootView: View {
                 }
             }
         }
+    }
+
+    private static func collapsedReminderAccent(
+        for notice: ExtensionNotice
+    ) -> (border: Color, glow: Color, tint: Color) {
+        if notice.style == .error {
+            return (
+                border: IslandPalette.softRed.opacity(0.62),
+                glow: IslandPalette.softRed.opacity(0.18),
+                tint: IslandPalette.softRed.opacity(0.045)
+            )
+        }
+        if notice.style == .warning || notice.priority == .urgent {
+            return (
+                border: IslandPalette.amber.opacity(0.58),
+                glow: IslandPalette.amber.opacity(0.16),
+                tint: IslandPalette.amber.opacity(0.04)
+            )
+        }
+        return (
+            border: IslandPalette.skyAccent.opacity(0.54),
+            glow: IslandPalette.skyAccent.opacity(0.15),
+            tint: IslandPalette.skyAccent.opacity(0.032)
+        )
     }
 
     static func showsSpecularSheen(for mode: IslandPresentationMode) -> Bool {

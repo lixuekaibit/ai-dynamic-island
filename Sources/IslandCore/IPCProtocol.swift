@@ -192,4 +192,16 @@ public enum IslandPaths {
             .appendingPathComponent("pending-tasks.json", isDirectory: false)
             .path
     }
+
+    public static var scheduledRemindersConfigPath: String {
+        URL(fileURLWithPath: appSupportDirectory, isDirectory: true)
+            .appendingPathComponent("scheduled-reminders.json", isDirectory: false)
+            .path
+    }
+
+    public static var scheduledRemindersStatePath: String {
+        URL(fileURLWithPath: appSupportDirectory, isDirectory: true)
+            .appendingPathComponent("scheduled-reminders-state.json", isDirectory: false)
+            .path
+    }
 }
