@@ -29,16 +29,26 @@ struct ExpandedDockView: View {
         .padding(.top, 11)
         .padding(.bottom, 9)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear {
+            syncFocusedNotice(store.focusedNoticeID)
+        }
+        .onChange(of: store.focusedNoticeID) { _, newID in
+            syncFocusedNotice(newID)
+        }
         .onChange(of: activeTab) { _, newTab in
             if newTab != .unhandled {
                 selectedNoticeID = nil
                 selectedRetainedApprovalID = nil
+                store.clearFocusedNotice()
             }
         }
         .onChange(of: store.unhandledNotices) { _, notices in
             if let currentID = selectedNoticeID,
                !notices.contains(where: { $0.id == currentID }) {
                 selectedNoticeID = nil
+                if store.focusedNoticeID == currentID {
+                    store.clearFocusedNotice()
+                }
             }
         }
         .onChange(of: store.retainedApprovals) { _, retained in
@@ -47,6 +57,12 @@ struct ExpandedDockView: View {
                 selectedRetainedApprovalID = nil
             }
         }
+    }
+
+    private func syncFocusedNotice(_ focusedID: String?) {
+        guard let focusedID else { return }
+        selectedRetainedApprovalID = nil
+        selectedNoticeID = focusedID
     }
 
     private var headerBar: some View {
@@ -204,7 +220,8 @@ struct ExpandedDockView: View {
         let selectedRetained = selectedRetainedApprovalID.flatMap { id in
             retained.first(where: { $0.id == id })
         }
-        let selectedNotice = selectedNoticeID.flatMap { id in
+        let activeNoticeID = selectedNoticeID ?? store.focusedNoticeID
+        let selectedNotice = activeNoticeID.flatMap { id in
             notices.first(where: { $0.id == id })
         }
 
@@ -235,17 +252,20 @@ struct ExpandedDockView: View {
                     onBack: {
                         withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
                             selectedNoticeID = nil
+                            store.clearFocusedNotice()
                         }
                     },
                     onAction: {
                         callbacks.onExtensionAction(detailNotice)
                         store.dismissExtensionNotice(id: detailNotice.id)
                         selectedNoticeID = nil
+                        store.clearFocusedNotice()
                     },
                     onMarkHandled: {
                         callbacks.onDismissNotice(detailNotice.id)
                         store.dismissExtensionNotice(id: detailNotice.id)
                         selectedNoticeID = nil
+                        store.clearFocusedNotice()
                     }
                 )
                 .transition(.opacity.combined(with: .move(edge: .trailing)))
@@ -289,6 +309,7 @@ struct ExpandedDockView: View {
                                     onSelect: {
                                         withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
                                             selectedNoticeID = nil
+                                            store.clearFocusedNotice()
                                             selectedRetainedApprovalID = task.id
                                         }
                                     },
@@ -301,13 +322,14 @@ struct ExpandedDockView: View {
 
                         if !notices.isEmpty {
                             sectionHeader(
-                                title: "5 秒未处理提醒 · \(notices.count)",
+                                title: "未处理提醒 · \(notices.count)",
                                 accent: IslandPalette.skyAccent,
                                 trailingActionTitle: "清空提醒",
                                 onTrailingAction: {
                                     withAnimation(.easeOut(duration: 0.2)) {
                                         store.clearUnhandledNotices()
                                         selectedNoticeID = nil
+                                        store.clearFocusedNotice()
                                     }
                                 }
                             )
@@ -468,7 +490,7 @@ struct ExpandedDockView: View {
             if selectedRetainedApprovalID != nil {
                 return "离开期间保留的审批 · 可聚焦终端或预设同类放行"
             }
-            if selectedNoticeID != nil {
+            if (selectedNoticeID ?? store.focusedNoticeID) != nil {
                 return "未处理信息详情"
             }
             return "点击实时审批处理，或查看离开保留与提醒详情"

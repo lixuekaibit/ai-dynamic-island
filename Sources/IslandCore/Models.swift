@@ -1388,3 +1388,196 @@ public enum IslandPresentationMode: Equatable, Sendable {
     case confirmation(ConfirmationBanner)
     case extensionAlert(ExtensionNotice)
 }
+
+public struct ScheduledReminderJob: Identifiable, Hashable, Codable, Sendable {
+    public var id: String
+    public var name: String
+    public var enabled: Bool
+    public var hour: Int
+    public var minute: Int
+    public var executable: String
+    public var arguments: [String]
+    public var workingDirectory: String?
+    public var timeoutSeconds: Int
+    public var noticeTitle: String
+    public var badgeText: String
+    public var source: String
+    public var company: AICompany
+    public var autoExpand: Bool
+    public var persistUntilDismissed: Bool
+    public var runMissedToday: Bool
+    public var skipIfEmptyOutput: Bool
+    public var errorOutputPatterns: [String]
+    public var suppressOutputPatterns: [String]
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case enabled
+        case hour
+        case minute
+        case executable
+        case arguments
+        case workingDirectory
+        case timeoutSeconds
+        case noticeTitle
+        case badgeText
+        case source
+        case company
+        case autoExpand
+        case persistUntilDismissed
+        case runMissedToday
+        case skipIfEmptyOutput
+        case errorOutputPatterns
+        case suppressOutputPatterns
+    }
+
+    public init(
+        id: String,
+        name: String,
+        enabled: Bool = true,
+        hour: Int,
+        minute: Int,
+        executable: String,
+        arguments: [String] = [],
+        workingDirectory: String? = nil,
+        timeoutSeconds: Int = 60,
+        noticeTitle: String,
+        badgeText: String = "每日提醒",
+        source: String,
+        company: AICompany = .custom("定时"),
+        autoExpand: Bool = true,
+        persistUntilDismissed: Bool = false,
+        runMissedToday: Bool = true,
+        skipIfEmptyOutput: Bool = true,
+        errorOutputPatterns: [String] = [],
+        suppressOutputPatterns: [String] = []
+    ) {
+        self.id = id
+        self.name = name
+        self.enabled = enabled
+        self.hour = hour
+        self.minute = minute
+        self.executable = executable
+        self.arguments = arguments
+        self.workingDirectory = workingDirectory
+        self.timeoutSeconds = timeoutSeconds
+        self.noticeTitle = noticeTitle
+        self.badgeText = badgeText
+        self.source = source
+        self.company = company
+        self.autoExpand = autoExpand
+        self.persistUntilDismissed = persistUntilDismissed
+        self.runMissedToday = runMissedToday
+        self.skipIfEmptyOutput = skipIfEmptyOutput
+        self.errorOutputPatterns = errorOutputPatterns
+        self.suppressOutputPatterns = suppressOutputPatterns
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        self.hour = try container.decode(Int.self, forKey: .hour)
+        self.minute = try container.decode(Int.self, forKey: .minute)
+        self.executable = try container.decode(String.self, forKey: .executable)
+        self.arguments = try container.decodeIfPresent([String].self, forKey: .arguments) ?? []
+        self.workingDirectory = try container.decodeIfPresent(String.self, forKey: .workingDirectory)
+        self.timeoutSeconds = try container.decodeIfPresent(Int.self, forKey: .timeoutSeconds) ?? 60
+        self.noticeTitle = try container.decode(String.self, forKey: .noticeTitle)
+        self.badgeText = try container.decodeIfPresent(String.self, forKey: .badgeText) ?? "每日提醒"
+        self.source = try container.decode(String.self, forKey: .source)
+        self.company = try container.decodeIfPresent(AICompany.self, forKey: .company) ?? .custom("定时")
+        self.autoExpand = try container.decodeIfPresent(Bool.self, forKey: .autoExpand) ?? true
+        self.persistUntilDismissed = try container.decodeIfPresent(Bool.self, forKey: .persistUntilDismissed) ?? false
+        self.runMissedToday = try container.decodeIfPresent(Bool.self, forKey: .runMissedToday) ?? true
+        self.skipIfEmptyOutput = try container.decodeIfPresent(Bool.self, forKey: .skipIfEmptyOutput) ?? true
+        self.errorOutputPatterns = try container.decodeIfPresent([String].self, forKey: .errorOutputPatterns) ?? []
+        self.suppressOutputPatterns = try container.decodeIfPresent([String].self, forKey: .suppressOutputPatterns) ?? []
+    }
+
+    public static func defaultWzwDailyCourtNoticeJob(
+        homeDirectory: String = NSHomeDirectory()
+    ) -> ScheduledReminderJob {
+        ScheduledReminderJob(
+            id: "daily-search-wzw",
+            name: "法院公告每日查询 (王紫薇)",
+            enabled: true,
+            hour: 8,
+            minute: 0,
+            executable: "\(homeDirectory)/.venvs/tools/bin/python",
+            arguments: ["/Users/lixuekaibit/workspace/test/search-wzw.py", "王紫薇", "2026-12"],
+            workingDirectory: "/Users/lixuekaibit/workspace/test",
+            timeoutSeconds: 60,
+            noticeTitle: "法院公告新动态 · 王紫薇",
+            badgeText: "每日提醒",
+            source: "法院公告监控",
+            company: .custom("提醒"),
+            autoExpand: true,
+            persistUntilDismissed: false,
+            runMissedToday: true,
+            skipIfEmptyOutput: true,
+            errorOutputPatterns: [
+                "查询失败",
+                "Traceback \\(most recent call last\\)",
+                "非 JSON 响应"
+            ],
+            suppressOutputPatterns: [
+                "暂无\\s+\\d{4}-\\d{2}-\\d{2}\\s+之后的新增公告"
+            ]
+        )
+    }
+}
+
+public struct ScheduledReminderJobExecutionResult: Equatable, Sendable {
+    public var exitCode: Int32
+    public var stdout: String
+    public var stderr: String
+    public var timedOut: Bool
+    public var launchError: String?
+    public var executedAt: Date
+
+    public init(
+        exitCode: Int32 = 0,
+        stdout: String = "",
+        stderr: String = "",
+        timedOut: Bool = false,
+        launchError: String? = nil,
+        executedAt: Date = Date()
+    ) {
+        self.exitCode = exitCode
+        self.stdout = stdout
+        self.stderr = stderr
+        self.timedOut = timedOut
+        self.launchError = launchError
+        self.executedAt = executedAt
+    }
+}
+
+public enum ScheduledReminderEvaluation: Equatable, Sendable {
+    case notify(ExtensionNotice)
+    case suppressed(reason: String)
+}
+
+public struct ScheduledReminderJobRunRecord: Hashable, Codable, Sendable {
+    public var jobID: String
+    public var lastRunDay: String
+    public var lastRunAt: Date
+    public var lastStatus: String
+    public var lastSummary: String?
+
+    public init(
+        jobID: String,
+        lastRunDay: String,
+        lastRunAt: Date,
+        lastStatus: String,
+        lastSummary: String? = nil
+    ) {
+        self.jobID = jobID
+        self.lastRunDay = lastRunDay
+        self.lastRunAt = lastRunAt
+        self.lastStatus = lastStatus
+        self.lastSummary = lastSummary
+    }
+}

@@ -24,6 +24,8 @@ struct HookBridgeMain {
             runDemoApproval(arguments: rest)
         case "demo-notice":
             runDemoNotice(arguments: rest)
+        case "push-notice":
+            runPushNotice(arguments: rest)
         case "demo-complete":
             runDemoComplete(arguments: rest)
         case "demo-working":
@@ -47,6 +49,11 @@ struct HookBridgeMain {
           demo-approval  [--command "..."] [--tool run_command] [--workspace "..."]
                          [--agent "..."] [--id "..."] [--socket <path>] [--timeout <seconds>]
           demo-notice    [--title "..."] [--body "..."] [--auto-expand] [--socket <path>]
+          push-notice    --title "..." [--body "..." | --body - | --stdin] [--id "..."] [--source "..."]
+                         [--badge "..."] [--company <google|openai|anthropic|ollama|custom>]
+                         [--priority <normal|high|urgent>] [--style <info|completion|warning|error>]
+                         [--auto-expand | --no-auto-expand] [--persist]
+                         [--action-label "..."] [--action-payload "..."] [--socket <path>]
           demo-complete  [--workspace "..."] [--task "..."] [--error] [--socket <path>]
           demo-working   [--workspace "..."] [--duration <seconds>] [--socket <path>]
           demo-stall     [--tool read_file] [--command "..."] [--workspace "..."] [--duration <seconds>] [--socket <path>]
@@ -421,6 +428,36 @@ struct HookBridgeMain {
             writeStdout(Data("sent notice \(notice.id)\n".utf8))
         } catch {
             writeStderr("[aidi-hook-bridge] demo-notice failed: \(error.localizedDescription)\n")
+            exit(1)
+        }
+    }
+
+    private static func runPushNotice(arguments: [String]) {
+        let stdinBody: String?
+        if PushNoticeCLIParser.shouldReadStdin(
+            arguments: arguments,
+            stdinIsTTY: Darwin.isatty(STDIN_FILENO) != 0
+        ) {
+            let stdinData = (try? FileHandle.standardInput.readToEnd()) ?? Data()
+            stdinBody = stdinData.isEmpty ? nil : String(decoding: stdinData, as: UTF8.self)
+        } else {
+            stdinBody = nil
+        }
+
+        let request: PushNoticeRequest
+        do {
+            request = try PushNoticeCLIParser.parse(arguments: arguments, stdinBody: stdinBody)
+        } catch {
+            writeStderr("[aidi-hook-bridge] \(error.localizedDescription)\n")
+            exit(2)
+        }
+
+        let client = IslandSocketClient(socketPath: request.socketPath)
+        do {
+            try client.sendOneWay(.extensionNotice(request.notice), connectTimeout: 1.0)
+            writeStdout(Data("sent notice \(request.notice.id)\n".utf8))
+        } catch {
+            writeStderr("[aidi-hook-bridge] push-notice failed: \(error.localizedDescription)\n")
             exit(1)
         }
     }

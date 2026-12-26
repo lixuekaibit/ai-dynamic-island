@@ -195,7 +195,8 @@ public final class NotchPanelController {
             screen: displayContext.screenMetrics,
             hasWorkingAgent: store.hasWorkingAgent,
             hasPendingApprovals: store.hasAnyPendingOrRetainedApprovals,
-            expandedHeight: store.preferredExpandedHeight
+            expandedHeight: store.preferredExpandedHeight,
+            hasUnhandledReminders: store.hasUnhandledReminders
         )
     }
 
@@ -229,6 +230,9 @@ public final class NotchPanelController {
             _ = store.hasWorkingAgent
             _ = store.pendingApprovalCount
             _ = store.retainedApprovalCount
+            _ = store.unhandledNoticeCount
+            _ = store.hasUnhandledReminders
+            _ = store.focusedNoticeID
             _ = store.preferredExpandedHeight
             _ = store.visibleAgentTree
             _ = displayContext.screenMetrics

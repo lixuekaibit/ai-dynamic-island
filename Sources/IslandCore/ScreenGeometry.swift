@@ -56,6 +56,7 @@ public struct IslandLayoutFrame: Equatable, Sendable {
 
 public enum IslandGeometryCalculator {
     public static let floatingTopMargin: CGFloat = 4
+    public static let notchReminderChinHeight: CGFloat = 26
 
     public static func contentSize(
         for mode: IslandPresentationMode,
@@ -63,10 +64,22 @@ public enum IslandGeometryCalculator {
         hasPhysicalNotch: Bool,
         hasWorkingAgent: Bool = false,
         hasPendingApprovals: Bool = false,
-        expandedHeight: CGFloat? = nil
+        expandedHeight: CGFloat? = nil,
+        hasUnhandledReminders: Bool = false
     ) -> CGSize {
         switch mode {
         case .collapsed:
+            if hasUnhandledReminders && !hasPhysicalNotch {
+                if runningCompanyCount >= 1 {
+                    let extraCompanies = CGFloat(min(max(0, runningCompanyCount - 1), 3))
+                    let width = min(444, 388 + extraCompanies * 12)
+                    return CGSize(width: width, height: 34)
+                }
+                if hasPendingApprovals {
+                    return CGSize(width: 368, height: 34)
+                }
+                return CGSize(width: 276, height: 34)
+            }
             if runningCompanyCount >= 1 {
                 let extraCompanies = CGFloat(min(max(0, runningCompanyCount - 1), 3))
                 let width: CGFloat
@@ -103,7 +116,8 @@ public enum IslandGeometryCalculator {
         screen: ScreenMetrics,
         hasWorkingAgent: Bool = false,
         hasPendingApprovals: Bool = false,
-        expandedHeight: CGFloat? = nil
+        expandedHeight: CGFloat? = nil,
+        hasUnhandledReminders: Bool = false
     ) -> IslandLayoutFrame {
         var size = contentSize(
             for: mode,
@@ -111,7 +125,8 @@ public enum IslandGeometryCalculator {
             hasPhysicalNotch: screen.hasPhysicalNotch,
             hasWorkingAgent: hasWorkingAgent,
             hasPendingApprovals: hasPendingApprovals,
-            expandedHeight: expandedHeight
+            expandedHeight: expandedHeight,
+            hasUnhandledReminders: hasUnhandledReminders
         )
 
         let earRadius: CGFloat
@@ -119,6 +134,9 @@ public enum IslandGeometryCalculator {
         case .collapsed:
             if screen.hasPhysicalNotch {
                 size.height = max(size.height, screen.safeAreaTop)
+                if hasUnhandledReminders {
+                    size.height += notchReminderChinHeight
+                }
             } else {
                 let menuBarHeight = max(0, screen.frame.maxY - screen.visibleFrame.maxY)
                 if menuBarHeight > 0 {
@@ -140,17 +158,22 @@ public enum IslandGeometryCalculator {
             earRadius = 14
         }
 
-        if screen.hasPhysicalNotch,
-           case .collapsed = mode,
-           (runningCompanyCount >= 1 || hasPendingApprovals),
-           screen.auxiliaryTopLeftWidth > 0,
-           screen.auxiliaryTopRightWidth > 0 {
-            let notchWidth = max(
-                0,
-                screen.frame.width - screen.auxiliaryTopLeftWidth - screen.auxiliaryTopRightWidth
-            )
-            if notchWidth > 0 {
-                let padding: CGFloat = hasWorkingAgent ? 124 : (hasPendingApprovals ? 92 : 68)
+        if screen.hasPhysicalNotch, case .collapsed = mode {
+            let notchWidth: CGFloat
+            if screen.auxiliaryTopLeftWidth > 0 && screen.auxiliaryTopRightWidth > 0 {
+                notchWidth = max(
+                    0,
+                    screen.frame.width - screen.auxiliaryTopLeftWidth - screen.auxiliaryTopRightWidth
+                )
+            } else {
+                notchWidth = 0
+            }
+            let padding: CGFloat = hasWorkingAgent ? 124 : (hasPendingApprovals ? 92 : 68)
+            if hasUnhandledReminders {
+                size.width = max(size.width, max(notchWidth + padding, 260))
+                let widthCap = screen.frame.width > 0 ? min(460, screen.frame.width) : 460
+                size.width = min(size.width, widthCap)
+            } else if (runningCompanyCount >= 1 || hasPendingApprovals), notchWidth > 0 {
                 size.width = max(size.width, notchWidth + padding)
             }
         }

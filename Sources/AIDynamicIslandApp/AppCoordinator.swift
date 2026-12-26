@@ -17,6 +17,7 @@ public final class AppCoordinator: NSObject {
     private let presenceMonitor: UserPresenceMonitor
     private let persistence: PendingTasksPersistence
     private let processDetector: RunningAIDetector
+    private let scheduledReminderScheduler: ScheduledReminderScheduler
 
     private var statusItem: NSStatusItem?
     private var demoAgentsLoaded = false
@@ -48,6 +49,7 @@ public final class AppCoordinator: NSObject {
         self.focusActivator = WindowFocusActivator()
         self.hookConfigManager = AgyHookConfigManager()
         self.processDetector = RunningAIDetector()
+        self.scheduledReminderScheduler = ScheduledReminderScheduler()
         self.launchInDemoMode = launchInDemoMode
 
         let storeRef = self.store
@@ -205,6 +207,9 @@ public final class AppCoordinator: NSObject {
             guard outcome != .none else { return }
             self?.playSystemSound(named: "Ping", volume: 0.42)
         }
+        self.scheduledReminderScheduler.onNoticeGenerated = { [weak self] notice in
+            self?.store.pushExtensionNotice(notice)
+        }
     }
 
     public func start() {
@@ -239,6 +244,7 @@ public final class AppCoordinator: NSObject {
             self?.reconcileDetectedCLIAgents(cliAgents)
         }
         monitor.start()
+        scheduledReminderScheduler.start()
 
         setupMenuBarItem()
         panelController.show()
@@ -263,6 +269,7 @@ public final class AppCoordinator: NSObject {
         workingWatchdogTask = nil
         presenceMonitor.stop()
         monitor.stop()
+        scheduledReminderScheduler.stop()
         socketServer.stop()
         panelController.hide()
         store.cancelPendingTransitions()
@@ -480,6 +487,101 @@ public final class AppCoordinator: NSObject {
 
         menu.addItem(.separator())
 
+        let reminderMenu = NSMenu()
+        let scheduledJobs = scheduledReminderScheduler.jobs
+        for (index, job) in scheduledJobs.enumerated() {
+            let scheduleText = String(format: "%02d:%02d", job.hour, job.minute)
+            let enabledText = job.enabled ? "已启用" : "已停用"
+            let lastRunText: String
+            if scheduledReminderScheduler.runningJobIDs.contains(job.id) {
+                lastRunText = "执行中…"
+            } else if let record = scheduledReminderScheduler.runRecords[job.id] {
+                if record.lastRunDay.isEmpty {
+                    lastRunText = "仅预览 (\(record.lastStatus))"
+                } else {
+                    lastRunText = "\(record.lastRunDay) · \(record.lastStatus)"
+                }
+            } else {
+                lastRunText = "尚未执行"
+            }
+            let jobHeader = NSMenuItem(
+                title: "\(job.name) · \(scheduleText) · \(enabledText) · \(lastRunText)",
+                action: nil,
+                keyEquivalent: ""
+            )
+            jobHeader.isEnabled = false
+            reminderMenu.addItem(jobHeader)
+
+            let runNowItem = NSMenuItem(
+                title: "立即执行：\(job.name)",
+                action: #selector(handleRunScheduledJobNow(_:)),
+                keyEquivalent: ""
+            )
+            runNowItem.target = self
+            runNowItem.representedObject = job.id
+            runNowItem.isEnabled = !scheduledReminderScheduler.runningJobIDs.contains(job.id)
+            reminderMenu.addItem(runNowItem)
+
+            let previewItem = NSMenuItem(
+                title: "立即执行并预览结果：\(job.name)",
+                action: #selector(handlePreviewScheduledJobNow(_:)),
+                keyEquivalent: ""
+            )
+            previewItem.target = self
+            previewItem.representedObject = job.id
+            previewItem.isEnabled = !scheduledReminderScheduler.runningJobIDs.contains(job.id)
+            reminderMenu.addItem(previewItem)
+
+            let enableItem = NSMenuItem(
+                title: "启用定时：\(job.name)",
+                action: #selector(handleToggleScheduledJobEnabled(_:)),
+                keyEquivalent: ""
+            )
+            enableItem.target = self
+            enableItem.representedObject = job.id
+            enableItem.state = job.enabled ? .on : .off
+            reminderMenu.addItem(enableItem)
+
+            if index < scheduledJobs.count - 1 {
+                reminderMenu.addItem(.separator())
+            }
+        }
+        if !scheduledJobs.isEmpty {
+            reminderMenu.addItem(.separator())
+        }
+
+        let demoCourtHitItem = NSMenuItem(
+            title: "演示：模拟法院新公告提醒",
+            action: #selector(handleTriggerDemoCourtNotice),
+            keyEquivalent: ""
+        )
+        demoCourtHitItem.target = self
+        reminderMenu.addItem(demoCourtHitItem)
+
+        let demoCourtErrorItem = NSMenuItem(
+            title: "演示：模拟定时任务报错提醒",
+            action: #selector(handleTriggerDemoScheduledJobError),
+            keyEquivalent: ""
+        )
+        demoCourtErrorItem.target = self
+        reminderMenu.addItem(demoCourtErrorItem)
+
+        reminderMenu.addItem(.separator())
+
+        let openConfigItem = NSMenuItem(
+            title: "打开定时任务配置文件",
+            action: #selector(handleOpenScheduledRemindersConfig),
+            keyEquivalent: ""
+        )
+        openConfigItem.target = self
+        reminderMenu.addItem(openConfigItem)
+
+        let reminderSubmenuItem = NSMenuItem(title: "定时提醒", action: nil, keyEquivalent: "")
+        reminderSubmenuItem.submenu = reminderMenu
+        menu.addItem(reminderSubmenuItem)
+
+        menu.addItem(.separator())
+
         // Display mode submenu (notch + external screen support)
         let displayMenu = NSMenu()
         let modes: [(DisplaySelectionMode, String)] = [
@@ -672,6 +774,67 @@ public final class AppCoordinator: NSObject {
             clearDemoRunningAgents()
         } else {
             loadDemoRunningAgents()
+        }
+    }
+
+    @objc private func handleRunScheduledJobNow(_ sender: NSMenuItem) {
+        guard let jobID = sender.representedObject as? String else { return }
+        Task { @MainActor [weak self] in
+            _ = await self?.scheduledReminderScheduler.runJobNow(id: jobID, forceNotify: false)
+        }
+    }
+
+    @objc private func handlePreviewScheduledJobNow(_ sender: NSMenuItem) {
+        guard let jobID = sender.representedObject as? String else { return }
+        Task { @MainActor [weak self] in
+            _ = await self?.scheduledReminderScheduler.runJobNow(id: jobID, forceNotify: true)
+        }
+    }
+
+    @objc private func handleToggleScheduledJobEnabled(_ sender: NSMenuItem) {
+        guard let jobID = sender.representedObject as? String,
+              let job = scheduledReminderScheduler.jobs.first(where: { $0.id == jobID }) else {
+            return
+        }
+        scheduledReminderScheduler.setJobEnabled(id: jobID, enabled: !job.enabled)
+    }
+
+    @objc private func handleTriggerDemoCourtNotice() {
+        let notice = ExtensionNotice(
+            id: "demo-court-notice-\(UUID().uuidString.prefix(8))",
+            source: "法院公告监控",
+            title: "法院公告新动态 · 王紫薇",
+            body: "发现新公告：2027-01-06 | 北京市朝阳区人民法院 | 开庭公告",
+            badgeText: "每日提醒",
+            company: .custom("提醒"),
+            priority: .high,
+            style: .info,
+            autoExpand: true
+        )
+        store.pushExtensionNotice(notice)
+    }
+
+    @objc private func handleTriggerDemoScheduledJobError() {
+        let notice = ExtensionNotice(
+            id: "demo-court-error-\(UUID().uuidString.prefix(8))",
+            source: "法院公告监控",
+            title: "法院公告新动态 · 王紫薇 · 执行失败",
+            body: "查询失败: <urlopen error timed out>",
+            badgeText: "定时任务异常",
+            company: .custom("提醒"),
+            priority: .high,
+            style: .error,
+            autoExpand: true
+        )
+        store.pushExtensionNotice(notice)
+    }
+
+    @objc private func handleOpenScheduledRemindersConfig() {
+        let configURL = URL(fileURLWithPath: IslandPaths.scheduledRemindersConfigPath)
+        if FileManager.default.fileExists(atPath: configURL.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([configURL])
+        } else {
+            NSWorkspace.shared.open(configURL.deletingLastPathComponent())
         }
     }
 

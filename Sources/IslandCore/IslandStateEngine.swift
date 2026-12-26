@@ -79,6 +79,7 @@ public struct IslandState: Equatable, Sendable {
     public var currentConversationIDByPID: [Int32: String]
     public var conversationTitleByID: [String: String]
     public var discoveredSubagentsByParentID: [String: [AgentSubagentNode]]
+    public var focusedNoticeID: String?
 
     public init(
         allAgents: [String: AgentInstance] = [:],
@@ -96,7 +97,8 @@ public struct IslandState: Equatable, Sendable {
         recentlyFinishedToolIDs: [String: Date] = [:],
         currentConversationIDByPID: [Int32: String] = [:],
         conversationTitleByID: [String: String] = [:],
-        discoveredSubagentsByParentID: [String: [AgentSubagentNode]] = [:]
+        discoveredSubagentsByParentID: [String: [AgentSubagentNode]] = [:],
+        focusedNoticeID: String? = nil
     ) {
         self.allAgents = allAgents
         self.approvalQueue = approvalQueue
@@ -114,6 +116,7 @@ public struct IslandState: Equatable, Sendable {
         self.currentConversationIDByPID = currentConversationIDByPID
         self.conversationTitleByID = conversationTitleByID
         self.discoveredSubagentsByParentID = discoveredSubagentsByParentID
+        self.focusedNoticeID = focusedNoticeID
     }
 
     public var visibleAgentTree: [AgentTreeNode] {
@@ -1317,6 +1320,39 @@ public struct IslandState: Equatable, Sendable {
         extensionNotices.count
     }
 
+    public var hasUnhandledReminders: Bool {
+        !extensionNotices.isEmpty
+    }
+
+    public var centerReminderNotice: ExtensionNotice? {
+        guard let first = extensionNotices.first else {
+            return nil
+        }
+        var best = first
+        var bestRank = Self.noticePriorityRank(first.priority)
+        for notice in extensionNotices.dropFirst() {
+            let rank = Self.noticePriorityRank(notice.priority)
+            if rank > bestRank {
+                best = notice
+                bestRank = rank
+            } else if rank == bestRank && notice.createdAt > best.createdAt {
+                best = notice
+            }
+        }
+        return best
+    }
+
+    private static func noticePriorityRank(_ priority: NoticePriority) -> Int {
+        switch priority {
+        case .urgent:
+            return 2
+        case .high:
+            return 1
+        case .normal:
+            return 0
+        }
+    }
+
     public var totalUnhandledCount: Int {
         approvalQueue.count + retainedApprovals.count + extensionNotices.count
     }
@@ -1869,6 +1905,22 @@ public struct IslandState: Equatable, Sendable {
         selectedTab = .unhandled
         hasUnseenAwayTasks = false
         presentationMode = .expanded(.unhandled)
+    }
+
+    public mutating func openUnhandledNotice(id: String? = nil) {
+        switch presentationMode {
+        case .approval, .confirmation:
+            return
+        case .collapsed, .alertPeek, .expanded, .extensionAlert:
+            break
+        }
+        selectedTab = .unhandled
+        focusedNoticeID = id ?? (extensionNotices.count == 1 ? extensionNotices.first?.id : nil)
+        presentationMode = .expanded(.unhandled)
+    }
+
+    public mutating func clearFocusedNotice() {
+        focusedNoticeID = nil
     }
 
     @discardableResult
@@ -2460,6 +2512,9 @@ public struct IslandState: Equatable, Sendable {
 
     public mutating func dismissExtensionNotice(id: String) {
         extensionNotices.removeAll { $0.id == id }
+        if focusedNoticeID == id {
+            focusedNoticeID = nil
+        }
         if case .extensionAlert(let active) = presentationMode, active.id == id {
             if !isUserAway, let next = approvalQueue.first {
                 presentationMode = .approval(next)
@@ -2471,6 +2526,7 @@ public struct IslandState: Equatable, Sendable {
 
     public mutating func clearUnhandledNotices() {
         extensionNotices.removeAll()
+        focusedNoticeID = nil
         if case .extensionAlert = presentationMode {
             if !isUserAway, let next = approvalQueue.first {
                 presentationMode = .approval(next)
@@ -2483,6 +2539,7 @@ public struct IslandState: Equatable, Sendable {
     public mutating func toggleExpanded() {
         switch presentationMode {
         case .expanded:
+            focusedNoticeID = nil
             presentationMode = .collapsed
         case .alertPeek(let active):
             presentationMode = .approval(active)
@@ -2495,12 +2552,16 @@ public struct IslandState: Equatable, Sendable {
 
     public mutating func selectTab(_ tab: DockTab) {
         selectedTab = tab
+        if tab != .unhandled {
+            focusedNoticeID = nil
+        }
         if case .expanded = presentationMode {
             presentationMode = .expanded(tab)
         }
     }
 
     public mutating func collapse() {
+        focusedNoticeID = nil
         presentationMode = .collapsed
     }
 
@@ -2618,6 +2679,9 @@ public final class IslandStore {
     public var retainedApprovalCount: Int { state.retainedApprovalCount }
     public var unhandledNotices: [ExtensionNotice] { state.unhandledNotices }
     public var unhandledNoticeCount: Int { state.unhandledNoticeCount }
+    public var focusedNoticeID: String? { state.focusedNoticeID }
+    public var hasUnhandledReminders: Bool { state.hasUnhandledReminders }
+    public var centerReminderNotice: ExtensionNotice? { state.centerReminderNotice }
     public var totalUnhandledCount: Int { state.totalUnhandledCount }
     public var hasAnyPendingOrRetainedApprovals: Bool { state.hasAnyPendingOrRetainedApprovals }
     public var inFlightTools: [String: InFlightToolRecord] { state.inFlightTools }
@@ -2867,6 +2931,26 @@ public final class IslandStore {
         cancelExtensionAlertTask()
         isExtensionAlertHovered = false
         state.openApprovalQueueOverview()
+    }
+
+    public func openUnhandledNotice(id: String? = nil) {
+        switch state.presentationMode {
+        case .approval, .confirmation:
+            return
+        case .collapsed, .alertPeek, .expanded, .extensionAlert:
+            break
+        }
+        alertPeekTask?.cancel()
+        alertPeekTask = nil
+        cancelApprovalAutoParkTask()
+        isApprovalCardHovered = false
+        cancelExtensionAlertTask()
+        isExtensionAlertHovered = false
+        state.openUnhandledNotice(id: id)
+    }
+
+    public func clearFocusedNotice() {
+        state.clearFocusedNotice()
     }
 
     @discardableResult
