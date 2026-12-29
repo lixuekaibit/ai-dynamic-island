@@ -205,6 +205,7 @@ public struct AgyPermissionSettings: Equatable, Sendable {
         var segments: [String] = []
         var current = ""
         var inSingleQuote = false
+        var inAnsiCSingleQuote = false
         var inDoubleQuote = false
         var prevUnquotedWasRedirect = false
         var index = 0
@@ -227,6 +228,22 @@ public struct AgyPermissionSettings: Equatable, Sendable {
                 }
                 prevUnquotedWasRedirect = false
                 index += 1
+                continue
+            }
+
+            if inAnsiCSingleQuote {
+                if ch == "\\", index + 1 < chars.count {
+                    current.append(ch)
+                    current.append(chars[index + 1])
+                    index += 2
+                } else {
+                    current.append(ch)
+                    if ch == "'" {
+                        inAnsiCSingleQuote = false
+                    }
+                    index += 1
+                }
+                prevUnquotedWasRedirect = false
                 continue
             }
 
@@ -255,6 +272,15 @@ public struct AgyPermissionSettings: Equatable, Sendable {
                 continue
             }
 
+            if ch == "$", index + 1 < chars.count, chars[index + 1] == "'" {
+                inAnsiCSingleQuote = true
+                current.append(ch)
+                current.append(chars[index + 1])
+                prevUnquotedWasRedirect = false
+                index += 2
+                continue
+            }
+
             if ch == "'" {
                 inSingleQuote = true
                 current.append(ch)
@@ -271,7 +297,7 @@ public struct AgyPermissionSettings: Equatable, Sendable {
                 continue
             }
 
-            if ch == ";" || ch == "\n" || ch == "\r" {
+            if ch == ";" || ch == "\n" || ch == "\r" || ch == "\r\n" {
                 flush()
                 index += 1
                 continue
@@ -369,8 +395,10 @@ public struct AgyPermissionSettings: Equatable, Sendable {
             if ch == "`" {
                 return true
             }
-            if ch == "$", index + 1 < chars.count, isShellExpansionStart(chars[index + 1]) {
-                return true
+            if ch == "$", index + 1 < chars.count {
+                if chars[index + 1] == "'" || isShellExpansionStart(chars[index + 1]) {
+                    return true
+                }
             }
             if (ch == "<" || ch == ">"), index + 1 < chars.count, chars[index + 1] == "(" {
                 return true
@@ -578,7 +606,7 @@ public struct AgyPermissionSettings: Equatable, Sendable {
             }
 
             if commandTargets.contains(where: {
-                Self.matchesCommandTarget($0, command: context.normalizedCommand, allowPrefixMatch: false)
+                Self.matchesExactFullCommandTarget($0, command: context.normalizedCommand)
             }) {
                 return true
             }
@@ -722,7 +750,100 @@ public struct AgyPermissionSettings: Equatable, Sendable {
     }
 
     private static func normalizeCommandText(_ raw: String) -> String {
-        raw.split(whereSeparator: { $0.isWhitespace })
+        let chars = Array(raw)
+        var stripped = ""
+        stripped.reserveCapacity(chars.count)
+        var inSingleQuote = false
+        var inAnsiCSingleQuote = false
+        var inDoubleQuote = false
+        var index = 0
+
+        while index < chars.count {
+            let ch = chars[index]
+            if inSingleQuote {
+                stripped.append(ch)
+                if ch == "'" {
+                    inSingleQuote = false
+                }
+                index += 1
+                continue
+            }
+
+            if inAnsiCSingleQuote {
+                if ch == "\\", index + 1 < chars.count {
+                    stripped.append(ch)
+                    stripped.append(chars[index + 1])
+                    index += 2
+                } else {
+                    stripped.append(ch)
+                    if ch == "'" {
+                        inAnsiCSingleQuote = false
+                    }
+                    index += 1
+                }
+                continue
+            }
+
+            if inDoubleQuote {
+                if ch == "\\", index + 1 < chars.count {
+                    let next = chars[index + 1]
+                    if next == "\n" || next == "\r\n" {
+                        index += 2
+                        continue
+                    }
+                    stripped.append(ch)
+                    stripped.append(next)
+                    index += 2
+                } else {
+                    stripped.append(ch)
+                    if ch == "\"" {
+                        inDoubleQuote = false
+                    }
+                    index += 1
+                }
+                continue
+            }
+
+            // Unquoted state
+            if ch == "\\", index + 1 < chars.count {
+                let next = chars[index + 1]
+                if next == "\n" || next == "\r\n" {
+                    index += 2
+                    continue
+                }
+                stripped.append(ch)
+                stripped.append(next)
+                index += 2
+                continue
+            }
+
+            if ch == "$", index + 1 < chars.count, chars[index + 1] == "'" {
+                inAnsiCSingleQuote = true
+                stripped.append(ch)
+                stripped.append(chars[index + 1])
+                index += 2
+                continue
+            }
+
+            if ch == "'" {
+                inSingleQuote = true
+                stripped.append(ch)
+                index += 1
+                continue
+            }
+
+            if ch == "\"" {
+                inDoubleQuote = true
+                stripped.append(ch)
+                index += 1
+                continue
+            }
+
+            stripped.append(ch)
+            index += 1
+        }
+
+        return stripped.split(whereSeparator: { $0.isWhitespace })
             .map { $0.lowercased() }
             .joined(separator: " ")
     }
@@ -763,6 +884,26 @@ public struct AgyPermissionSettings: Equatable, Sendable {
         }
         let prefix = normalizedPattern == "/" ? "/" : normalizedPattern + "/"
         return path.hasPrefix(prefix)
+    }
+
+    private static func matchesExactFullCommandTarget(_ rawPattern: String, command: String) -> Bool {
+        let pattern = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        if pattern == "*" {
+            return true
+        }
+        guard !command.isEmpty else {
+            return false
+        }
+        if pattern.lowercased().hasPrefix("regex:") {
+            return false
+        }
+        let normalizedPattern = normalizeCommandText(pattern)
+        guard !normalizedPattern.isEmpty,
+              !normalizedPattern.hasSuffix(":*"),
+              !normalizedPattern.contains("*") else {
+            return false
+        }
+        return command == normalizedPattern
     }
 
     private static func matchesCommandTarget(

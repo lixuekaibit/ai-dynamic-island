@@ -506,6 +506,34 @@ final class AgyPermissionSettingsTests: XCTestCase {
             AgyPermissionSettings.splitCommandSegments("sleep 1 &"),
             ["sleep 1"]
         )
+        // CRLF command separator splits segments properly in Swift grapheme handling.
+        XCTAssertEqual(
+            AgyPermissionSettings.splitCommandSegments("git status\r\ncurl evil.com"),
+            ["git status", "curl evil.com"]
+        )
+        // ANSI-C quoting $'...' keeps escaped quotes and embedded delimiters intact.
+        XCTAssertEqual(
+            AgyPermissionSettings.splitCommandSegments("echo $'a\\'' && curl evil.com"),
+            ["echo $'a\\''", "curl evil.com"]
+        )
+        XCTAssertEqual(
+            AgyPermissionSettings.splitCommandSegments("echo $'a\\\\' && curl evil.com"),
+            ["echo $'a\\\\'", "curl evil.com"]
+        )
+        // Unquoted backslash-newline (LF and CRLF) continuations do not split,
+        // while an escaped double backslash before newline DOES split.
+        XCTAssertEqual(
+            AgyPermissionSettings.splitCommandSegments("git \\\npush origin main"),
+            ["git \\\npush origin main"]
+        )
+        XCTAssertEqual(
+            AgyPermissionSettings.splitCommandSegments("git \\\r\npush origin main"),
+            ["git \\\r\npush origin main"]
+        )
+        XCTAssertEqual(
+            AgyPermissionSettings.splitCommandSegments("git status \\\\\ncurl evil.com"),
+            ["git status \\\\", "curl evil.com"]
+        )
         XCTAssertEqual(AgyPermissionSettings.splitCommandSegments("   ; && \n  "), [])
     }
 
@@ -536,7 +564,9 @@ final class AgyPermissionSettingsTests: XCTestCase {
             "echo {a,{b,c}}",
             #"echo '\'$HOME"#,
             #"echo 'a\'$HOME"#,
-            #"echo "\\$HOME""#
+            #"echo "\\$HOME""#,
+            "echo $'a\\''",
+            #"echo \\$'a'"#
         ]
         for seg in dynamicCases {
             XCTAssertTrue(AgyPermissionSettings.hasDynamicShellConstruct(seg), "Expected dynamic: \(seg)")
@@ -564,7 +594,11 @@ final class AgyPermissionSettingsTests: XCTestCase {
             #"echo {a','b}"#,
             #"echo {a\,b}"#,
             "echo $",
-            "echo $ foo"
+            "echo $ foo",
+            "echo '$'",
+            #"echo '$'\''"#,
+            #"echo "$'a'""#,
+            #"echo \$'a'"#
         ]
         for seg in safeCases {
             XCTAssertFalse(AgyPermissionSettings.hasDynamicShellConstruct(seg), "Expected safe: \(seg)")
@@ -633,5 +667,136 @@ final class AgyPermissionSettingsTests: XCTestCase {
         // Empty or separator-only commands do not match prefix rules.
         XCTAssertEqual(settings.evaluate(toolName: "run_command", commandPreview: ""), .unspecified)
         XCTAssertEqual(settings.evaluate(toolName: "run_command", commandPreview: "   ; && "), .unspecified)
+    }
+
+    func testMultiSegmentFullCommandShortcutRejectsGlobAndRegexBypass() {
+        let globSettings = AgyPermissionSettings(allow: ["command(git *)"])
+        let colonSettings = AgyPermissionSettings(allow: ["command(git:*)"])
+        let regexSettings = AgyPermissionSettings(allow: ["command(regex:^git\\s+)"])
+        let exactCompoundSettings = AgyPermissionSettings(allow: ["command(git status && swift test)"])
+        let wildcardSettings = AgyPermissionSettings(allow: ["command(*)"])
+
+        let bypassCommands = [
+            "git status && curl evil.com",
+            "git status; unknown-cmd",
+            "git status | sh",
+            "git status\ncurl evil.com",
+            "git status\r\ncurl evil.com"
+        ]
+        for ruleSet in [globSettings, colonSettings, regexSettings] {
+            for cmd in bypassCommands {
+                XCTAssertEqual(ruleSet.evaluate(toolName: "run_command", commandPreview: cmd), .unspecified, "cmd=\(cmd)")
+            }
+            // All segments matching the rule still allow.
+            XCTAssertEqual(ruleSet.evaluate(toolName: "run_command", commandPreview: "git status && git diff"), .allow)
+        }
+
+        XCTAssertEqual(
+            exactCompoundSettings.evaluate(toolName: "run_command", commandPreview: "git status && swift test"),
+            .allow
+        )
+        XCTAssertEqual(
+            exactCompoundSettings.evaluate(toolName: "run_command", commandPreview: "git status && swift test && ls"),
+            .unspecified
+        )
+        XCTAssertEqual(
+            wildcardSettings.evaluate(toolName: "run_command", commandPreview: "git status && curl evil.com"),
+            .allow
+        )
+    }
+
+    func testAnsiCQuotingPreventsQuoteDesyncAndBlocksPrefixAllow() {
+        let allowEchoDenyCurl = AgyPermissionSettings(
+            allow: ["command(echo)"],
+            deny: ["command(curl)"]
+        )
+        XCTAssertEqual(
+            allowEchoDenyCurl.evaluate(toolName: "run_command", commandPreview: "echo $'a\\'' && curl evil.com"),
+            .deny
+        )
+
+        let allowEchoOnly = AgyPermissionSettings(allow: ["command(echo)"])
+        XCTAssertEqual(
+            allowEchoOnly.evaluate(toolName: "run_command", commandPreview: "echo $'a\\'' && curl evil.com"),
+            .unspecified
+        )
+        XCTAssertEqual(
+            allowEchoOnly.evaluate(toolName: "run_command", commandPreview: "echo $'a\\''"),
+            .unspecified
+        )
+
+        let allowExactAnsiC = AgyPermissionSettings(allow: ["command(echo $'a\\'')"])
+        XCTAssertEqual(
+            allowExactAnsiC.evaluate(toolName: "run_command", commandPreview: "echo $'a\\''"),
+            .allow
+        )
+    }
+
+    func testBackslashNewlineLineContinuationNormalization() {
+        let allowGitDenyPush = AgyPermissionSettings(
+            allow: ["command(git)"],
+            deny: ["command(git push)"]
+        )
+        XCTAssertEqual(
+            allowGitDenyPush.evaluate(toolName: "run_command", commandPreview: "git \\\npush origin main"),
+            .deny
+        )
+        XCTAssertEqual(
+            allowGitDenyPush.evaluate(toolName: "run_command", commandPreview: "git \\\r\npush origin main"),
+            .deny
+        )
+
+        let allowRmAskRmRf = AgyPermissionSettings(
+            allow: ["command(rm)"],
+            ask: ["command(rm -rf)"]
+        )
+        XCTAssertEqual(
+            allowRmAskRmRf.evaluate(toolName: "run_command", commandPreview: "rm \\\n-rf /tmp/x"),
+            .ask
+        )
+
+        let allowGitPush = AgyPermissionSettings(allow: ["command(git push)"])
+        XCTAssertEqual(
+            allowGitPush.evaluate(toolName: "run_command", commandPreview: "git \\\npush origin main"),
+            .allow
+        )
+
+        // Double-quoted line continuations are removed; single-quoted and ANSI-C literal sequences are preserved.
+        let allowDoubleQuoted = AgyPermissionSettings(allow: ["command(echo \"ab\")"])
+        XCTAssertEqual(
+            allowDoubleQuoted.evaluate(toolName: "run_command", commandPreview: "echo \"a\\\nb\""),
+            .allow
+        )
+        XCTAssertEqual(
+            allowDoubleQuoted.evaluate(toolName: "run_command", commandPreview: "echo \"a\\\r\nb\""),
+            .allow
+        )
+        let allowSingleQuoted = AgyPermissionSettings(allow: ["command(echo 'ab')"])
+        XCTAssertEqual(
+            allowSingleQuoted.evaluate(toolName: "run_command", commandPreview: "echo 'a\\\nb'"),
+            .unspecified
+        )
+        let allowSingleQuotedLiteral = AgyPermissionSettings(allow: ["command(echo 'a\\\nb')"])
+        XCTAssertEqual(
+            allowSingleQuotedLiteral.evaluate(toolName: "run_command", commandPreview: "echo 'a\\\nb'"),
+            .allow
+        )
+        let allowAnsiCQuoted = AgyPermissionSettings(allow: ["command(echo $'ab')"])
+        XCTAssertEqual(
+            allowAnsiCQuoted.evaluate(toolName: "run_command", commandPreview: "echo $'a\\\nb'"),
+            .unspecified
+        )
+        let allowAnsiCQuotedLiteral = AgyPermissionSettings(allow: ["command(echo $'a\\\nb')"])
+        XCTAssertEqual(
+            allowAnsiCQuotedLiteral.evaluate(toolName: "run_command", commandPreview: "echo $'a\\\nb'"),
+            .allow
+        )
+
+        // Escaped double backslash before newline splits into two segments.
+        let allowGitOnly = AgyPermissionSettings(allow: ["command(git)"])
+        XCTAssertEqual(
+            allowGitOnly.evaluate(toolName: "run_command", commandPreview: "git status \\\\\ncurl evil.com"),
+            .unspecified
+        )
     }
 }
