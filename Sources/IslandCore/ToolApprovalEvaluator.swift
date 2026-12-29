@@ -87,29 +87,37 @@ public enum ToolApprovalEvaluator {
             return .requireApproval(riskLevel: risk, reason: "命中终端权限询问规则")
         }
 
-        // 3. Provably safe internal/meta tools always pass through (ask_question relies on Layer 3 stall alert).
-        if ApprovalRiskClassifier.isInternalSafeTool(normalizedTool) {
+        // 3. Interactive user prompt tools (e.g. ask_question) never get pre-intercepted with Allow/Deny cards.
+        if ApprovalRiskClassifier.isInteractiveUserPromptTool(normalizedTool) {
             return .passThrough
         }
 
-        // 4. Workspace-bounded read-only file/search tools pass through; out-of-workspace reads require approval.
+        // 4. Provably safe non-interactive internal/meta tools always pass through.
+        if ApprovalRiskClassifier.isNonInteractiveSafeTool(normalizedTool) {
+            return .passThrough
+        }
+
+        // 5. Native bypass-permissions mode (e.g. turbo) passes through unless Island strict mode is active.
+        if nativeSettings.permissionMode == .bypassPermissions && mode != .strict {
+            return .passThrough
+        }
+
+        // 6. Explicit native allowlist unconditionally passes through (Deny > Ask > Allow and compound/dynamic safety
+        //    are already enforced by AgyPermissionSettings.evaluate).
+        if nativeVerdict == .allow {
+            return .passThrough
+        }
+
+        // 7. Workspace-bounded read-only file/search tools pass through; out-of-workspace reads require approval.
         if ApprovalRiskClassifier.isFileReadTool(normalizedTool) {
             let trimmedPath = context.targetPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if trimmedPath.isEmpty || ApprovalRiskClassifier.isPathInsideRoots(trimmedPath, roots: allowedRoots) {
                 return .passThrough
             }
-            if nativeVerdict == .allow {
-                return .passThrough
-            }
             return .requireApproval(riskLevel: .fileAccess, reason: "访问工作区外文件")
         }
 
-        // 5. Explicit native allow bypasses prompt unless BypassSandbox or destructive risk is present.
-        if nativeVerdict == .allow && !context.bypassSandbox && risk != .destructive {
-            return .passThrough
-        }
-
-        // 6. Destructive or file edit/write tools.
+        // 8. Destructive or file edit/write tools.
         if ApprovalRiskClassifier.isDestructiveTool(normalizedTool) {
             return .requireApproval(riskLevel: .destructive, reason: "删除或破坏性文件操作")
         }
@@ -118,15 +126,15 @@ public enum ToolApprovalEvaluator {
             let trimmedPath = context.targetPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let isInsideWorkspace = trimmedPath.isEmpty
                 || ApprovalRiskClassifier.isPathInsideRoots(trimmedPath, roots: allowedRoots)
-            if mode == .smartManaged
-                && (nativeSettings.permissionMode == .acceptEdits || nativeSettings.permissionMode == .auto)
-                && isInsideWorkspace {
+            if isInsideWorkspace
+                && mode != .strict
+                && (nativeSettings.permissionMode == .acceptEdits || nativeSettings.permissionMode == .auto) {
                 return .passThrough
             }
             return .requireApproval(riskLevel: .fileWrite, reason: "文件编辑权限审批")
         }
 
-        // 7. Command tools.
+        // 9. Command tools.
         if ApprovalRiskClassifier.isCommandTool(normalizedTool) {
             if context.bypassSandbox {
                 let effectiveRisk: ApprovalRiskLevel = (risk == .destructive || risk == .externalPush)
@@ -140,13 +148,16 @@ public enum ToolApprovalEvaluator {
             if risk == .externalPush {
                 return .requireApproval(riskLevel: .externalPush, reason: "外部推送或网络发布命令")
             }
+            if nativeSettings.terminalSandboxEnabled == false {
+                return .requireApproval(riskLevel: .shellCommand, reason: "终端沙箱已关闭，需确认执行命令")
+            }
             if mode == .strict {
                 return .requireApproval(riskLevel: .shellCommand, reason: "终端命令执行审批")
             }
             return .passThrough
         }
 
-        // 8. MCP, URL, and browser tools.
+        // 10. MCP, URL, and browser tools.
         if ApprovalRiskClassifier.isMCPTool(normalizedTool) {
             return .requireApproval(riskLevel: .externalTool, reason: "调用外部 MCP 工具")
         }
@@ -154,7 +165,7 @@ public enum ToolApprovalEvaluator {
             return .requireApproval(riskLevel: .externalTool, reason: "外部网络或浏览器操作")
         }
 
-        // 9. Inverted safe-list default: any unknown future tool triggers approval automatically.
+        // 11. Inverted safe-list default: any unknown future tool triggers approval automatically.
         let effectiveRisk: ApprovalRiskLevel = (risk == .normal) ? .externalTool : risk
         return .requireApproval(riskLevel: effectiveRisk, reason: "未知工具权限审批")
     }
@@ -204,16 +215,20 @@ public enum ToolApprovalEvaluator {
             return false
         }
 
+        if nativeSettings.permissionMode == .bypassPermissions {
+            return false
+        }
+
+        if nativeVerdict == .allow {
+            return false
+        }
+
         if ApprovalRiskClassifier.isFileReadTool(normalizedTool) {
             let trimmedPath = context.targetPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if trimmedPath.isEmpty || ApprovalRiskClassifier.isPathInsideRoots(trimmedPath, roots: allowedRoots) {
                 return false
             }
-            return nativeVerdict != .allow
-        }
-
-        if nativeVerdict == .allow && !context.bypassSandbox && risk != .destructive {
-            return false
+            return true
         }
 
         if ApprovalRiskClassifier.isDestructiveTool(normalizedTool) {
@@ -224,19 +239,30 @@ public enum ToolApprovalEvaluator {
             let trimmedPath = context.targetPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let isInsideWorkspace = trimmedPath.isEmpty
                 || ApprovalRiskClassifier.isPathInsideRoots(trimmedPath, roots: allowedRoots)
-            if mode != .strict
-                && (nativeSettings.permissionMode == .acceptEdits || nativeSettings.permissionMode == .auto)
-                && isInsideWorkspace {
+            if isInsideWorkspace
+                && mode != .strict
+                && (nativeSettings.permissionMode == .acceptEdits || nativeSettings.permissionMode == .auto) {
                 return false
             }
             return true
         }
 
         if ApprovalRiskClassifier.isCommandTool(normalizedTool) {
-            if context.bypassSandbox || risk == .destructive || risk == .externalPush || mode == .strict {
+            if context.bypassSandbox
+                || risk == .destructive
+                || risk == .externalPush
+                || nativeSettings.terminalSandboxEnabled == false
+                || mode == .strict {
                 return true
             }
             return false
+        }
+
+        if ApprovalRiskClassifier.isMCPTool(normalizedTool) {
+            return true
+        }
+        if ApprovalRiskClassifier.isURLOrBrowserTool(normalizedTool) {
+            return true
         }
 
         return true

@@ -5,18 +5,23 @@ public enum AgyPermissionMode: String, Hashable, Codable, Sendable {
     case acceptEdits = "accept-edits"
     case auto = "auto"
     case plan = "plan"
+    case bypassPermissions = "bypass-permissions"
     case unknown
 
     static func parse(_ raw: String) -> AgyPermissionMode {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "default":
+        case "default", "request-review", "request_review", "requestreview":
             return .defaultMode
-        case "accept-edits", "acceptedits", "accept_edits":
+        case "accept-edits", "acceptedits", "accept_edits", "auto-edit", "auto_edit", "autoedit":
             return .acceptEdits
         case "auto":
             return .auto
         case "plan":
             return .plan
+        case "bypass-permissions", "bypasspermissions", "bypass_permissions",
+             "turbo", "yolo", "dontask", "dont-ask", "dont_ask",
+             "always-proceed", "always_proceed":
+            return .bypassPermissions
         default:
             return .unknown
         }
@@ -36,21 +41,54 @@ public struct AgyPermissionSettings: Equatable, Sendable {
             .appendingPathComponent(".gemini/antigravity-cli/settings.json", isDirectory: false)
     }
 
+    public static var defaultSharedConfigURL: URL {
+        URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+            .appendingPathComponent(".gemini/config/config.json", isDirectory: false)
+    }
+
+    public static var defaultProjectsDirectoryURL: URL {
+        URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+            .appendingPathComponent(".gemini/config/projects", isDirectory: true)
+    }
+
+    private static let workspaceSettingsRelativePaths: [String] = [
+        ".gemini/settings.json",
+        ".gemini/settings.local.json",
+        ".agents/settings.json",
+        ".agents/settings.local.json",
+        ".agent/settings.json",
+        ".agent/settings.local.json"
+    ]
+
+    private static let projectRootKeys: [String] = [
+        "workspacePath",
+        "workspacePaths",
+        "projectPath",
+        "projectRoot",
+        "rootPath",
+        "path",
+        "cwd",
+        "directory"
+    ]
+
     public var allow: [String]
     public var ask: [String]
     public var deny: [String]
     public var permissionMode: AgyPermissionMode
+    public var terminalSandboxEnabled: Bool?
 
     public init(
         allow: [String] = [],
         ask: [String] = [],
         deny: [String] = [],
-        permissionMode: AgyPermissionMode = .defaultMode
+        permissionMode: AgyPermissionMode = .defaultMode,
+        terminalSandboxEnabled: Bool? = nil
     ) {
         self.allow = allow
         self.ask = ask
         self.deny = deny
         self.permissionMode = permissionMode
+        self.terminalSandboxEnabled = terminalSandboxEnabled
     }
 
     public static func parse(data: Data) -> AgyPermissionSettings {
@@ -59,6 +97,8 @@ public struct AgyPermissionSettings: Equatable, Sendable {
 
     public static func loadMerged(
         globalURL: URL? = defaultGlobalSettingsURL,
+        sharedConfigURL: URL? = defaultSharedConfigURL,
+        projectsDirectoryURL: URL? = defaultProjectsDirectoryURL,
         workspacePaths: [String] = [],
         cwd: String? = nil
     ) -> AgyPermissionSettings {
@@ -66,28 +106,48 @@ public struct AgyPermissionSettings: Equatable, Sendable {
         var ask: [String] = []
         var deny: [String] = []
         var resolvedMode: AgyPermissionMode = .defaultMode
+        var resolvedSandbox: Bool?
 
-        var candidateURLs: [URL] = []
-        if let globalURL {
-            candidateURLs.append(globalURL)
-        }
-
-        var seenRoots = Set<String>()
         var rawRoots = workspacePaths
         if let cwd, !cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             rawRoots.append(cwd)
         }
 
+        var uniqueRoots: [String] = []
+        var seenRoots = Set<String>()
         for rawRoot in rawRoots {
             let trimmed = rawRoot.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
-            let standardized = URL(fileURLWithPath: (trimmed as NSString).expandingTildeInPath)
-                .standardizedFileURL
-                .path
-            guard seenRoots.insert(standardized).inserted else { continue }
-            let rootURL = URL(fileURLWithPath: standardized, isDirectory: true)
-            candidateURLs.append(rootURL.appendingPathComponent(".gemini/settings.json", isDirectory: false))
-            candidateURLs.append(rootURL.appendingPathComponent(".agents/settings.json", isDirectory: false))
+            let normalized = normalizePath(trimmed, relativeTo: nil)
+            if seenRoots.insert(normalized).inserted {
+                uniqueRoots.append(normalized)
+            }
+        }
+
+        var candidateURLs: [URL] = []
+        if let sharedConfigURL {
+            candidateURLs.append(sharedConfigURL)
+        }
+        if let globalURL {
+            candidateURLs.append(globalURL)
+            if globalURL.lastPathComponent == "settings.json" {
+                let localSibling = globalURL
+                    .deletingLastPathComponent()
+                    .appendingPathComponent("settings.local.json", isDirectory: false)
+                candidateURLs.append(localSibling)
+            }
+        }
+
+        func apply(_ parsed: (settings: AgyPermissionSettings, hasExplicitMode: Bool)) {
+            appendUnique(parsed.settings.allow, into: &allow)
+            appendUnique(parsed.settings.ask, into: &ask)
+            appendUnique(parsed.settings.deny, into: &deny)
+            if parsed.hasExplicitMode {
+                resolvedMode = parsed.settings.permissionMode
+            }
+            if let sandbox = parsed.settings.terminalSandboxEnabled {
+                resolvedSandbox = sandbox
+            }
         }
 
         for url in candidateURLs {
@@ -95,12 +155,39 @@ public struct AgyPermissionSettings: Equatable, Sendable {
                   let data = try? Data(contentsOf: url) else {
                 continue
             }
-            let parsed = parseInternal(data: data)
-            appendUnique(parsed.settings.allow, into: &allow)
-            appendUnique(parsed.settings.ask, into: &ask)
-            appendUnique(parsed.settings.deny, into: &deny)
-            if parsed.hasExplicitMode {
-                resolvedMode = parsed.settings.permissionMode
+            apply(parseInternal(data: data))
+        }
+
+        if let projectsDirectoryURL, !uniqueRoots.isEmpty,
+           let entries = try? FileManager.default.contentsOfDirectory(
+               at: projectsDirectoryURL,
+               includingPropertiesForKeys: nil,
+               options: [.skipsHiddenFiles]
+           ) {
+            let jsonFiles = entries
+                .filter { $0.pathExtension.lowercased() == "json" }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+
+            for fileURL in jsonFiles {
+                guard let data = try? Data(contentsOf: fileURL),
+                      let object = try? JSONSerialization.jsonObject(with: data),
+                      let dict = object as? [String: Any],
+                      projectJSONMatchesRoots(dict, roots: uniqueRoots) else {
+                    continue
+                }
+                apply(parseInternal(dict: dict))
+            }
+        }
+
+        for root in uniqueRoots {
+            let rootURL = URL(fileURLWithPath: root, isDirectory: true)
+            for relativePath in workspaceSettingsRelativePaths {
+                let url = rootURL.appendingPathComponent(relativePath, isDirectory: false)
+                guard FileManager.default.fileExists(atPath: url.path),
+                      let data = try? Data(contentsOf: url) else {
+                    continue
+                }
+                apply(parseInternal(data: data))
             }
         }
 
@@ -108,8 +195,263 @@ public struct AgyPermissionSettings: Equatable, Sendable {
             allow: allow,
             ask: ask,
             deny: deny,
-            permissionMode: resolvedMode
+            permissionMode: resolvedMode,
+            terminalSandboxEnabled: resolvedSandbox
         )
+    }
+
+    public static func splitCommandSegments(_ rawCommand: String) -> [String] {
+        let chars = Array(rawCommand)
+        var segments: [String] = []
+        var current = ""
+        var inSingleQuote = false
+        var inAnsiCSingleQuote = false
+        var inDoubleQuote = false
+        var prevUnquotedRedirectChar: Character?
+        var index = 0
+
+        func flush() {
+            let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                segments.append(trimmed)
+            }
+            current.removeAll(keepingCapacity: true)
+            prevUnquotedRedirectChar = nil
+        }
+
+        while index < chars.count {
+            let ch = chars[index]
+            if inSingleQuote {
+                current.append(ch)
+                if ch == "'" {
+                    inSingleQuote = false
+                }
+                prevUnquotedRedirectChar = nil
+                index += 1
+                continue
+            }
+
+            if inAnsiCSingleQuote {
+                if ch == "\\", index + 1 < chars.count {
+                    current.append(ch)
+                    current.append(chars[index + 1])
+                    index += 2
+                } else {
+                    current.append(ch)
+                    if ch == "'" {
+                        inAnsiCSingleQuote = false
+                    }
+                    index += 1
+                }
+                prevUnquotedRedirectChar = nil
+                continue
+            }
+
+            if inDoubleQuote {
+                if ch == "\\", index + 1 < chars.count {
+                    current.append(ch)
+                    current.append(chars[index + 1])
+                    index += 2
+                } else {
+                    current.append(ch)
+                    if ch == "\"" {
+                        inDoubleQuote = false
+                    }
+                    index += 1
+                }
+                prevUnquotedRedirectChar = nil
+                continue
+            }
+
+            // Unquoted state
+            if ch == "\\", index + 1 < chars.count {
+                current.append(ch)
+                current.append(chars[index + 1])
+                prevUnquotedRedirectChar = nil
+                index += 2
+                continue
+            }
+
+            if ch == "$", index + 1 < chars.count, chars[index + 1] == "'" {
+                inAnsiCSingleQuote = true
+                current.append(ch)
+                current.append(chars[index + 1])
+                prevUnquotedRedirectChar = nil
+                index += 2
+                continue
+            }
+
+            if ch == "'" {
+                inSingleQuote = true
+                current.append(ch)
+                prevUnquotedRedirectChar = nil
+                index += 1
+                continue
+            }
+
+            if ch == "\"" {
+                inDoubleQuote = true
+                current.append(ch)
+                prevUnquotedRedirectChar = nil
+                index += 1
+                continue
+            }
+
+            if ch == ";" || ch == "\n" || ch == "\r" || ch == "\r\n" {
+                flush()
+                index += 1
+                continue
+            }
+
+            if ch == "|" {
+                if prevUnquotedRedirectChar == ">" {
+                    current.append(ch)
+                    prevUnquotedRedirectChar = nil
+                    index += 1
+                    continue
+                }
+                flush()
+                if index + 1 < chars.count, chars[index + 1] == "|" || chars[index + 1] == "&" {
+                    index += 2
+                } else {
+                    index += 1
+                }
+                continue
+            }
+
+            if ch == "&" {
+                if index + 1 < chars.count, chars[index + 1] == "&" {
+                    flush()
+                    index += 2
+                    continue
+                }
+                let nextIsRedirect = index + 1 < chars.count && chars[index + 1] == ">"
+                if prevUnquotedRedirectChar != nil || nextIsRedirect {
+                    current.append(ch)
+                    prevUnquotedRedirectChar = nil
+                    index += 1
+                    continue
+                }
+                flush()
+                index += 1
+                continue
+            }
+
+            current.append(ch)
+            prevUnquotedRedirectChar = (ch == ">" || ch == "<") ? ch : nil
+            index += 1
+        }
+
+        flush()
+        return segments
+    }
+
+    public static func hasDynamicShellConstruct(_ segment: String) -> Bool {
+        let chars = Array(segment)
+        var inSingleQuote = false
+        var inDoubleQuote = false
+        var braceCommaStack: [Bool] = []
+        var index = 0
+
+        while index < chars.count {
+            let ch = chars[index]
+            if inSingleQuote {
+                if ch == "'" {
+                    inSingleQuote = false
+                }
+                index += 1
+                continue
+            }
+
+            if inDoubleQuote {
+                if ch == "\\", index + 1 < chars.count {
+                    index += 2
+                    continue
+                }
+                if ch == "\"" {
+                    inDoubleQuote = false
+                    index += 1
+                    continue
+                }
+                if ch == "`" {
+                    return true
+                }
+                if ch == "$", index + 1 < chars.count, isShellExpansionStart(chars[index + 1]) {
+                    return true
+                }
+                index += 1
+                continue
+            }
+
+            // Unquoted state
+            if ch == "\\", index + 1 < chars.count {
+                index += 2
+                continue
+            }
+            if ch == "'" {
+                inSingleQuote = true
+                index += 1
+                continue
+            }
+            if ch == "\"" {
+                inDoubleQuote = true
+                index += 1
+                continue
+            }
+            if ch == "`" {
+                return true
+            }
+            if ch == "$", index + 1 < chars.count {
+                if chars[index + 1] == "'" || isShellExpansionStart(chars[index + 1]) {
+                    return true
+                }
+            }
+            if (ch == "<" || ch == ">"), index + 1 < chars.count, chars[index + 1] == "(" {
+                return true
+            }
+            if ch == "{" {
+                braceCommaStack.append(false)
+                index += 1
+                continue
+            }
+            if ch == ",", !braceCommaStack.isEmpty {
+                braceCommaStack[braceCommaStack.count - 1] = true
+                index += 1
+                continue
+            }
+            if ch == ".", !braceCommaStack.isEmpty, index + 1 < chars.count, chars[index + 1] == "." {
+                braceCommaStack[braceCommaStack.count - 1] = true
+                index += 2
+                continue
+            }
+            if ch == "}", let hadComma = braceCommaStack.popLast() {
+                if hadComma {
+                    return true
+                }
+                index += 1
+                continue
+            }
+            index += 1
+        }
+
+        return false
+    }
+
+    private static func isShellExpansionStart(_ ch: Character) -> Bool {
+        if let ascii = ch.asciiValue {
+            let isUpper = ascii >= 65 && ascii <= 90
+            let isLower = ascii >= 97 && ascii <= 122
+            let isDigit = ascii >= 48 && ascii <= 57
+            if isUpper || isLower || isDigit {
+                return true
+            }
+        }
+        switch ch {
+        case "_", "{", "(", "?", "*", "@", "#", "!", "$", "-":
+            return true
+        default:
+            return false
+        }
     }
 
     public func evaluate(
@@ -133,13 +475,13 @@ public struct AgyPermissionSettings: Equatable, Sendable {
             cwd: cwd
         )
 
-        if deny.contains(where: { matchesRule($0, context: context, listKind: .deny) }) {
+        if matchesList(deny, context: context, listKind: .deny) {
             return .deny
         }
-        if ask.contains(where: { matchesRule($0, context: context, listKind: .ask) }) {
+        if matchesList(ask, context: context, listKind: .ask) {
             return .ask
         }
-        if allow.contains(where: { matchesRule($0, context: context, listKind: .allow) }) {
+        if matchesList(allow, context: context, listKind: .allow) {
             return .allow
         }
         return .unspecified
@@ -151,9 +493,15 @@ public struct AgyPermissionSettings: Equatable, Sendable {
         case deny
     }
 
+    private struct CommandSegment {
+        let normalized: String
+        let hasDynamicConstruct: Bool
+    }
+
     private struct MatchContext {
         let normalizedTool: String
         let normalizedCommand: String
+        let commandSegments: [CommandSegment]
         let resolvedPath: String?
         let host: String?
         let mcpServer: String?
@@ -171,10 +519,17 @@ public struct AgyPermissionSettings: Equatable, Sendable {
             cwd: String?
         ) {
             self.normalizedTool = toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            self.normalizedCommand = commandPreview
-                .split(whereSeparator: { $0.isWhitespace })
-                .map { $0.lowercased() }
-                .joined(separator: " ")
+            self.normalizedCommand = AgyPermissionSettings.normalizeCommandText(commandPreview)
+            if ApprovalRiskClassifier.isCommandTool(normalizedTool) {
+                self.commandSegments = AgyPermissionSettings.splitCommandSegments(commandPreview).map { rawSegment in
+                    CommandSegment(
+                        normalized: AgyPermissionSettings.normalizeCommandText(rawSegment),
+                        hasDynamicConstruct: AgyPermissionSettings.hasDynamicShellConstruct(rawSegment)
+                    )
+                }
+            } else {
+                self.commandSegments = []
+            }
 
             let firstWorkspace = workspacePaths
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -216,11 +571,85 @@ public struct AgyPermissionSettings: Equatable, Sendable {
         }
     }
 
+    private func matchesList(_ rules: [String], context: MatchContext, listKind: RuleListKind) -> Bool {
+        guard !rules.isEmpty else { return false }
+
+        if !ApprovalRiskClassifier.isCommandTool(context.normalizedTool) {
+            return rules.contains { matchesRule($0, context: context, listKind: listKind) }
+        }
+
+        // First check non-command rules (e.g., tool(run_command), tool(*)).
+        var commandTargets: [String] = []
+        for rawRule in rules {
+            guard let parsed = parseRule(rawRule) else { continue }
+            if parsed.action == "command" {
+                commandTargets.append(parsed.target)
+            } else if matchesParsedRule(parsed, context: context, listKind: listKind) {
+                return true
+            }
+        }
+
+        guard !commandTargets.isEmpty else { return false }
+
+        switch listKind {
+        case .deny, .ask:
+            if commandTargets.contains(where: {
+                Self.matchesCommandTarget($0, command: context.normalizedCommand, allowPrefixMatch: true)
+            }) {
+                return true
+            }
+            return context.commandSegments.contains { segment in
+                commandTargets.contains(where: {
+                    Self.matchesCommandTarget($0, command: segment.normalized, allowPrefixMatch: true)
+                })
+            }
+
+        case .allow:
+            if context.commandSegments.count == 1 {
+                let segment = context.commandSegments[0]
+                return commandTargets.contains(where: {
+                    Self.matchesCommandTarget(
+                        $0,
+                        command: segment.normalized,
+                        allowPrefixMatch: !segment.hasDynamicConstruct
+                    )
+                })
+            }
+
+            if commandTargets.contains(where: {
+                Self.matchesExactFullCommandTarget($0, command: context.normalizedCommand)
+            }) {
+                return true
+            }
+
+            guard !context.commandSegments.isEmpty else {
+                return false
+            }
+
+            return context.commandSegments.allSatisfy { segment in
+                commandTargets.contains(where: {
+                    Self.matchesCommandTarget(
+                        $0,
+                        command: segment.normalized,
+                        allowPrefixMatch: !segment.hasDynamicConstruct
+                    )
+                })
+            }
+        }
+    }
+
     private func matchesRule(_ rawRule: String, context: MatchContext, listKind: RuleListKind) -> Bool {
         guard let parsed = parseRule(rawRule) else {
             return false
         }
+        return matchesParsedRule(parsed, context: context, listKind: listKind)
+    }
 
+    private func matchesParsedRule(
+        _ parsed: (action: String, target: String),
+        context: MatchContext,
+        listKind: RuleListKind
+    ) -> Bool {
         switch parsed.action {
         case "read_file":
             let isRead = ApprovalRiskClassifier.isFileReadTool(context.normalizedTool)
@@ -258,7 +687,7 @@ public struct AgyPermissionSettings: Equatable, Sendable {
             guard ApprovalRiskClassifier.isCommandTool(context.normalizedTool) else {
                 return false
             }
-            return Self.matchesCommandTarget(parsed.target, command: context.normalizedCommand)
+            return Self.matchesCommandTarget(parsed.target, command: context.normalizedCommand, allowPrefixMatch: true)
 
         case "mcp":
             guard ApprovalRiskClassifier.isMCPTool(context.normalizedTool) else {
@@ -291,9 +720,10 @@ public struct AgyPermissionSettings: Equatable, Sendable {
               trimmed.hasSuffix(")") else {
             return nil
         }
-        let action = String(trimmed[..<openIdx])
+        let rawAction = String(trimmed[..<openIdx])
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
+        let action = Self.normalizeRuleAction(rawAction)
         let innerStart = trimmed.index(after: openIdx)
         let innerEnd = trimmed.index(before: trimmed.endIndex)
         guard innerStart <= innerEnd else {
@@ -307,13 +737,135 @@ public struct AgyPermissionSettings: Equatable, Sendable {
         return (action, target)
     }
 
+    private static func normalizeRuleAction(_ rawAction: String) -> String {
+        switch rawAction {
+        case "command", "run_command", "run_shell_command", "execute_command",
+             "bash", "shell", "sh", "zsh":
+            return "command"
+        case "read_file", "view_file", "list_dir", "grep_search",
+             "find_by_name", "glob", "grep":
+            return "read_file"
+        case "write_file", "edit_file", "write_to_file", "replace_file_content",
+             "multi_replace_file_content", "apply_patch", "patch_file":
+            return "write_file"
+        case "mcp", "call_mcp_tool":
+            return "mcp"
+        case "read_url", "execute_url", "download_url", "fetch_url",
+             "web_fetch", "browser", "open_url":
+            return "read_url"
+        case "tool":
+            return "tool"
+        default:
+            return rawAction
+        }
+    }
+
+    private static func normalizeCommandText(_ raw: String) -> String {
+        let chars = Array(raw)
+        var stripped = ""
+        stripped.reserveCapacity(chars.count)
+        var inSingleQuote = false
+        var inAnsiCSingleQuote = false
+        var inDoubleQuote = false
+        var index = 0
+
+        while index < chars.count {
+            let ch = chars[index]
+            if inSingleQuote {
+                stripped.append(ch)
+                if ch == "'" {
+                    inSingleQuote = false
+                }
+                index += 1
+                continue
+            }
+
+            if inAnsiCSingleQuote {
+                if ch == "\\", index + 1 < chars.count {
+                    stripped.append(ch)
+                    stripped.append(chars[index + 1])
+                    index += 2
+                } else {
+                    stripped.append(ch)
+                    if ch == "'" {
+                        inAnsiCSingleQuote = false
+                    }
+                    index += 1
+                }
+                continue
+            }
+
+            if inDoubleQuote {
+                if ch == "\\", index + 1 < chars.count {
+                    let next = chars[index + 1]
+                    if next == "\n" || next == "\r\n" {
+                        index += 2
+                        continue
+                    }
+                    stripped.append(ch)
+                    stripped.append(next)
+                    index += 2
+                } else {
+                    stripped.append(ch)
+                    if ch == "\"" {
+                        inDoubleQuote = false
+                    }
+                    index += 1
+                }
+                continue
+            }
+
+            // Unquoted state
+            if ch == "\\", index + 1 < chars.count {
+                let next = chars[index + 1]
+                if next == "\n" || next == "\r\n" {
+                    index += 2
+                    continue
+                }
+                stripped.append(ch)
+                stripped.append(next)
+                index += 2
+                continue
+            }
+
+            if ch == "$", index + 1 < chars.count, chars[index + 1] == "'" {
+                inAnsiCSingleQuote = true
+                stripped.append(ch)
+                stripped.append(chars[index + 1])
+                index += 2
+                continue
+            }
+
+            if ch == "'" {
+                inSingleQuote = true
+                stripped.append(ch)
+                index += 1
+                continue
+            }
+
+            if ch == "\"" {
+                inDoubleQuote = true
+                stripped.append(ch)
+                index += 1
+                continue
+            }
+
+            stripped.append(ch)
+            index += 1
+        }
+
+        return stripped.split(whereSeparator: { $0.isWhitespace })
+            .map { $0.lowercased() }
+            .joined(separator: " ")
+    }
+
     private static func matchesPathTarget(_ rawPattern: String, path: String, baseRoot: String?) -> Bool {
         let pattern = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines)
         if pattern == "*" || pattern == "**" {
             return true
         }
 
-        if pattern.hasSuffix("/*") {
+        if pattern.hasSuffix("/*"), !pattern.dropLast(2).contains("*") {
             let dirPart = String(pattern.dropLast(2))
             let normalizedDir = normalizePath(dirPart.isEmpty ? "/" : dirPart, relativeTo: baseRoot)
             if path == normalizedDir {
@@ -334,7 +886,32 @@ public struct AgyPermissionSettings: Equatable, Sendable {
             } else {
                 anchored = expanded
             }
-            return matchesGlob(anchored, value: path)
+
+            let isAbsolute = anchored.hasPrefix("/")
+            let components = anchored.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+            let normalizedAnchored: String
+            if let firstWildcardIdx = components.firstIndex(where: { $0.contains("*") }) {
+                let staticComponents = components[..<firstWildcardIdx]
+                let wildcardSuffix = components[firstWildcardIdx...].joined(separator: "/")
+                if isAbsolute {
+                    let staticPrefix = staticComponents.isEmpty ? "/" : "/" + staticComponents.joined(separator: "/")
+                    let normalizedPrefix = normalizePath(staticPrefix, relativeTo: nil)
+                    normalizedAnchored = normalizedPrefix == "/"
+                        ? "/" + wildcardSuffix
+                        : normalizedPrefix + "/" + wildcardSuffix
+                } else if !staticComponents.isEmpty {
+                    let staticPrefix = (staticComponents.joined(separator: "/") as NSString).standardizingPath
+                    normalizedAnchored = (staticPrefix.isEmpty || staticPrefix == ".")
+                        ? wildcardSuffix
+                        : staticPrefix + "/" + wildcardSuffix
+                } else {
+                    normalizedAnchored = wildcardSuffix
+                }
+            } else {
+                normalizedAnchored = isAbsolute ? normalizePath(anchored, relativeTo: nil) : anchored
+            }
+
+            return matchesGlob(normalizedAnchored, value: path)
         }
 
         let normalizedPattern = normalizePath(pattern, relativeTo: baseRoot)
@@ -345,10 +922,37 @@ public struct AgyPermissionSettings: Equatable, Sendable {
         return path.hasPrefix(prefix)
     }
 
-    private static func matchesCommandTarget(_ rawPattern: String, command: String) -> Bool {
+    private static func matchesExactFullCommandTarget(_ rawPattern: String, command: String) -> Bool {
         let pattern = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines)
         if pattern == "*" {
             return true
+        }
+        guard !command.isEmpty else {
+            return false
+        }
+        if pattern.lowercased().hasPrefix("regex:") {
+            return false
+        }
+        let normalizedPattern = normalizeCommandText(pattern)
+        guard !normalizedPattern.isEmpty,
+              !normalizedPattern.hasSuffix(":*"),
+              !normalizedPattern.contains("*") else {
+            return false
+        }
+        return command == normalizedPattern
+    }
+
+    private static func matchesCommandTarget(
+        _ rawPattern: String,
+        command: String,
+        allowPrefixMatch: Bool = true
+    ) -> Bool {
+        let pattern = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        if pattern == "*" {
+            return true
+        }
+        guard !command.isEmpty else {
+            return false
         }
         if pattern.lowercased().hasPrefix("regex:") {
             let regexPattern = String(pattern.dropFirst("regex:".count))
@@ -356,16 +960,22 @@ public struct AgyPermissionSettings: Equatable, Sendable {
             return command.range(of: regexPattern, options: [.regularExpression, .caseInsensitive]) != nil
         }
 
-        let normalizedPattern = pattern
-            .split(whereSeparator: { $0.isWhitespace })
-            .map { $0.lowercased() }
-            .joined(separator: " ")
+        var normalizedPattern = normalizeCommandText(pattern)
         guard !normalizedPattern.isEmpty else { return false }
+
+        if normalizedPattern.hasSuffix(":*") {
+            normalizedPattern = String(normalizedPattern.dropLast(2))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !normalizedPattern.isEmpty else { return false }
+            return command == normalizedPattern
+                || (allowPrefixMatch && command.hasPrefix(normalizedPattern + " "))
+        }
 
         if normalizedPattern.contains("*") {
             return matchesGlob(normalizedPattern, value: command)
         }
-        return command == normalizedPattern || command.hasPrefix(normalizedPattern + " ")
+        return command == normalizedPattern
+            || (allowPrefixMatch && command.hasPrefix(normalizedPattern + " "))
     }
 
     private static func matchesMCPTarget(_ rawPattern: String, server: String?, tool: String?) -> Bool {
@@ -415,22 +1025,58 @@ public struct AgyPermissionSettings: Equatable, Sendable {
     static func normalizePath(_ raw: String, relativeTo baseRoot: String?) -> String {
         let expanded = (raw as NSString).expandingTildeInPath
         if expanded.hasPrefix("/") {
-            return URL(fileURLWithPath: expanded)
-                .standardizedFileURL
-                .resolvingSymlinksInPath()
-                .path
+            return resolvePathWithExistingAncestor(URL(fileURLWithPath: expanded))
         }
         if let baseRoot, !baseRoot.isEmpty {
             let expandedRoot = (baseRoot as NSString).expandingTildeInPath
-            return URL(fileURLWithPath: expandedRoot, isDirectory: true)
+            let combined = URL(fileURLWithPath: expandedRoot, isDirectory: true)
                 .appendingPathComponent(expanded)
-                .standardizedFileURL
-                .resolvingSymlinksInPath()
-                .path
+            return resolvePathWithExistingAncestor(combined)
         }
         return URL(fileURLWithPath: expanded)
             .standardizedFileURL
             .path
+    }
+
+    private static func resolvePathWithExistingAncestor(_ url: URL) -> String {
+        let standardized = url.standardizedFileURL.path
+        guard standardized.hasPrefix("/") else {
+            return standardized
+        }
+        var current = standardized
+        var trailing: [String] = []
+        let fileManager = FileManager.default
+        while current != "/" {
+            if fileManager.fileExists(atPath: current),
+               let resolvedC = realpath(current, nil) {
+                defer { free(resolvedC) }
+                let resolved = stripMacOSPrivatePrefix(String(cString: resolvedC))
+                if trailing.isEmpty {
+                    return resolved
+                }
+                let suffix = trailing.reversed().joined(separator: "/")
+                return resolved == "/" ? "/" + suffix : resolved + "/" + suffix
+            }
+            let last = (current as NSString).lastPathComponent
+            let parent = (current as NSString).deletingLastPathComponent
+            guard !last.isEmpty, parent != current else {
+                break
+            }
+            trailing.append(last)
+            current = parent
+        }
+        return standardized
+    }
+
+    private static func stripMacOSPrivatePrefix(_ path: String) -> String {
+        #if os(macOS)
+        for base in ["/private/tmp", "/private/etc", "/private/var"] {
+            if path == base || path.hasPrefix(base + "/") {
+                return String(path.dropFirst("/private".count))
+            }
+        }
+        #endif
+        return path
     }
 
     static func extractHost(from raw: String) -> String? {
@@ -486,45 +1132,123 @@ public struct AgyPermissionSettings: Equatable, Sendable {
         return (nil, nil)
     }
 
+    private static func projectJSONMatchesRoots(_ dict: [String: Any], roots: [String]) -> Bool {
+        var containers: [[String: Any]] = [dict]
+        if let project = dict["project"] as? [String: Any] {
+            containers.append(project)
+        }
+        if let metadata = dict["metadata"] as? [String: Any] {
+            containers.append(metadata)
+        }
+
+        var candidates: [String] = []
+        for container in containers {
+            for key in projectRootKeys {
+                if let single = container[key] as? String {
+                    let trimmed = single.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        candidates.append(trimmed)
+                    }
+                } else if let list = container[key] as? [String] {
+                    for entry in list {
+                        let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            candidates.append(trimmed)
+                        }
+                    }
+                }
+            }
+        }
+
+        guard !candidates.isEmpty else {
+            return false
+        }
+
+        for candidate in candidates {
+            guard candidate.hasPrefix("/") || candidate.hasPrefix("~") else {
+                continue
+            }
+            let normalizedProjectRoot = normalizePath(candidate, relativeTo: nil)
+            if normalizedProjectRoot == "/" {
+                if roots.contains("/") {
+                    return true
+                }
+                continue
+            }
+            let prefix = normalizedProjectRoot + "/"
+            for root in roots where root == normalizedProjectRoot || root.hasPrefix(prefix) {
+                return true
+            }
+        }
+        return false
+    }
+
     private static func parseInternal(data: Data) -> (settings: AgyPermissionSettings, hasExplicitMode: Bool) {
         guard let object = try? JSONSerialization.jsonObject(with: data),
               let dict = object as? [String: Any] else {
             return (AgyPermissionSettings(), false)
         }
+        return parseInternal(dict: dict)
+    }
 
+    private static func parseInternal(dict: [String: Any]) -> (settings: AgyPermissionSettings, hasExplicitMode: Bool) {
         var allow: [String] = []
         var ask: [String] = []
         var deny: [String] = []
         var mode: AgyPermissionMode = .defaultMode
         var hasExplicitMode = false
+        var terminalSandboxEnabled: Bool?
 
-        if let permissions = dict["permissions"] as? [String: Any] {
-            if let list = permissions["allow"] as? [String] {
-                appendUnique(list, into: &allow)
-            }
-            if let list = permissions["ask"] as? [String] {
-                appendUnique(list, into: &ask)
-            }
-            if let list = permissions["deny"] as? [String] {
-                appendUnique(list, into: &deny)
-            }
-            for key in ["defaultMode", "permissionMode", "mode"] {
-                if let rawMode = permissions[key] as? String, !rawMode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    mode = AgyPermissionMode.parse(rawMode)
-                    hasExplicitMode = true
-                    break
-                }
-            }
+        let userSettings = dict["userSettings"] as? [String: Any]
+        let permissions = dict["permissions"] as? [String: Any]
+        let userPermissions = userSettings?["permissions"] as? [String: Any]
+
+        // Collect rule lists from top-level fallback, globalPermissionGrants, userSettings.permissions, and permissions.
+        appendRuleLists(from: dict, allow: &allow, ask: &ask, deny: &deny)
+        appendGlobalPermissionGrants(dict["globalPermissionGrants"], allow: &allow, ask: &ask, deny: &deny)
+        if let userSettings {
+            appendGlobalPermissionGrants(userSettings["globalPermissionGrants"], allow: &allow, ask: &ask, deny: &deny)
+        }
+        if let userPermissions {
+            appendRuleLists(from: userPermissions, allow: &allow, ask: &ask, deny: &deny)
+        }
+        if let permissions {
+            appendRuleLists(from: permissions, allow: &allow, ask: &ask, deny: &deny)
         }
 
-        if !hasExplicitMode {
-            for key in ["permissionMode", "defaultMode"] {
-                if let rawMode = dict[key] as? String, !rawMode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    mode = AgyPermissionMode.parse(rawMode)
-                    hasExplicitMode = true
-                    break
-                }
-            }
+        // Resolve mode in specificity order: permissions > userSettings.permissions > userSettings > top-level.
+        if let permissions, let parsed = parseMode(from: permissions, keys: ["defaultMode", "permissionMode", "mode"]) {
+            mode = parsed
+            hasExplicitMode = true
+        }
+        if !hasExplicitMode, let userPermissions,
+           let parsed = parseMode(from: userPermissions, keys: ["defaultMode", "permissionMode", "mode"]) {
+            mode = parsed
+            hasExplicitMode = true
+        }
+        if !hasExplicitMode, let userSettings,
+           let parsed = parseMode(from: userSettings, keys: ["permissionMode", "defaultMode", "approvalMode", "mode"]) {
+            mode = parsed
+            hasExplicitMode = true
+        }
+        if !hasExplicitMode,
+           let parsed = parseMode(from: dict, keys: ["permissionMode", "defaultMode"]) {
+            mode = parsed
+            hasExplicitMode = true
+        }
+
+        // Resolve terminalSandboxEnabled in specificity order: permissions > userSettings.permissions > userSettings > top-level.
+        if let permissions, let parsed = parseSandboxEnabled(from: permissions) {
+            terminalSandboxEnabled = parsed
+        }
+        if terminalSandboxEnabled == nil, let userPermissions, let parsed = parseSandboxEnabled(from: userPermissions) {
+            terminalSandboxEnabled = parsed
+        }
+        if terminalSandboxEnabled == nil, let userSettings, let parsed = parseSandboxEnabled(from: userSettings) {
+            terminalSandboxEnabled = parsed
+        }
+        if terminalSandboxEnabled == nil, let parsed = parseSandboxEnabled(from: dict) {
+            terminalSandboxEnabled = parsed
         }
 
         return (
@@ -532,10 +1256,74 @@ public struct AgyPermissionSettings: Equatable, Sendable {
                 allow: allow,
                 ask: ask,
                 deny: deny,
-                permissionMode: mode
+                permissionMode: mode,
+                terminalSandboxEnabled: terminalSandboxEnabled
             ),
             hasExplicitMode
         )
+    }
+
+    private static func appendRuleLists(
+        from container: [String: Any],
+        allow: inout [String],
+        ask: inout [String],
+        deny: inout [String]
+    ) {
+        if let list = container["allow"] as? [String] {
+            appendUnique(list, into: &allow)
+        }
+        if let list = container["ask"] as? [String] {
+            appendUnique(list, into: &ask)
+        }
+        if let list = container["deny"] as? [String] {
+            appendUnique(list, into: &deny)
+        }
+    }
+
+    private static func appendGlobalPermissionGrants(
+        _ rawValue: Any?,
+        allow: inout [String],
+        ask: inout [String],
+        deny: inout [String]
+    ) {
+        if let list = rawValue as? [String] {
+            appendUnique(list, into: &allow)
+        } else if let dict = rawValue as? [String: Any] {
+            appendRuleLists(from: dict, allow: &allow, ask: &ask, deny: &deny)
+        }
+    }
+
+    private static func parseMode(from container: [String: Any], keys: [String]) -> AgyPermissionMode? {
+        for key in keys {
+            if let rawMode = container[key] as? String,
+               !rawMode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return AgyPermissionMode.parse(rawMode)
+            }
+        }
+        return nil
+    }
+
+    private static func parseSandboxEnabled(from container: [String: Any]) -> Bool? {
+        for key in ["enableTerminalSandbox", "terminalSandbox", "sandbox"] {
+            guard let rawValue = container[key] else { continue }
+            if let boolValue = extractJSONBool(rawValue) {
+                return boolValue
+            }
+            if let dict = rawValue as? [String: Any],
+               let boolValue = extractJSONBool(dict["enabled"]) {
+                return boolValue
+            }
+        }
+        return nil
+    }
+
+    private static func extractJSONBool(_ value: Any?) -> Bool? {
+        guard let value,
+              let number = value as? NSNumber,
+              CFGetTypeID(number) == CFBooleanGetTypeID() else {
+            return nil
+        }
+        return number.boolValue
     }
 
     private static func appendUnique(_ source: [String], into target: inout [String]) {

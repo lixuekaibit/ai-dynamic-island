@@ -943,4 +943,624 @@ final class SmartManagedApprovalTests: XCTestCase {
             XCTAssertEqual(state.presentationMode, .collapsed)
         }
     }
+
+    func testAllowlistedCommandsSuppressAlertsEvenForBypassExternalPushDestructiveAndStrict() {
+        let workspace = "/tmp/ws-allow-cmd"
+        let allModes: [ApprovalManagementMode] = [.notifyOnly, .smartManaged, .strict]
+
+        let cases: [(context: ToolCallContext, allowRule: String)] = [
+            (
+                ToolCallContext(
+                    toolName: "run_command",
+                    commandPreview: "swift test --filter Core",
+                    bypassSandbox: true,
+                    workspacePaths: [workspace],
+                    cwd: workspace
+                ),
+                "command(swift test)"
+            ),
+            (
+                ToolCallContext(
+                    toolName: "run_command",
+                    commandPreview: "git push origin feat",
+                    bypassSandbox: false,
+                    workspacePaths: [workspace],
+                    cwd: workspace
+                ),
+                "command(git push)"
+            ),
+            (
+                ToolCallContext(
+                    toolName: "run_command",
+                    commandPreview: "git push origin feat",
+                    bypassSandbox: true,
+                    workspacePaths: [workspace],
+                    cwd: workspace
+                ),
+                "command(git push)"
+            ),
+            (
+                ToolCallContext(
+                    toolName: "run_command",
+                    commandPreview: "curl https://example.com/status",
+                    bypassSandbox: true,
+                    workspacePaths: [workspace],
+                    cwd: workspace
+                ),
+                "command(curl)"
+            ),
+            (
+                ToolCallContext(
+                    toolName: "run_command",
+                    commandPreview: "rm -rf ./cache",
+                    bypassSandbox: false,
+                    workspacePaths: [workspace],
+                    cwd: workspace
+                ),
+                "command(rm -rf)"
+            ),
+            (
+                ToolCallContext(
+                    toolName: "run_command",
+                    commandPreview: "rm -rf ./cache",
+                    bypassSandbox: true,
+                    workspacePaths: [workspace],
+                    cwd: workspace
+                ),
+                "command(rm -rf)"
+            )
+        ]
+
+        for item in cases {
+            let allowSettings = AgyPermissionSettings(allow: [item.allowRule])
+            for mode in allModes {
+                XCTAssertEqual(
+                    ToolApprovalEvaluator.evaluate(item.context, mode: mode, nativeSettings: allowSettings),
+                    .passThrough,
+                    "Expected passThrough for \(item.context.commandPreview) mode=\(mode)"
+                )
+                XCTAssertFalse(
+                    ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                        item.context,
+                        mode: mode,
+                        nativeSettings: allowSettings
+                    ),
+                    "Expected no stall alert for \(item.context.commandPreview) mode=\(mode)"
+                )
+            }
+        }
+
+        // Deny and Ask still override Allow.
+        let pushContext = ToolCallContext(
+            toolName: "run_command",
+            commandPreview: "git push origin feat",
+            bypassSandbox: true,
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let askBeatsAllow = AgyPermissionSettings(allow: ["command(git push)"], ask: ["command(git push)"])
+        let denyBeatsAllow = AgyPermissionSettings(allow: ["command(git push)"], deny: ["command(git push)"])
+        for mode in allModes {
+            XCTAssertTrue(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(pushContext, mode: mode, nativeSettings: askBeatsAllow),
+                "mode=\(mode)"
+            )
+            XCTAssertFalse(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(pushContext, mode: mode, nativeSettings: denyBeatsAllow),
+                "mode=\(mode)"
+            )
+            XCTAssertEqual(
+                ToolApprovalEvaluator.evaluate(pushContext, mode: mode, nativeSettings: denyBeatsAllow),
+                .passThrough,
+                "mode=\(mode)"
+            )
+        }
+        if case .requireApproval = ToolApprovalEvaluator.evaluate(pushContext, mode: .smartManaged, nativeSettings: askBeatsAllow) {
+            // expected
+        } else {
+            XCTFail("Expected ask rule to override allow in smartManaged mode")
+        }
+    }
+
+    func testNonWhitelistedCommandsRespectSandboxBypassAndStrictModes() {
+        let workspace = "/tmp/ws-sandbox-cmd"
+        let allModes: [ApprovalManagementMode] = [.notifyOnly, .smartManaged, .strict]
+
+        let normalCommand = ToolCallContext(
+            toolName: "run_command",
+            commandPreview: "swift test",
+            bypassSandbox: false,
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let bypassCommand = ToolCallContext(
+            toolName: "run_command",
+            commandPreview: "swift test",
+            bypassSandbox: true,
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+
+        let sandboxDisabled = AgyPermissionSettings(terminalSandboxEnabled: false)
+        let sandboxDisabledAllowed = AgyPermissionSettings(
+            allow: ["command(swift test)"],
+            terminalSandboxEnabled: false
+        )
+        let sandboxEnabled = AgyPermissionSettings(terminalSandboxEnabled: true)
+        let sandboxDefault = AgyPermissionSettings(terminalSandboxEnabled: nil)
+
+        for mode in allModes {
+            // BypassSandbox without allow always alerts.
+            XCTAssertTrue(ToolApprovalEvaluator.mayRequireTerminalConfirmation(bypassCommand, mode: mode), "mode=\(mode)")
+            if mode == .notifyOnly {
+                XCTAssertEqual(ToolApprovalEvaluator.evaluate(bypassCommand, mode: mode), .passThrough)
+            } else if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(bypassCommand, mode: mode) {
+                XCTAssertEqual(risk, .shellCommand)
+            } else {
+                XCTFail("Expected bypass command to require approval in mode=\(mode)")
+            }
+
+            // terminalSandboxEnabled == false alerts when not whitelisted.
+            XCTAssertTrue(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    normalCommand,
+                    mode: mode,
+                    nativeSettings: sandboxDisabled
+                ),
+                "mode=\(mode)"
+            )
+            if mode == .notifyOnly {
+                XCTAssertEqual(
+                    ToolApprovalEvaluator.evaluate(normalCommand, mode: mode, nativeSettings: sandboxDisabled),
+                    .passThrough
+                )
+            } else if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
+                normalCommand,
+                mode: mode,
+                nativeSettings: sandboxDisabled
+            ) {
+                XCTAssertEqual(risk, .shellCommand)
+            } else {
+                XCTFail("Expected sandbox-disabled command to require approval in mode=\(mode)")
+            }
+
+            // terminalSandboxEnabled == false stays silent when explicitly whitelisted.
+            XCTAssertFalse(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    normalCommand,
+                    mode: mode,
+                    nativeSettings: sandboxDisabledAllowed
+                ),
+                "mode=\(mode)"
+            )
+            XCTAssertEqual(
+                ToolApprovalEvaluator.evaluate(normalCommand, mode: mode, nativeSettings: sandboxDisabledAllowed),
+                .passThrough,
+                "mode=\(mode)"
+            )
+
+            // terminalSandboxEnabled == true or nil stays silent in notifyOnly/smartManaged, alerts in strict.
+            for settings in [sandboxEnabled, sandboxDefault] {
+                XCTAssertEqual(
+                    ToolApprovalEvaluator.mayRequireTerminalConfirmation(normalCommand, mode: mode, nativeSettings: settings),
+                    mode == .strict,
+                    "mode=\(mode)"
+                )
+                if mode == .strict {
+                    if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
+                        normalCommand,
+                        mode: mode,
+                        nativeSettings: settings
+                    ) {
+                        XCTAssertEqual(risk, .shellCommand)
+                    } else {
+                        XCTFail("Expected strict mode to require approval")
+                    }
+                } else {
+                    XCTAssertEqual(
+                        ToolApprovalEvaluator.evaluate(normalCommand, mode: mode, nativeSettings: settings),
+                        .passThrough,
+                        "mode=\(mode)"
+                    )
+                }
+            }
+        }
+    }
+
+    func testCompoundAndDynamicCommandsThroughEvaluator() {
+        let workspace = "/tmp/ws-compound"
+        let allModes: [ApprovalManagementMode] = [.notifyOnly, .smartManaged, .strict]
+
+        let compoundPush = ToolCallContext(
+            toolName: "run_command",
+            commandPreview: "git status && git push origin feat",
+            bypassSandbox: true,
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let bothAllowed = AgyPermissionSettings(allow: ["command(git status)", "command(git push)"])
+        let onlyStatusAllowed = AgyPermissionSettings(allow: ["command(git status)"])
+
+        let dynamicCurl = ToolCallContext(
+            toolName: "run_command",
+            commandPreview: "curl https://example.com/$(whoami)",
+            bypassSandbox: false,
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let curlAllowed = AgyPermissionSettings(allow: ["command(curl)"])
+
+        for mode in allModes {
+            // Both segments whitelisted -> silent.
+            XCTAssertFalse(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(compoundPush, mode: mode, nativeSettings: bothAllowed),
+                "mode=\(mode)"
+            )
+            XCTAssertEqual(
+                ToolApprovalEvaluator.evaluate(compoundPush, mode: mode, nativeSettings: bothAllowed),
+                .passThrough,
+                "mode=\(mode)"
+            )
+
+            // Only first segment whitelisted -> alerts.
+            XCTAssertTrue(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    compoundPush,
+                    mode: mode,
+                    nativeSettings: onlyStatusAllowed
+                ),
+                "mode=\(mode)"
+            )
+            if mode == .notifyOnly {
+                XCTAssertEqual(
+                    ToolApprovalEvaluator.evaluate(compoundPush, mode: mode, nativeSettings: onlyStatusAllowed),
+                    .passThrough
+                )
+            } else if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
+                compoundPush,
+                mode: mode,
+                nativeSettings: onlyStatusAllowed
+            ) {
+                XCTAssertEqual(risk, .externalPush)
+            } else {
+                XCTFail("Expected partially whitelisted compound command to require approval in mode=\(mode)")
+            }
+
+            // Dynamic shell construct disables prefix allow -> alerts.
+            XCTAssertTrue(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(dynamicCurl, mode: mode, nativeSettings: curlAllowed),
+                "mode=\(mode)"
+            )
+            if mode == .notifyOnly {
+                XCTAssertEqual(
+                    ToolApprovalEvaluator.evaluate(dynamicCurl, mode: mode, nativeSettings: curlAllowed),
+                    .passThrough
+                )
+            } else if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
+                dynamicCurl,
+                mode: mode,
+                nativeSettings: curlAllowed
+            ) {
+                XCTAssertEqual(risk, .externalPush)
+            } else {
+                XCTFail("Expected dynamic shell construct command to require approval in mode=\(mode)")
+            }
+        }
+    }
+
+    func testAllowlistFirstAcrossAllNonCommandToolCategories() {
+        let workspace = "/repo"
+        let allModes: [ApprovalManagementMode] = [.notifyOnly, .smartManaged, .strict]
+
+        let cases: [(label: String, context: ToolCallContext, allowRules: [String], expectedRisk: ApprovalRiskLevel)] = [
+            (
+                "edit_file outside workspace",
+                ToolCallContext(
+                    toolName: "edit_file",
+                    commandPreview: "/outside/file.swift",
+                    targetPath: "/outside/file.swift",
+                    workspacePaths: [workspace],
+                    cwd: workspace
+                ),
+                ["write_file(/outside/*)"],
+                .fileWrite
+            ),
+            (
+                "write_file outside workspace",
+                ToolCallContext(
+                    toolName: "write_file",
+                    commandPreview: "/outside/new.swift",
+                    targetPath: "/outside/new.swift",
+                    workspacePaths: [workspace],
+                    cwd: workspace
+                ),
+                ["write_file(/outside/*)"],
+                .fileWrite
+            ),
+            (
+                "read_file outside workspace (read_file allow)",
+                ToolCallContext(
+                    toolName: "read_file",
+                    commandPreview: "/outside/notes.md",
+                    targetPath: "/outside/notes.md",
+                    workspacePaths: [workspace],
+                    cwd: workspace
+                ),
+                ["read_file(/outside/*)"],
+                .fileAccess
+            ),
+            (
+                "read_file outside workspace (write_file implies read_file)",
+                ToolCallContext(
+                    toolName: "read_file",
+                    commandPreview: "/outside/notes.md",
+                    targetPath: "/outside/notes.md",
+                    workspacePaths: [workspace],
+                    cwd: workspace
+                ),
+                ["write_file(/outside/*)"],
+                .fileAccess
+            ),
+            (
+                "delete_file (write_file allow)",
+                ToolCallContext(
+                    toolName: "delete_file",
+                    commandPreview: "/repo/tmp/cache.txt",
+                    targetPath: "/repo/tmp/cache.txt",
+                    workspacePaths: [workspace],
+                    cwd: workspace
+                ),
+                ["write_file(/repo/tmp/*)"],
+                .destructive
+            ),
+            (
+                "delete_file (tool allow)",
+                ToolCallContext(
+                    toolName: "delete_file",
+                    commandPreview: "/repo/tmp/cache.txt",
+                    targetPath: "/repo/tmp/cache.txt",
+                    workspacePaths: [workspace],
+                    cwd: workspace
+                ),
+                ["tool(delete_file)"],
+                .destructive
+            ),
+            (
+                "call_mcp_tool",
+                ToolCallContext(
+                    toolName: "call_mcp_tool",
+                    commandPreview: "google-drive/search",
+                    mcpServer: "google-drive",
+                    mcpTool: "search",
+                    workspacePaths: [workspace],
+                    cwd: workspace
+                ),
+                ["mcp(google-drive/*)"],
+                .externalTool
+            ),
+            (
+                "read_url",
+                ToolCallContext(
+                    toolName: "read_url",
+                    commandPreview: "https://docs.antigravity.google/hooks",
+                    targetURL: "https://docs.antigravity.google/hooks",
+                    workspacePaths: [workspace],
+                    cwd: workspace
+                ),
+                ["read_url(antigravity.google)"],
+                .externalTool
+            ),
+            (
+                "unknown custom tool",
+                ToolCallContext(
+                    toolName: "custom_tool",
+                    commandPreview: "payload",
+                    workspacePaths: [workspace],
+                    cwd: workspace
+                ),
+                ["tool(custom_tool)"],
+                .externalTool
+            )
+        ]
+
+        for item in cases {
+            let allowSettings = AgyPermissionSettings(allow: item.allowRules)
+            let emptySettings = AgyPermissionSettings()
+
+            for mode in allModes {
+                // With explicit allow -> silent across all modes (including strict).
+                XCTAssertFalse(
+                    ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                        item.context,
+                        mode: mode,
+                        nativeSettings: allowSettings
+                    ),
+                    "\(item.label) should be silent with allow in mode=\(mode)"
+                )
+                XCTAssertEqual(
+                    ToolApprovalEvaluator.evaluate(item.context, mode: mode, nativeSettings: allowSettings),
+                    .passThrough,
+                    "\(item.label) should passThrough with allow in mode=\(mode)"
+                )
+
+                // Without allow -> alerts.
+                XCTAssertTrue(
+                    ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                        item.context,
+                        mode: mode,
+                        nativeSettings: emptySettings
+                    ),
+                    "\(item.label) should alert without allow in mode=\(mode)"
+                )
+                if mode == .notifyOnly {
+                    XCTAssertEqual(
+                        ToolApprovalEvaluator.evaluate(item.context, mode: mode, nativeSettings: emptySettings),
+                        .passThrough
+                    )
+                } else if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
+                    item.context,
+                    mode: mode,
+                    nativeSettings: emptySettings
+                ) {
+                    XCTAssertEqual(risk, item.expectedRisk, "\(item.label) risk mismatch in mode=\(mode)")
+                } else {
+                    XCTFail("\(item.label) should require approval without allow in mode=\(mode)")
+                }
+            }
+        }
+    }
+
+    func testBypassPermissionsModeSuppressesExceptAskQuestionAndAskRules() {
+        let workspace = "/tmp/ws-bypass"
+        let allModes: [ApprovalManagementMode] = [.notifyOnly, .smartManaged, .strict]
+
+        let turboJSON = #"{"permissions":{"defaultMode":"turbo","ask":["command(deploy-prod)"]}}"#
+        let turboSettings = AgyPermissionSettings.parse(data: Data(turboJSON.utf8))
+        XCTAssertEqual(turboSettings.permissionMode, .bypassPermissions)
+
+        let suppressedContexts = [
+            ToolCallContext(
+                toolName: "run_command",
+                commandPreview: "swift test",
+                bypassSandbox: true,
+                workspacePaths: [workspace],
+                cwd: workspace
+            ),
+            ToolCallContext(
+                toolName: "run_command",
+                commandPreview: "rm -rf /tmp/cache",
+                bypassSandbox: true,
+                workspacePaths: [workspace],
+                cwd: workspace
+            ),
+            ToolCallContext(
+                toolName: "edit_file",
+                commandPreview: "/outside/file.swift",
+                targetPath: "/outside/file.swift",
+                workspacePaths: [workspace],
+                cwd: workspace
+            ),
+            ToolCallContext(
+                toolName: "read_file",
+                commandPreview: "/outside/secret.txt",
+                targetPath: "/outside/secret.txt",
+                workspacePaths: [workspace],
+                cwd: workspace
+            ),
+            ToolCallContext(
+                toolName: "delete_file",
+                commandPreview: "/tmp/ws-bypass/old.txt",
+                targetPath: "/tmp/ws-bypass/old.txt",
+                workspacePaths: [workspace],
+                cwd: workspace
+            ),
+            ToolCallContext(
+                toolName: "call_mcp_tool",
+                commandPreview: "google-drive/search",
+                mcpServer: "google-drive",
+                mcpTool: "search",
+                workspacePaths: [workspace],
+                cwd: workspace
+            ),
+            ToolCallContext(
+                toolName: "read_url",
+                commandPreview: "https://example.com",
+                targetURL: "https://example.com",
+                workspacePaths: [workspace],
+                cwd: workspace
+            ),
+            ToolCallContext(
+                toolName: "unknown_tool",
+                commandPreview: "data",
+                workspacePaths: [workspace],
+                cwd: workspace
+            )
+        ]
+
+        for context in suppressedContexts {
+            for mode in allModes {
+                XCTAssertFalse(
+                    ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                        context,
+                        mode: mode,
+                        nativeSettings: turboSettings
+                    ),
+                    "Expected bypassPermissions to suppress \(context.toolName) stall alert in mode=\(mode)"
+                )
+                if mode == .strict {
+                    if case .requireApproval = ToolApprovalEvaluator.evaluate(
+                        context,
+                        mode: mode,
+                        nativeSettings: turboSettings
+                    ) {
+                        // strict mode still intercepts when not explicitly allowlisted
+                    } else {
+                        XCTFail("Expected strict mode to still evaluate \(context.toolName)")
+                    }
+                } else {
+                    XCTAssertEqual(
+                        ToolApprovalEvaluator.evaluate(context, mode: mode, nativeSettings: turboSettings),
+                        .passThrough,
+                        "Expected bypassPermissions to passThrough \(context.toolName) in mode=\(mode)"
+                    )
+                }
+            }
+        }
+
+        // ask_question still triggers terminal confirmation reminder even in bypassPermissions.
+        let askQuestion = ToolCallContext(
+            toolName: "ask_question",
+            commandPreview: "Proceed?",
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        for mode in allModes {
+            XCTAssertTrue(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    askQuestion,
+                    mode: mode,
+                    nativeSettings: turboSettings
+                ),
+                "mode=\(mode)"
+            )
+            XCTAssertEqual(
+                ToolApprovalEvaluator.evaluate(askQuestion, mode: mode, nativeSettings: turboSettings),
+                .passThrough,
+                "mode=\(mode)"
+            )
+        }
+
+        // Explicit ask rule still triggers even in bypassPermissions.
+        let explicitAskCommand = ToolCallContext(
+            toolName: "run_command",
+            commandPreview: "deploy-prod --force",
+            bypassSandbox: false,
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        for mode in allModes {
+            XCTAssertTrue(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    explicitAskCommand,
+                    mode: mode,
+                    nativeSettings: turboSettings
+                ),
+                "mode=\(mode)"
+            )
+            if mode == .notifyOnly {
+                XCTAssertEqual(
+                    ToolApprovalEvaluator.evaluate(explicitAskCommand, mode: mode, nativeSettings: turboSettings),
+                    .passThrough
+                )
+            } else if case .requireApproval = ToolApprovalEvaluator.evaluate(
+                explicitAskCommand,
+                mode: mode,
+                nativeSettings: turboSettings
+            ) {
+                // expected
+            } else {
+                XCTFail("Expected explicit ask rule to override bypassPermissions in mode=\(mode)")
+            }
+        }
+    }
 }
