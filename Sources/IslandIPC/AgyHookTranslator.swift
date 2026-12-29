@@ -88,6 +88,7 @@ public struct AgyHookInput: Codable, Equatable, Sendable {
     public var invocationNum: Int?
     public var terminationReason: String?
     public var fullyIdle: Bool?
+    public var continuationActive: Bool?
 
     public init(
         conversationId: String? = nil,
@@ -103,7 +104,8 @@ public struct AgyHookInput: Codable, Equatable, Sendable {
         error: String? = nil,
         invocationNum: Int? = nil,
         terminationReason: String? = nil,
-        fullyIdle: Bool? = nil
+        fullyIdle: Bool? = nil,
+        continuationActive: Bool? = nil
     ) {
         self.conversationId = conversationId
         self.workspacePaths = workspacePaths
@@ -119,6 +121,7 @@ public struct AgyHookInput: Codable, Equatable, Sendable {
         self.invocationNum = invocationNum
         self.terminationReason = terminationReason
         self.fullyIdle = fullyIdle
+        self.continuationActive = continuationActive
     }
 }
 
@@ -365,6 +368,13 @@ public enum AgyHookTranslator {
         return false
     }
 
+    public static func isIntermediateStop(_ input: AgyHookInput) -> Bool {
+        guard !isUserCanceled(input), !isStopError(input) else {
+            return false
+        }
+        return input.fullyIdle == false || input.continuationActive == true
+    }
+
     public static func makeSessionRuntimeInfo(
         from input: AgyHookInput,
         environment: [String: String] = [:],
@@ -436,6 +446,8 @@ public enum AgyHookTranslator {
                 status = .idle
             } else if isStopError(input) {
                 status = .error
+            } else if isIntermediateStop(input) {
+                status = .running
             } else {
                 status = .completed
             }
@@ -518,13 +530,7 @@ public enum AgyHookTranslator {
         isSubagent: Bool = false,
         now: Date = Date()
     ) -> ExtensionNotice? {
-        if isSubagent {
-            return nil
-        }
-        if isUserCanceled(input) {
-            return nil
-        }
-        if input.fullyIdle == false && normalizedTerminationReason(input) != "ERROR" {
+        if isSubagent || isUserCanceled(input) || isIntermediateStop(input) {
             return nil
         }
 
@@ -657,6 +663,9 @@ public enum AgyHookTranslator {
         case .Stop:
             if isUserCanceled(input) {
                 return "已中断"
+            }
+            if isIntermediateStop(input) {
+                return "等待后台任务完成"
             }
             if let reason = nonEmpty(input.terminationReason) {
                 return truncate(reason, limit: 80)
