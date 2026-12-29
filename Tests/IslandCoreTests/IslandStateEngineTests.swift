@@ -2997,4 +2997,329 @@ final class IslandStateEngineTests: XCTestCase {
             XCTAssertNil(node?.conversations.first?.subtitle, "Expected nil Level-2 subtitle for \(genericSub)")
         }
     }
+
+    func testIntermediateStopPreservesSubagentsAndInFlightToolsThenFinalStopAlerts() {
+        var state = IslandState()
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:main",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .thinking,
+                subtitle: "Thinking",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 700,
+                lastUpdated: fixedDate,
+                isDeepIntegrated: true,
+                conversationID: "conv-main"
+            ),
+            now: fixedDate
+        )
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:hook-sub",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "Subagent running",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 700,
+                lastUpdated: fixedDate,
+                isDeepIntegrated: true,
+                conversationID: "conv-hook-sub",
+                parentConversationID: "conv-main"
+            ),
+            now: fixedDate
+        )
+        state.syncDiscoveredSubagents(
+            parentConversationID: "conv-main",
+            subagents: [
+                AgentSubagentNode(
+                    id: "agy:ls-sub",
+                    conversationID: "conv-ls-sub",
+                    parentConversationID: "conv-main",
+                    title: "LS Sub",
+                    status: .running,
+                    lastUpdated: fixedDate
+                )
+            ]
+        )
+        state.handleToolActivity(
+            ToolActivityEvent(
+                toolCallID: "tool-mid-1",
+                agentID: "agy:main",
+                agentName: "agy CLI",
+                company: .google,
+                conversationID: "conv-main",
+                toolName: "run_command",
+                preview: "swift test",
+                phase: .started,
+                isCommandTool: true,
+                timestamp: fixedDate
+            )
+        )
+
+        // Intermediate Stop keeping status .running after .thinking preserves subagents and tools.
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:main",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "Waiting for subagent",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 700,
+                lastUpdated: fixedDate.addingTimeInterval(1),
+                isDeepIntegrated: true,
+                conversationID: "conv-main"
+            ),
+            now: fixedDate.addingTimeInterval(1)
+        )
+        // Second intermediate Stop keeping status .running after .running also stays quiet.
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:main",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "Still waiting",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 700,
+                lastUpdated: fixedDate.addingTimeInterval(2),
+                isDeepIntegrated: true,
+                conversationID: "conv-main"
+            ),
+            now: fixedDate.addingTimeInterval(2)
+        )
+
+        XCTAssertEqual(state.allAgents["agy:hook-sub"]?.status, .running)
+        XCTAssertEqual(state.discoveredSubagentsByParentID["conv-main"]?.count, 1)
+        XCTAssertEqual(state.inFlightTools.count, 1)
+        XCTAssertTrue(state.extensionNotices.isEmpty)
+        XCTAssertEqual(state.presentationMode, .collapsed)
+
+        // Final Stop (.completed) cleans up hierarchy/tools and emits the single real completion alert.
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:main",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .completed,
+                subtitle: "All done",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 700,
+                lastUpdated: fixedDate.addingTimeInterval(3),
+                isDeepIntegrated: true,
+                conversationID: "conv-main"
+            ),
+            now: fixedDate.addingTimeInterval(3)
+        )
+
+        XCTAssertEqual(state.allAgents["agy:hook-sub"]?.status, .idle)
+        XCTAssertNil(state.discoveredSubagentsByParentID["conv-main"])
+        XCTAssertTrue(state.inFlightTools.isEmpty)
+        XCTAssertEqual(state.extensionNotices.count, 1)
+        XCTAssertEqual(state.extensionNotices.first?.id, "completion:agy:main")
+        guard case .extensionAlert(let notice) = state.presentationMode else {
+            return XCTFail("Expected extensionAlert on final completion")
+        }
+        XCTAssertEqual(notice.id, "completion:agy:main")
+        XCTAssertEqual(notice.style, .completion)
+    }
+
+    func testPushExtensionNoticeDropsSubagentCompletionNotices() {
+        var state = IslandState()
+        // Subagent initially inserted without parentConversationID (simulating missing env var in HookBridgeMain).
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:sub-1",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .completed,
+                subtitle: "Done",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 701,
+                lastUpdated: fixedDate,
+                isDeepIntegrated: true,
+                conversationID: "sub-1"
+            ),
+            now: fixedDate,
+            emitCompletionAlert: false
+        )
+        // LS probe populates parentConversationID afterwards.
+        state.updateConversationMetadata(
+            conversationID: "sub-1",
+            title: "Worker Subagent",
+            parentConversationID: "parent-1"
+        )
+        XCTAssertTrue(state.allAgents["agy:sub-1"]?.isSubagent == true)
+
+        let completionNotice = ExtensionNotice(
+            id: "completion:agy:sub-1",
+            source: "agy CLI",
+            title: "agy CLI 已完成任务",
+            body: "Subagent finished",
+            badgeText: "任务完成",
+            company: .google,
+            priority: .high,
+            style: .completion,
+            autoExpand: true,
+            createdAt: fixedDate
+        )
+        let errorNotice = ExtensionNotice(
+            id: "completion:agy:sub-1",
+            source: "agy CLI",
+            title: "agy CLI 执行异常",
+            body: "Subagent failed",
+            badgeText: "执行异常",
+            company: .google,
+            priority: .urgent,
+            style: .error,
+            autoExpand: true,
+            createdAt: fixedDate
+        )
+
+        XCTAssertFalse(state.pushExtensionNotice(completionNotice))
+        XCTAssertFalse(state.pushExtensionNotice(errorNotice))
+        XCTAssertTrue(state.extensionNotices.isEmpty)
+        XCTAssertEqual(state.presentationMode, .collapsed)
+
+        // Direct subagent with parentConversationID already set behaves identically.
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:sub-2",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .error,
+                subtitle: "Failed",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 701,
+                lastUpdated: fixedDate,
+                isDeepIntegrated: true,
+                conversationID: "sub-2",
+                parentConversationID: "parent-1"
+            ),
+            now: fixedDate
+        )
+        let directCompletion = ExtensionNotice(
+            id: "completion:agy:sub-2",
+            source: "agy CLI",
+            title: "agy CLI 已完成任务",
+            body: "Direct subagent finished",
+            badgeText: "任务完成",
+            company: .google,
+            priority: .high,
+            style: .completion,
+            autoExpand: true,
+            createdAt: fixedDate
+        )
+        let directError = ExtensionNotice(
+            id: "completion:agy:sub-2",
+            source: "agy CLI",
+            title: "agy CLI 执行异常",
+            body: "Direct subagent failed",
+            badgeText: "执行异常",
+            company: .google,
+            priority: .urgent,
+            style: .error,
+            autoExpand: true,
+            createdAt: fixedDate
+        )
+
+        XCTAssertFalse(state.pushExtensionNotice(directCompletion))
+        XCTAssertFalse(state.pushExtensionNotice(directError))
+        XCTAssertTrue(state.extensionNotices.isEmpty)
+        XCTAssertEqual(state.presentationMode, .collapsed)
+    }
+
+    func testPushExtensionNoticeDropsStaleCompletionWhileWorkingButAllowsErrorAndFinalCompletion() {
+        var state = IslandState()
+        let completionNotice = ExtensionNotice(
+            id: "completion:agy:main-1",
+            source: "agy CLI",
+            title: "agy CLI 已完成任务",
+            body: "Stale completion",
+            badgeText: "任务完成",
+            company: .google,
+            priority: .high,
+            style: .completion,
+            autoExpand: true,
+            createdAt: fixedDate
+        )
+        let errorNotice = ExtensionNotice(
+            id: "completion:agy:main-1",
+            source: "agy CLI",
+            title: "agy CLI 执行异常",
+            body: "Real error",
+            badgeText: "执行异常",
+            company: .google,
+            priority: .urgent,
+            style: .error,
+            autoExpand: true,
+            createdAt: fixedDate
+        )
+
+        // While .running, .completion is dropped while .error passes through.
+        state.upsertAgent(
+            makeAgent(id: "agy:main-1", name: "agy CLI", company: .google, source: .agyCLI, status: .running, isDeepIntegrated: true),
+            now: fixedDate
+        )
+        XCTAssertFalse(state.pushExtensionNotice(completionNotice))
+        XCTAssertTrue(state.extensionNotices.isEmpty)
+        XCTAssertEqual(state.presentationMode, .collapsed)
+
+        XCTAssertTrue(state.pushExtensionNotice(errorNotice))
+        XCTAssertEqual(state.extensionNotices, [errorNotice])
+        XCTAssertEqual(state.presentationMode, .extensionAlert(errorNotice))
+        state.dismissExtensionNotice(id: errorNotice.id)
+
+        // While .thinking, .completion is also dropped while .error passes through.
+        state.upsertAgent(
+            makeAgent(id: "agy:main-1", name: "agy CLI", company: .google, source: .agyCLI, status: .thinking, isDeepIntegrated: true),
+            now: fixedDate.addingTimeInterval(1)
+        )
+        XCTAssertFalse(state.pushExtensionNotice(completionNotice))
+        XCTAssertTrue(state.extensionNotices.isEmpty)
+        XCTAssertEqual(state.presentationMode, .collapsed)
+
+        XCTAssertTrue(state.pushExtensionNotice(errorNotice))
+        XCTAssertEqual(state.extensionNotices, [errorNotice])
+        XCTAssertEqual(state.presentationMode, .extensionAlert(errorNotice))
+        state.dismissExtensionNotice(id: errorNotice.id)
+
+        // Once .completed, .completion passes through normally.
+        state.upsertAgent(
+            makeAgent(id: "agy:main-1", name: "agy CLI", company: .google, source: .agyCLI, status: .completed, isDeepIntegrated: true),
+            now: fixedDate.addingTimeInterval(2),
+            emitCompletionAlert: false
+        )
+        XCTAssertTrue(state.pushExtensionNotice(completionNotice))
+        XCTAssertEqual(state.extensionNotices, [completionNotice])
+        XCTAssertEqual(state.presentationMode, .extensionAlert(completionNotice))
+        state.dismissExtensionNotice(id: completionNotice.id)
+
+        // Unknown agent IDs (such as demo-complete) are unaffected.
+        let demoNotice = ExtensionNotice(
+            id: "completion:demo-complete",
+            source: "Demo",
+            title: "Demo 已完成任务",
+            body: "Completed",
+            badgeText: "任务完成",
+            company: .google,
+            priority: .high,
+            style: .completion,
+            autoExpand: true,
+            createdAt: fixedDate
+        )
+        XCTAssertTrue(state.pushExtensionNotice(demoNotice))
+        XCTAssertEqual(state.extensionNotices, [demoNotice])
+        XCTAssertEqual(state.presentationMode, .extensionAlert(demoNotice))
+    }
 }

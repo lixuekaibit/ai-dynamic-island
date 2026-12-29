@@ -2470,6 +2470,19 @@ public struct IslandState: Equatable, Sendable {
 
     @discardableResult
     public mutating func pushExtensionNotice(_ notice: ExtensionNotice) -> Bool {
+        let completionPrefix = "completion:"
+        if notice.id.hasPrefix(completionPrefix) {
+            let targetAgentID = String(notice.id.dropFirst(completionPrefix.count))
+            if let targetAgent = allAgents[targetAgentID] {
+                if targetAgent.isSubagent {
+                    return false
+                }
+                if notice.style == .completion && targetAgent.status.isWorking {
+                    return false
+                }
+            }
+        }
+
         extensionNotices.removeAll { $0.id == notice.id }
         extensionNotices.insert(notice, at: 0)
         if extensionNotices.count > Self.maxStoredNotices {
