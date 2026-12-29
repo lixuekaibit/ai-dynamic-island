@@ -995,4 +995,148 @@ final class AgyHookTranslatorTests: XCTestCase {
             }
         }
     }
+
+    func testDecodeContinuationActiveAndIntermediateStop() throws {
+        let fixedDate = Date(timeIntervalSince1970: 1_735_000_000)
+
+        let truePayload = #"{"conversationId":"conv-cont-1","hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":true,"continuationActive":true}"#
+        let trueInput = try AgyHookTranslator.decodeInput(from: Data(truePayload.utf8))
+        XCTAssertEqual(trueInput.continuationActive, true)
+        XCTAssertEqual(trueInput.fullyIdle, true)
+
+        let falsePayload = #"{"conversationId":"conv-cont-2","hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":true,"continuationActive":false}"#
+        let falseInput = try AgyHookTranslator.decodeInput(from: Data(falsePayload.utf8))
+        XCTAssertEqual(falseInput.continuationActive, false)
+
+        let absentPayload = #"{"conversationId":"conv-cont-3","hookEventName":"Stop","terminationReason":"NO_TOOL_CALL"}"#
+        let absentInput = try AgyHookTranslator.decodeInput(from: Data(absentPayload.utf8))
+        XCTAssertNil(absentInput.continuationActive)
+
+        // isIntermediateStop matrix
+        let nonIdleOnly = AgyHookInput(
+            conversationId: "conv-mid",
+            terminationReason: "NO_TOOL_CALL",
+            fullyIdle: false
+        )
+        XCTAssertTrue(AgyHookTranslator.isIntermediateStop(nonIdleOnly))
+
+        let continuationWithTrueIdle = AgyHookInput(
+            conversationId: "conv-cont-true",
+            terminationReason: "NO_TOOL_CALL",
+            fullyIdle: true,
+            continuationActive: true
+        )
+        XCTAssertTrue(AgyHookTranslator.isIntermediateStop(continuationWithTrueIdle))
+
+        let continuationWithNilIdle = AgyHookInput(
+            conversationId: "conv-cont-nil",
+            terminationReason: "NO_TOOL_CALL",
+            fullyIdle: nil,
+            continuationActive: true
+        )
+        XCTAssertTrue(AgyHookTranslator.isIntermediateStop(continuationWithNilIdle))
+
+        let completedFalseContinuation = AgyHookInput(
+            conversationId: "conv-done-false",
+            terminationReason: "NO_TOOL_CALL",
+            fullyIdle: true,
+            continuationActive: false
+        )
+        XCTAssertFalse(AgyHookTranslator.isIntermediateStop(completedFalseContinuation))
+
+        let completedNilContinuation = AgyHookInput(
+            conversationId: "conv-done-nil",
+            terminationReason: "NO_TOOL_CALL",
+            fullyIdle: true,
+            continuationActive: nil
+        )
+        XCTAssertFalse(AgyHookTranslator.isIntermediateStop(completedNilContinuation))
+
+        let nonIdleErrorReason = AgyHookInput(
+            conversationId: "conv-mid-err-reason",
+            terminationReason: "ERROR",
+            fullyIdle: false
+        )
+        XCTAssertFalse(AgyHookTranslator.isIntermediateStop(nonIdleErrorReason))
+
+        let nonIdleErrorMessage = AgyHookInput(
+            conversationId: "conv-mid-err-msg",
+            error: "Build crashed",
+            terminationReason: "NO_TOOL_CALL",
+            fullyIdle: false
+        )
+        XCTAssertFalse(AgyHookTranslator.isIntermediateStop(nonIdleErrorMessage))
+
+        let continuationErrorReason = AgyHookInput(
+            conversationId: "conv-cont-err-reason",
+            error: "Fatal error",
+            terminationReason: "ERROR",
+            continuationActive: true
+        )
+        XCTAssertFalse(AgyHookTranslator.isIntermediateStop(continuationErrorReason))
+
+        let continuationErrorMessage = AgyHookInput(
+            conversationId: "conv-cont-err-msg",
+            error: "Socket closed",
+            terminationReason: "NO_TOOL_CALL",
+            continuationActive: true
+        )
+        XCTAssertFalse(AgyHookTranslator.isIntermediateStop(continuationErrorMessage))
+
+        let nonIdleCanceled = AgyHookInput(
+            conversationId: "conv-mid-cancel",
+            terminationReason: "USER_CANCELED",
+            fullyIdle: false
+        )
+        XCTAssertFalse(AgyHookTranslator.isIntermediateStop(nonIdleCanceled))
+
+        let continuationCanceled = AgyHookInput(
+            conversationId: "conv-cont-cancel",
+            terminationReason: "USER_CANCELED",
+            continuationActive: true
+        )
+        XCTAssertFalse(AgyHookTranslator.isIntermediateStop(continuationCanceled))
+
+        // makeAgentInstance + makeCompletionNotice matrix
+        let nonIdleAgent = AgyHookTranslator.makeAgentInstance(from: nonIdleOnly, event: .Stop, now: fixedDate)
+        XCTAssertEqual(nonIdleAgent.status, .running)
+        XCTAssertEqual(nonIdleAgent.subtitle, "等待后台任务完成")
+        XCTAssertNil(AgyHookTranslator.makeCompletionNotice(from: nonIdleOnly, now: fixedDate))
+
+        let continuationAgent = AgyHookTranslator.makeAgentInstance(from: continuationWithTrueIdle, event: .Stop, now: fixedDate)
+        XCTAssertEqual(continuationAgent.status, .running)
+        XCTAssertEqual(continuationAgent.subtitle, "等待后台任务完成")
+        XCTAssertNil(AgyHookTranslator.makeCompletionNotice(from: continuationWithTrueIdle, now: fixedDate))
+
+        let continuationNilIdleAgent = AgyHookTranslator.makeAgentInstance(from: continuationWithNilIdle, event: .Stop, now: fixedDate)
+        XCTAssertEqual(continuationNilIdleAgent.status, .running)
+        XCTAssertEqual(continuationNilIdleAgent.subtitle, "等待后台任务完成")
+        XCTAssertNil(AgyHookTranslator.makeCompletionNotice(from: continuationWithNilIdle, now: fixedDate))
+
+        let nonIdleErrorAgent = AgyHookTranslator.makeAgentInstance(from: nonIdleErrorReason, event: .Stop, now: fixedDate)
+        XCTAssertEqual(nonIdleErrorAgent.status, .error)
+        XCTAssertEqual(AgyHookTranslator.makeCompletionNotice(from: nonIdleErrorReason, now: fixedDate)?.style, .error)
+
+        let nonIdleErrorMsgAgent = AgyHookTranslator.makeAgentInstance(from: nonIdleErrorMessage, event: .Stop, now: fixedDate)
+        XCTAssertEqual(nonIdleErrorMsgAgent.status, .error)
+        XCTAssertEqual(AgyHookTranslator.makeCompletionNotice(from: nonIdleErrorMessage, now: fixedDate)?.style, .error)
+
+        let contErrorAgent = AgyHookTranslator.makeAgentInstance(from: continuationErrorReason, event: .Stop, now: fixedDate)
+        XCTAssertEqual(contErrorAgent.status, .error)
+        XCTAssertEqual(AgyHookTranslator.makeCompletionNotice(from: continuationErrorReason, now: fixedDate)?.style, .error)
+
+        let contErrorMsgAgent = AgyHookTranslator.makeAgentInstance(from: continuationErrorMessage, event: .Stop, now: fixedDate)
+        XCTAssertEqual(contErrorMsgAgent.status, .error)
+        XCTAssertEqual(AgyHookTranslator.makeCompletionNotice(from: continuationErrorMessage, now: fixedDate)?.style, .error)
+
+        let nonIdleCanceledAgent = AgyHookTranslator.makeAgentInstance(from: nonIdleCanceled, event: .Stop, now: fixedDate)
+        XCTAssertEqual(nonIdleCanceledAgent.status, .idle)
+        XCTAssertEqual(nonIdleCanceledAgent.subtitle, "已中断")
+        XCTAssertNil(AgyHookTranslator.makeCompletionNotice(from: nonIdleCanceled, now: fixedDate))
+
+        let completedAgent = AgyHookTranslator.makeAgentInstance(from: completedFalseContinuation, event: .Stop, now: fixedDate)
+        XCTAssertEqual(completedAgent.status, .completed)
+        XCTAssertEqual(completedAgent.subtitle, "NO_TOOL_CALL")
+        XCTAssertEqual(AgyHookTranslator.makeCompletionNotice(from: completedFalseContinuation, now: fixedDate)?.style, .completion)
+    }
 }
