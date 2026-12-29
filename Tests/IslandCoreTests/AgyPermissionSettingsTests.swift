@@ -511,6 +511,15 @@ final class AgyPermissionSettingsTests: XCTestCase {
             AgyPermissionSettings.splitCommandSegments("git status\r\ncurl evil.com"),
             ["git status", "curl evil.com"]
         )
+        // POSIX clobber redirection >| must not split, while quoted '>' still splits before '|'.
+        XCTAssertEqual(
+            AgyPermissionSettings.splitCommandSegments("echo hi >| out.txt"),
+            ["echo hi >| out.txt"]
+        )
+        XCTAssertEqual(
+            AgyPermissionSettings.splitCommandSegments(#"echo "x>"|cat"#),
+            [#"echo "x>""#, "cat"]
+        )
         // ANSI-C quoting $'...' keeps escaped quotes and embedded delimiters intact.
         XCTAssertEqual(
             AgyPermissionSettings.splitCommandSegments("echo $'a\\'' && curl evil.com"),
@@ -566,7 +575,12 @@ final class AgyPermissionSettingsTests: XCTestCase {
             #"echo 'a\'$HOME"#,
             #"echo "\\$HOME""#,
             "echo $'a\\''",
-            #"echo \\$'a'"#
+            "echo $'a\\'' && curl evil.com",
+            #"echo \\$'a'"#,
+            "echo {1..5}",
+            "echo {a..z..2}",
+            "echo $-",
+            #"echo "$-""#
         ]
         for seg in dynamicCases {
             XCTAssertTrue(AgyPermissionSettings.hasDynamicShellConstruct(seg), "Expected dynamic: \(seg)")
@@ -598,7 +612,12 @@ final class AgyPermissionSettingsTests: XCTestCase {
             "echo '$'",
             #"echo '$'\''"#,
             #"echo "$'a'""#,
-            #"echo \$'a'"#
+            #"echo \$'a'"#,
+            "echo {a.b}",
+            "echo '{1..5}'",
+            #"echo "{1..5}""#,
+            "echo '$-'",
+            #"echo \$-"#
         ]
         for seg in safeCases {
             XCTAssertFalse(AgyPermissionSettings.hasDynamicShellConstruct(seg), "Expected safe: \(seg)")
@@ -798,5 +817,107 @@ final class AgyPermissionSettingsTests: XCTestCase {
             allowGitOnly.evaluate(toolName: "run_command", commandPreview: "git status \\\\\ncurl evil.com"),
             .unspecified
         )
+    }
+
+    func testGlobPathRulesNormalizeSymlinksAndTraversalForAllowAndDeny() throws {
+        let root = try makeTempDirectory(prefix: "agy-glob-path")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let realDir = root.appendingPathComponent("real", isDirectory: true)
+        let otherDir = root.appendingPathComponent("other", isDirectory: true)
+        let linkDir = root.appendingPathComponent("link", isDirectory: true)
+        try FileManager.default.createDirectory(at: realDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: otherDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: linkDir, withDestinationURL: realDir)
+
+        let fileInReal = realDir.appendingPathComponent("main.swift").path
+        let fileInLink = linkDir.appendingPathComponent("main.swift").path
+
+        // /tmp -> /private/tmp symlink normalization for allow and deny glob rules.
+        let tmpAllow = AgyPermissionSettings(allow: ["read_file(/tmp/agy-glob-demo/*.swift)"])
+        XCTAssertEqual(
+            tmpAllow.evaluate(toolName: "read_file", commandPreview: "/private/tmp/agy-glob-demo/App.swift", targetPath: "/private/tmp/agy-glob-demo/App.swift"),
+            .allow
+        )
+        let tmpDeny = AgyPermissionSettings(
+            allow: ["read_file(*)"],
+            deny: ["read_file(/tmp/agy-glob-demo/*.swift)"]
+        )
+        XCTAssertEqual(
+            tmpDeny.evaluate(toolName: "read_file", commandPreview: "/private/tmp/agy-glob-demo/Secret.swift", targetPath: "/private/tmp/agy-glob-demo/Secret.swift"),
+            .deny
+        )
+
+        // /etc -> /private/etc symlink normalization for allow and deny glob rules.
+        let etcAllow = AgyPermissionSettings(allow: ["read_file(/etc/*.conf)"])
+        XCTAssertEqual(
+            etcAllow.evaluate(toolName: "read_file", commandPreview: "/private/etc/test.conf", targetPath: "/private/etc/test.conf"),
+            .allow
+        )
+        let etcDeny = AgyPermissionSettings(
+            allow: ["read_file(*)"],
+            deny: ["write_file(/etc/*.conf)"]
+        )
+        XCTAssertEqual(
+            etcDeny.evaluate(toolName: "write_file", commandPreview: "/private/etc/test.conf", targetPath: "/private/etc/test.conf"),
+            .deny
+        )
+
+        // Directory symlink + '..' traversal normalization for allow and deny glob rules.
+        let traversalAllow = AgyPermissionSettings(allow: ["read_file(\(otherDir.path)/../link/*.swift)"])
+        XCTAssertEqual(
+            traversalAllow.evaluate(toolName: "read_file", commandPreview: fileInReal, targetPath: fileInReal),
+            .allow
+        )
+        let traversalDeny = AgyPermissionSettings(
+            allow: ["read_file(*)"],
+            deny: ["read_file(\(otherDir.path)/../link/*.swift)"]
+        )
+        XCTAssertEqual(
+            traversalDeny.evaluate(toolName: "read_file", commandPreview: fileInReal, targetPath: fileInReal),
+            .deny
+        )
+        XCTAssertEqual(
+            traversalDeny.evaluate(toolName: "read_file", commandPreview: fileInLink, targetPath: fileInLink),
+            .deny
+        )
+    }
+
+    func testProjectJSONIgnoresRelativeAndRootPathsForNonRootWorkspace() throws {
+        let root = try makeTempDirectory(prefix: "agy-proj-guard")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let projectsDir = root.appendingPathComponent("projects", isDirectory: true)
+        try writeJSON("""
+        {"path": "/", "allow": ["command(echo root-should-not-merge)"]}
+        """, to: projectsDir.appendingPathComponent("01-root.json"))
+        try writeJSON("""
+        {"path": ".", "allow": ["command(echo dot-should-not-merge)"]}
+        """, to: projectsDir.appendingPathComponent("02-dot.json"))
+        try writeJSON("""
+        {"path": "relative/dir", "allow": ["command(echo rel-should-not-merge)"]}
+        """, to: projectsDir.appendingPathComponent("03-rel.json"))
+
+        let merged = AgyPermissionSettings.loadMerged(
+            globalURL: nil,
+            sharedConfigURL: nil,
+            projectsDirectoryURL: projectsDir,
+            workspacePaths: ["/workspace/app"],
+            cwd: nil
+        )
+        XCTAssertFalse(merged.allow.contains("command(echo root-should-not-merge)"))
+        XCTAssertFalse(merged.allow.contains("command(echo dot-should-not-merge)"))
+        XCTAssertFalse(merged.allow.contains("command(echo rel-should-not-merge)"))
+
+        // Bare '/' project JSON matches only when the workspace root itself is '/'.
+        let rootMerged = AgyPermissionSettings.loadMerged(
+            globalURL: nil,
+            sharedConfigURL: nil,
+            projectsDirectoryURL: projectsDir,
+            workspacePaths: ["/"],
+            cwd: nil
+        )
+        XCTAssertTrue(rootMerged.allow.contains("command(echo root-should-not-merge)"))
+        XCTAssertFalse(rootMerged.allow.contains("command(echo dot-should-not-merge)"))
     }
 }

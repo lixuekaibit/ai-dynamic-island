@@ -207,7 +207,7 @@ public struct AgyPermissionSettings: Equatable, Sendable {
         var inSingleQuote = false
         var inAnsiCSingleQuote = false
         var inDoubleQuote = false
-        var prevUnquotedWasRedirect = false
+        var prevUnquotedRedirectChar: Character?
         var index = 0
 
         func flush() {
@@ -216,7 +216,7 @@ public struct AgyPermissionSettings: Equatable, Sendable {
                 segments.append(trimmed)
             }
             current.removeAll(keepingCapacity: true)
-            prevUnquotedWasRedirect = false
+            prevUnquotedRedirectChar = nil
         }
 
         while index < chars.count {
@@ -226,7 +226,7 @@ public struct AgyPermissionSettings: Equatable, Sendable {
                 if ch == "'" {
                     inSingleQuote = false
                 }
-                prevUnquotedWasRedirect = false
+                prevUnquotedRedirectChar = nil
                 index += 1
                 continue
             }
@@ -243,7 +243,7 @@ public struct AgyPermissionSettings: Equatable, Sendable {
                     }
                     index += 1
                 }
-                prevUnquotedWasRedirect = false
+                prevUnquotedRedirectChar = nil
                 continue
             }
 
@@ -259,7 +259,7 @@ public struct AgyPermissionSettings: Equatable, Sendable {
                     }
                     index += 1
                 }
-                prevUnquotedWasRedirect = false
+                prevUnquotedRedirectChar = nil
                 continue
             }
 
@@ -267,7 +267,7 @@ public struct AgyPermissionSettings: Equatable, Sendable {
             if ch == "\\", index + 1 < chars.count {
                 current.append(ch)
                 current.append(chars[index + 1])
-                prevUnquotedWasRedirect = false
+                prevUnquotedRedirectChar = nil
                 index += 2
                 continue
             }
@@ -276,7 +276,7 @@ public struct AgyPermissionSettings: Equatable, Sendable {
                 inAnsiCSingleQuote = true
                 current.append(ch)
                 current.append(chars[index + 1])
-                prevUnquotedWasRedirect = false
+                prevUnquotedRedirectChar = nil
                 index += 2
                 continue
             }
@@ -284,7 +284,7 @@ public struct AgyPermissionSettings: Equatable, Sendable {
             if ch == "'" {
                 inSingleQuote = true
                 current.append(ch)
-                prevUnquotedWasRedirect = false
+                prevUnquotedRedirectChar = nil
                 index += 1
                 continue
             }
@@ -292,7 +292,7 @@ public struct AgyPermissionSettings: Equatable, Sendable {
             if ch == "\"" {
                 inDoubleQuote = true
                 current.append(ch)
-                prevUnquotedWasRedirect = false
+                prevUnquotedRedirectChar = nil
                 index += 1
                 continue
             }
@@ -304,6 +304,12 @@ public struct AgyPermissionSettings: Equatable, Sendable {
             }
 
             if ch == "|" {
+                if prevUnquotedRedirectChar == ">" {
+                    current.append(ch)
+                    prevUnquotedRedirectChar = nil
+                    index += 1
+                    continue
+                }
                 flush()
                 if index + 1 < chars.count, chars[index + 1] == "|" || chars[index + 1] == "&" {
                     index += 2
@@ -320,9 +326,9 @@ public struct AgyPermissionSettings: Equatable, Sendable {
                     continue
                 }
                 let nextIsRedirect = index + 1 < chars.count && chars[index + 1] == ">"
-                if prevUnquotedWasRedirect || nextIsRedirect {
+                if prevUnquotedRedirectChar != nil || nextIsRedirect {
                     current.append(ch)
-                    prevUnquotedWasRedirect = false
+                    prevUnquotedRedirectChar = nil
                     index += 1
                     continue
                 }
@@ -332,7 +338,7 @@ public struct AgyPermissionSettings: Equatable, Sendable {
             }
 
             current.append(ch)
-            prevUnquotedWasRedirect = (ch == ">" || ch == "<")
+            prevUnquotedRedirectChar = (ch == ">" || ch == "<") ? ch : nil
             index += 1
         }
 
@@ -413,6 +419,11 @@ public struct AgyPermissionSettings: Equatable, Sendable {
                 index += 1
                 continue
             }
+            if ch == ".", !braceCommaStack.isEmpty, index + 1 < chars.count, chars[index + 1] == "." {
+                braceCommaStack[braceCommaStack.count - 1] = true
+                index += 2
+                continue
+            }
             if ch == "}", let hadComma = braceCommaStack.popLast() {
                 if hadComma {
                     return true
@@ -436,7 +447,7 @@ public struct AgyPermissionSettings: Equatable, Sendable {
             }
         }
         switch ch {
-        case "_", "{", "(", "?", "*", "@", "#", "!", "$":
+        case "_", "{", "(", "?", "*", "@", "#", "!", "$", "-":
             return true
         default:
             return false
@@ -854,7 +865,7 @@ public struct AgyPermissionSettings: Equatable, Sendable {
             return true
         }
 
-        if pattern.hasSuffix("/*") {
+        if pattern.hasSuffix("/*"), !pattern.dropLast(2).contains("*") {
             let dirPart = String(pattern.dropLast(2))
             let normalizedDir = normalizePath(dirPart.isEmpty ? "/" : dirPart, relativeTo: baseRoot)
             if path == normalizedDir {
@@ -875,7 +886,32 @@ public struct AgyPermissionSettings: Equatable, Sendable {
             } else {
                 anchored = expanded
             }
-            return matchesGlob(anchored, value: path)
+
+            let isAbsolute = anchored.hasPrefix("/")
+            let components = anchored.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+            let normalizedAnchored: String
+            if let firstWildcardIdx = components.firstIndex(where: { $0.contains("*") }) {
+                let staticComponents = components[..<firstWildcardIdx]
+                let wildcardSuffix = components[firstWildcardIdx...].joined(separator: "/")
+                if isAbsolute {
+                    let staticPrefix = staticComponents.isEmpty ? "/" : "/" + staticComponents.joined(separator: "/")
+                    let normalizedPrefix = normalizePath(staticPrefix, relativeTo: nil)
+                    normalizedAnchored = normalizedPrefix == "/"
+                        ? "/" + wildcardSuffix
+                        : normalizedPrefix + "/" + wildcardSuffix
+                } else if !staticComponents.isEmpty {
+                    let staticPrefix = (staticComponents.joined(separator: "/") as NSString).standardizingPath
+                    normalizedAnchored = (staticPrefix.isEmpty || staticPrefix == ".")
+                        ? wildcardSuffix
+                        : staticPrefix + "/" + wildcardSuffix
+                } else {
+                    normalizedAnchored = wildcardSuffix
+                }
+            } else {
+                normalizedAnchored = isAbsolute ? normalizePath(anchored, relativeTo: nil) : anchored
+            }
+
+            return matchesGlob(normalizedAnchored, value: path)
         }
 
         let normalizedPattern = normalizePath(pattern, relativeTo: baseRoot)
@@ -989,22 +1025,58 @@ public struct AgyPermissionSettings: Equatable, Sendable {
     static func normalizePath(_ raw: String, relativeTo baseRoot: String?) -> String {
         let expanded = (raw as NSString).expandingTildeInPath
         if expanded.hasPrefix("/") {
-            return URL(fileURLWithPath: expanded)
-                .standardizedFileURL
-                .resolvingSymlinksInPath()
-                .path
+            return resolvePathWithExistingAncestor(URL(fileURLWithPath: expanded))
         }
         if let baseRoot, !baseRoot.isEmpty {
             let expandedRoot = (baseRoot as NSString).expandingTildeInPath
-            return URL(fileURLWithPath: expandedRoot, isDirectory: true)
+            let combined = URL(fileURLWithPath: expandedRoot, isDirectory: true)
                 .appendingPathComponent(expanded)
-                .standardizedFileURL
-                .resolvingSymlinksInPath()
-                .path
+            return resolvePathWithExistingAncestor(combined)
         }
         return URL(fileURLWithPath: expanded)
             .standardizedFileURL
             .path
+    }
+
+    private static func resolvePathWithExistingAncestor(_ url: URL) -> String {
+        let standardized = url.standardizedFileURL.path
+        guard standardized.hasPrefix("/") else {
+            return standardized
+        }
+        var current = standardized
+        var trailing: [String] = []
+        let fileManager = FileManager.default
+        while current != "/" {
+            if fileManager.fileExists(atPath: current),
+               let resolvedC = realpath(current, nil) {
+                defer { free(resolvedC) }
+                let resolved = stripMacOSPrivatePrefix(String(cString: resolvedC))
+                if trailing.isEmpty {
+                    return resolved
+                }
+                let suffix = trailing.reversed().joined(separator: "/")
+                return resolved == "/" ? "/" + suffix : resolved + "/" + suffix
+            }
+            let last = (current as NSString).lastPathComponent
+            let parent = (current as NSString).deletingLastPathComponent
+            guard !last.isEmpty, parent != current else {
+                break
+            }
+            trailing.append(last)
+            current = parent
+        }
+        return standardized
+    }
+
+    private static func stripMacOSPrivatePrefix(_ path: String) -> String {
+        #if os(macOS)
+        for base in ["/private/tmp", "/private/etc", "/private/var"] {
+            if path == base || path.hasPrefix(base + "/") {
+                return String(path.dropFirst("/private".count))
+            }
+        }
+        #endif
+        return path
     }
 
     static func extractHost(from raw: String) -> String? {
@@ -1093,8 +1165,17 @@ public struct AgyPermissionSettings: Equatable, Sendable {
         }
 
         for candidate in candidates {
+            guard candidate.hasPrefix("/") || candidate.hasPrefix("~") else {
+                continue
+            }
             let normalizedProjectRoot = normalizePath(candidate, relativeTo: nil)
-            let prefix = normalizedProjectRoot == "/" ? "/" : normalizedProjectRoot + "/"
+            if normalizedProjectRoot == "/" {
+                if roots.contains("/") {
+                    return true
+                }
+                continue
+            }
+            let prefix = normalizedProjectRoot + "/"
             for root in roots where root == normalizedProjectRoot || root.hasPrefix(prefix) {
                 return true
             }
