@@ -31,6 +31,10 @@ final class AgyPermissionSettingsTests: XCTestCase {
         }
         XCTAssertEqual(AgyPermissionMode.parse("auto"), .auto)
         XCTAssertEqual(AgyPermissionMode.parse("plan"), .plan)
+        XCTAssertEqual(AgyPermissionMode.proceedInSandbox.rawValue, "proceed-in-sandbox")
+        for raw in ["proceed-in-sandbox", "proceed_in_sandbox", "proceedinsandbox", "  PROCEED-IN-SANDBOX  "] {
+            XCTAssertEqual(AgyPermissionMode.parse(raw), .proceedInSandbox, "raw=\(raw)")
+        }
 
         for raw in [
             "bypass-permissions",
@@ -919,5 +923,222 @@ final class AgyPermissionSettingsTests: XCTestCase {
         )
         XCTAssertTrue(rootMerged.allow.contains("command(echo root-should-not-merge)"))
         XCTAssertFalse(rootMerged.allow.contains("command(echo dot-should-not-merge)"))
+    }
+
+    // MARK: - 6. toolPermission & unsandboxed(...) Rules
+
+    func testToolPermissionKeyParsingAcrossScopes() {
+        XCTAssertEqual(
+            AgyPermissionSettings.parse(data: Data(#"{"toolPermission": "always-proceed"}"#.utf8)).permissionMode,
+            .bypassPermissions
+        )
+        XCTAssertEqual(
+            AgyPermissionSettings.parse(data: Data(#"{"toolPermission": "proceed-in-sandbox"}"#.utf8)).permissionMode,
+            .proceedInSandbox
+        )
+        XCTAssertEqual(
+            AgyPermissionSettings.parse(data: Data(#"{"toolPermission": "request-review"}"#.utf8)).permissionMode,
+            .defaultMode
+        )
+
+        XCTAssertEqual(
+            AgyPermissionSettings.parse(
+                data: Data(#"{"userSettings": {"toolPermission": "proceed-in-sandbox"}}"#.utf8)
+            ).permissionMode,
+            .proceedInSandbox
+        )
+        XCTAssertEqual(
+            AgyPermissionSettings.parse(
+                data: Data(#"{"userSettings": {"permissions": {"toolPermission": "always-proceed"}}}"#.utf8)
+            ).permissionMode,
+            .bypassPermissions
+        )
+        XCTAssertEqual(
+            AgyPermissionSettings.parse(
+                data: Data(#"{"permissions": {"toolPermission": "proceed_in_sandbox"}}"#.utf8)
+            ).permissionMode,
+            .proceedInSandbox
+        )
+
+        // Specificity: permissions > userSettings.permissions > userSettings > top-level.
+        let layered = AgyPermissionSettings.parse(data: Data("""
+        {
+          "toolPermission": "request-review",
+          "userSettings": {
+            "toolPermission": "always-proceed",
+            "permissions": {
+              "toolPermission": "proceed-in-sandbox"
+            }
+          }
+        }
+        """.utf8))
+        XCTAssertEqual(layered.permissionMode, .proceedInSandbox)
+
+        let topPermsOverride = AgyPermissionSettings.parse(data: Data("""
+        {
+          "toolPermission": "always-proceed",
+          "permissions": {
+            "defaultMode": "request-review"
+          }
+        }
+        """.utf8))
+        XCTAssertEqual(topPermsOverride.permissionMode, .defaultMode)
+    }
+
+    func testUnsandboxedRuleActionMatchingAndSafety() {
+        // allow: unsandboxed(git push) applies only when bypassSandbox == true and only to command tools.
+        let allowPush = AgyPermissionSettings(allow: ["unsandboxed(git push)"])
+        XCTAssertEqual(
+            allowPush.evaluate(toolName: "run_command", commandPreview: "git push origin main", bypassSandbox: true),
+            .allow
+        )
+        XCTAssertEqual(
+            allowPush.evaluate(toolName: "run_command", commandPreview: "git push origin main", bypassSandbox: false),
+            .unspecified
+        )
+        XCTAssertEqual(
+            allowPush.evaluate(toolName: "run_command", commandPreview: "git push origin main"),
+            .unspecified
+        )
+        XCTAssertEqual(
+            allowPush.evaluate(toolName: "edit_file", commandPreview: "git push origin main", bypassSandbox: true),
+            .unspecified
+        )
+
+        // allow: unsandboxed(*) and regex variant.
+        let allowAny = AgyPermissionSettings(allow: ["unsandboxed(*)"])
+        XCTAssertEqual(
+            allowAny.evaluate(toolName: "run_command", commandPreview: "curl https://example.com", bypassSandbox: true),
+            .allow
+        )
+        XCTAssertEqual(
+            allowAny.evaluate(toolName: "run_command", commandPreview: "curl https://example.com", bypassSandbox: false),
+            .unspecified
+        )
+        XCTAssertEqual(
+            allowAny.evaluate(toolName: "run_command", commandPreview: "", bypassSandbox: true),
+            .allow
+        )
+
+        let allowRegex = AgyPermissionSettings(allow: ["unsandboxed(regex:^git\\s+push)"])
+        XCTAssertEqual(
+            allowRegex.evaluate(toolName: "run_command", commandPreview: "git push --tags", bypassSandbox: true),
+            .allow
+        )
+        XCTAssertEqual(
+            allowRegex.evaluate(toolName: "run_command", commandPreview: "git push --tags", bypassSandbox: false),
+            .unspecified
+        )
+
+        // ask: unsandboxed(*) overrides command allow only when bypassSandbox == true.
+        let askUnsandboxed = AgyPermissionSettings(
+            allow: ["command(git)"],
+            ask: ["unsandboxed(*)"]
+        )
+        XCTAssertEqual(
+            askUnsandboxed.evaluate(toolName: "run_command", commandPreview: "git status", bypassSandbox: true),
+            .ask
+        )
+        XCTAssertEqual(
+            askUnsandboxed.evaluate(toolName: "run_command", commandPreview: "git status", bypassSandbox: false),
+            .allow
+        )
+
+        let askRegex = AgyPermissionSettings(ask: ["unsandboxed(regex:^git\\s+push)"])
+        XCTAssertEqual(
+            askRegex.evaluate(toolName: "run_command", commandPreview: "git push origin main", bypassSandbox: true),
+            .ask
+        )
+        XCTAssertEqual(
+            askRegex.evaluate(toolName: "run_command", commandPreview: "git push origin main", bypassSandbox: false),
+            .unspecified
+        )
+
+        // deny: unsandboxed(rm -rf) overrides allow only when bypassSandbox == true.
+        let denyRmRf = AgyPermissionSettings(
+            allow: ["unsandboxed(*)", "command(*)"],
+            deny: ["unsandboxed(rm -rf)"]
+        )
+        XCTAssertEqual(
+            denyRmRf.evaluate(toolName: "run_command", commandPreview: "rm -rf /tmp/x", bypassSandbox: true),
+            .deny
+        )
+        XCTAssertEqual(
+            denyRmRf.evaluate(toolName: "run_command", commandPreview: "rm -rf /tmp/x", bypassSandbox: false),
+            .allow
+        )
+
+        let denyAllUnsandboxed = AgyPermissionSettings(
+            allow: ["command(git status)"],
+            deny: ["unsandboxed(*)"]
+        )
+        XCTAssertEqual(
+            denyAllUnsandboxed.evaluate(toolName: "run_command", commandPreview: "git status", bypassSandbox: true),
+            .deny
+        )
+        XCTAssertEqual(
+            denyAllUnsandboxed.evaluate(toolName: "run_command", commandPreview: "git status", bypassSandbox: false),
+            .allow
+        )
+
+        let denyRegex = AgyPermissionSettings(deny: ["unsandboxed(regex:rm\\s+-rf)"])
+        XCTAssertEqual(
+            denyRegex.evaluate(toolName: "run_command", commandPreview: "rm -rf /tmp/x", bypassSandbox: true),
+            .deny
+        )
+        XCTAssertEqual(
+            denyRegex.evaluate(toolName: "run_command", commandPreview: "rm -rf /tmp/x", bypassSandbox: false),
+            .unspecified
+        )
+
+        // Mixed compound command: command(git status) + unsandboxed(git push).
+        let mixedAllow = AgyPermissionSettings(allow: ["command(git status)", "unsandboxed(git push)"])
+        XCTAssertEqual(
+            mixedAllow.evaluate(toolName: "run_command", commandPreview: "git status && git push", bypassSandbox: true),
+            .allow
+        )
+        XCTAssertEqual(
+            mixedAllow.evaluate(toolName: "run_command", commandPreview: "git status && git push", bypassSandbox: false),
+            .unspecified
+        )
+
+        // Exact full compound command shortcut with unsandboxed(...).
+        let exactCompound = AgyPermissionSettings(allow: ["unsandboxed(git status && git push)"])
+        XCTAssertEqual(
+            exactCompound.evaluate(toolName: "run_command", commandPreview: "git status && git push", bypassSandbox: true),
+            .allow
+        )
+        XCTAssertEqual(
+            exactCompound.evaluate(toolName: "run_command", commandPreview: "git status && git push", bypassSandbox: false),
+            .unspecified
+        )
+
+        // Deny > Ask > Allow on mixed compound commands.
+        let mixedWithAsk = AgyPermissionSettings(
+            allow: ["command(git status)", "unsandboxed(git push)"],
+            ask: ["unsandboxed(git push)"]
+        )
+        XCTAssertEqual(
+            mixedWithAsk.evaluate(toolName: "run_command", commandPreview: "git status && git push", bypassSandbox: true),
+            .ask
+        )
+        let mixedWithDeny = AgyPermissionSettings(
+            allow: ["command(git status)", "unsandboxed(rm -rf)"],
+            deny: ["unsandboxed(rm -rf)"]
+        )
+        XCTAssertEqual(
+            mixedWithDeny.evaluate(toolName: "run_command", commandPreview: "git status && rm -rf /tmp/x", bypassSandbox: true),
+            .deny
+        )
+
+        // Dynamic shell construct disables prefix allow for unsandboxed(...) while explicit regex still matches.
+        XCTAssertEqual(
+            allowPush.evaluate(toolName: "run_command", commandPreview: "git push $(whoami)", bypassSandbox: true),
+            .unspecified
+        )
+        XCTAssertEqual(
+            allowRegex.evaluate(toolName: "run_command", commandPreview: "git push $(whoami)", bypassSandbox: true),
+            .allow
+        )
     }
 }

@@ -76,7 +76,8 @@ public enum ToolApprovalEvaluator {
             mcpServer: context.mcpServer,
             mcpTool: context.mcpTool,
             workspacePaths: context.workspacePaths,
-            cwd: context.cwd
+            cwd: context.cwd,
+            bypassSandbox: context.bypassSandbox
         )
 
         // 2. Respect explicit native deny (agy denies immediately) and ask rules.
@@ -128,7 +129,9 @@ public enum ToolApprovalEvaluator {
                 || ApprovalRiskClassifier.isPathInsideRoots(trimmedPath, roots: allowedRoots)
             if isInsideWorkspace
                 && mode != .strict
-                && (nativeSettings.permissionMode == .acceptEdits || nativeSettings.permissionMode == .auto) {
+                && (nativeSettings.permissionMode == .acceptEdits
+                    || nativeSettings.permissionMode == .auto
+                    || nativeSettings.permissionMode == .proceedInSandbox) {
                 return .passThrough
             }
             return .requireApproval(riskLevel: .fileWrite, reason: "文件编辑权限审批")
@@ -198,7 +201,8 @@ public enum ToolApprovalEvaluator {
             mcpServer: context.mcpServer,
             mcpTool: context.mcpTool,
             workspacePaths: context.workspacePaths,
-            cwd: context.cwd
+            cwd: context.cwd,
+            bypassSandbox: context.bypassSandbox
         )
 
         if nativeVerdict == .deny {
@@ -241,7 +245,9 @@ public enum ToolApprovalEvaluator {
                 || ApprovalRiskClassifier.isPathInsideRoots(trimmedPath, roots: allowedRoots)
             if isInsideWorkspace
                 && mode != .strict
-                && (nativeSettings.permissionMode == .acceptEdits || nativeSettings.permissionMode == .auto) {
+                && (nativeSettings.permissionMode == .acceptEdits
+                    || nativeSettings.permissionMode == .auto
+                    || nativeSettings.permissionMode == .proceedInSandbox) {
                 return false
             }
             return true
