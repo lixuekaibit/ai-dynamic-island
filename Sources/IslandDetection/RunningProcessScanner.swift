@@ -642,23 +642,57 @@ public struct RunningAIDetector: Sendable {
     }
 
     public func activeChildPIDs(forParentPIDs parentPIDs: Set<Int32>) -> Set<Int32> {
-        guard !parentPIDs.isEmpty else {
+        let validParentPIDs = parentPIDs.filter { $0 > 0 }
+        guard !validParentPIDs.isEmpty else {
             return []
         }
-        var childPIDs = Set<Int32>()
+
+        var childrenByPPID: [Int32: [ObservedProcess]] = [:]
         for process in query.runningCLIProcesses() {
-            guard let ppid = process.parentPID, parentPIDs.contains(ppid) else {
+            guard let ppid = process.parentPID, ppid > 0 else {
                 continue
             }
-            let normalizedName = process.executableName
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-            if Self.excludedCLIExecutableNames.contains(normalizedName) {
-                continue
-            }
-            childPIDs.insert(process.pid)
+            childrenByPPID[ppid, default: []].append(process)
         }
-        return childPIDs
+
+        var visited = parentPIDs
+        var queue = Array(validParentPIDs)
+        var head = 0
+        var descendantPIDs = Set<Int32>()
+
+        while head < queue.count {
+            let currentPID = queue[head]
+            head += 1
+
+            guard let children = childrenByPPID[currentPID] else {
+                continue
+            }
+
+            for child in children {
+                guard child.pid > 0, visited.insert(child.pid).inserted else {
+                    continue
+                }
+                if Self.isExcludedCLIExecutable(child) {
+                    continue
+                }
+                descendantPIDs.insert(child.pid)
+                queue.append(child.pid)
+            }
+        }
+
+        return descendantPIDs
+    }
+
+    private static func isExcludedCLIExecutable(_ process: ObservedProcess) -> Bool {
+        let normalizedName = process.executableName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let pathLastComponent = (process.executablePath as NSString)
+            .lastPathComponent
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return excludedCLIExecutableNames.contains(normalizedName)
+            || excludedCLIExecutableNames.contains(pathLastComponent)
     }
 
     public func hasActiveChildProcess(forParentPIDs parentPIDs: Set<Int32>) -> Bool {

@@ -1088,4 +1088,266 @@ final class IslandDetectionTests: XCTestCase {
         XCTAssertEqual(Set(agents.map(\.id)), Set(["cli:agy:1075", "cli:agy:90441"]))
         XCTAssertFalse(agents.contains(where: { $0.processIdentifier == 1076 }))
     }
+
+    func testActiveChildPIDsTraversesDirectAndMultiLevelDescendants() {
+        let query = StubProcessQuery(
+            cliProcesses: [
+                ObservedProcess(
+                    pid: 100,
+                    parentPID: 1,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy"
+                ),
+                ObservedProcess(
+                    pid: 150,
+                    parentPID: 100,
+                    executableName: "node",
+                    executablePath: "/opt/homebrew/bin/node"
+                ),
+                ObservedProcess(
+                    pid: 200,
+                    parentPID: 100,
+                    executableName: "sandbox-exec",
+                    executablePath: "/usr/bin/sandbox-exec"
+                ),
+                ObservedProcess(
+                    pid: 300,
+                    parentPID: 200,
+                    executableName: "zsh",
+                    executablePath: "/bin/zsh"
+                ),
+                ObservedProcess(
+                    pid: 400,
+                    parentPID: 300,
+                    executableName: "swift",
+                    executablePath: "/usr/bin/swift"
+                ),
+                ObservedProcess(
+                    pid: 900,
+                    parentPID: 800,
+                    executableName: "git",
+                    executablePath: "/usr/bin/git"
+                )
+            ]
+        )
+
+        let detector = RunningAIDetector(query: query)
+        XCTAssertEqual(detector.activeChildPIDs(forParentPIDs: [100]), Set([150, 200, 300, 400]))
+        XCTAssertTrue(detector.hasActiveChildProcess(forParentPIDs: [100]))
+        XCTAssertEqual(detector.activeChildPIDs(forParentPIDs: [100, 200]), Set([150, 300, 400]))
+        XCTAssertEqual(detector.activeChildPIDs(forParentPIDs: []), Set())
+    }
+
+    func testHasNewChildProcessDetectsGrandchildUnderBaselineHelper() {
+        let query = StubProcessQuery(
+            cliProcesses: [
+                ObservedProcess(
+                    pid: 100,
+                    parentPID: 1,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy"
+                ),
+                ObservedProcess(
+                    pid: 200,
+                    parentPID: 100,
+                    executableName: "sandbox-exec",
+                    executablePath: "/usr/bin/sandbox-exec"
+                )
+            ]
+        )
+
+        let detector = RunningAIDetector(query: query)
+        let baseline = detector.activeChildPIDs(forParentPIDs: [100])
+        XCTAssertEqual(baseline, Set([200]))
+        XCTAssertFalse(detector.hasNewChildProcess(forParentPIDs: [100], excludingBaselinePIDs: baseline))
+
+        query.update(
+            cliProcesses: [
+                ObservedProcess(
+                    pid: 100,
+                    parentPID: 1,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy"
+                ),
+                ObservedProcess(
+                    pid: 200,
+                    parentPID: 100,
+                    executableName: "sandbox-exec",
+                    executablePath: "/usr/bin/sandbox-exec"
+                ),
+                ObservedProcess(
+                    pid: 300,
+                    parentPID: 200,
+                    executableName: "zsh",
+                    executablePath: "/bin/zsh"
+                ),
+                ObservedProcess(
+                    pid: 400,
+                    parentPID: 300,
+                    executableName: "swift",
+                    executablePath: "/usr/bin/swift"
+                )
+            ]
+        )
+
+        XCTAssertEqual(detector.activeChildPIDs(forParentPIDs: [100]), Set([200, 300, 400]))
+        XCTAssertTrue(detector.hasNewChildProcess(forParentPIDs: [100], excludingBaselinePIDs: baseline))
+    }
+
+    func testActiveChildPIDsPrunesExcludedProcessesAndTheirDescendants() {
+        let query = StubProcessQuery(
+            cliProcesses: [
+                ObservedProcess(
+                    pid: 100,
+                    parentPID: 1,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy"
+                ),
+                ObservedProcess(
+                    pid: 201,
+                    parentPID: 100,
+                    executableName: "aidi-hook-bridge",
+                    executablePath: "/Applications/AIDynamicIsland.app/Contents/MacOS/aidi-hook-bridge"
+                ),
+                ObservedProcess(
+                    pid: 301,
+                    parentPID: 201,
+                    executableName: "zsh",
+                    executablePath: "/bin/zsh"
+                ),
+                ObservedProcess(
+                    pid: 202,
+                    parentPID: 100,
+                    executableName: "AIDynamicIsland",
+                    executablePath: "/Applications/AIDynamicIsland.app/Contents/MacOS/AIDynamicIsland"
+                ),
+                ObservedProcess(
+                    pid: 302,
+                    parentPID: 202,
+                    executableName: "swift",
+                    executablePath: "/usr/bin/swift"
+                ),
+                ObservedProcess(
+                    pid: 203,
+                    parentPID: 100,
+                    executableName: "helper-alias",
+                    executablePath: "/Applications/AIDynamicIsland.app/Contents/MacOS/aidi-hook-bridge"
+                ),
+                ObservedProcess(
+                    pid: 303,
+                    parentPID: 203,
+                    executableName: "python3",
+                    executablePath: "/usr/bin/python3"
+                )
+            ]
+        )
+
+        let detector = RunningAIDetector(query: query)
+        XCTAssertEqual(detector.activeChildPIDs(forParentPIDs: [100]), Set())
+        XCTAssertFalse(detector.hasActiveChildProcess(forParentPIDs: [100]))
+        XCTAssertFalse(detector.hasNewChildProcess(forParentPIDs: [100], excludingBaselinePIDs: []))
+
+        query.update(
+            cliProcesses: [
+                ObservedProcess(
+                    pid: 100,
+                    parentPID: 1,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy"
+                ),
+                ObservedProcess(
+                    pid: 201,
+                    parentPID: 100,
+                    executableName: "aidi-hook-bridge",
+                    executablePath: "/Applications/AIDynamicIsland.app/Contents/MacOS/aidi-hook-bridge"
+                ),
+                ObservedProcess(
+                    pid: 301,
+                    parentPID: 201,
+                    executableName: "zsh",
+                    executablePath: "/bin/zsh"
+                ),
+                ObservedProcess(
+                    pid: 210,
+                    parentPID: 100,
+                    executableName: "sandbox-exec",
+                    executablePath: "/usr/bin/sandbox-exec"
+                ),
+                ObservedProcess(
+                    pid: 310,
+                    parentPID: 210,
+                    executableName: "aidi-hook-bridge",
+                    executablePath: "/Applications/AIDynamicIsland.app/Contents/MacOS/aidi-hook-bridge"
+                ),
+                ObservedProcess(
+                    pid: 410,
+                    parentPID: 310,
+                    executableName: "zsh",
+                    executablePath: "/bin/zsh"
+                )
+            ]
+        )
+
+        XCTAssertEqual(detector.activeChildPIDs(forParentPIDs: [100]), Set([210]))
+        XCTAssertTrue(detector.hasNewChildProcess(forParentPIDs: [100], excludingBaselinePIDs: []))
+    }
+
+    func testActiveChildPIDsHandlesCyclesAndNonPositivePIDsSafely() {
+        let query = StubProcessQuery(
+            cliProcesses: [
+                ObservedProcess(
+                    pid: 100,
+                    parentPID: 100,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy"
+                ),
+                ObservedProcess(
+                    pid: 200,
+                    parentPID: 100,
+                    executableName: "helper-a",
+                    executablePath: "/usr/local/bin/helper-a"
+                ),
+                ObservedProcess(
+                    pid: 300,
+                    parentPID: 200,
+                    executableName: "helper-b",
+                    executablePath: "/usr/local/bin/helper-b"
+                ),
+                ObservedProcess(
+                    pid: 200,
+                    parentPID: 300,
+                    executableName: "helper-a",
+                    executablePath: "/usr/local/bin/helper-a"
+                ),
+                ObservedProcess(
+                    pid: 400,
+                    parentPID: 300,
+                    executableName: "zsh",
+                    executablePath: "/bin/zsh"
+                ),
+                ObservedProcess(
+                    pid: 0,
+                    parentPID: 100,
+                    executableName: "invalid-zero",
+                    executablePath: "/bin/invalid-zero"
+                ),
+                ObservedProcess(
+                    pid: -5,
+                    parentPID: 100,
+                    executableName: "invalid-negative",
+                    executablePath: "/bin/invalid-negative"
+                ),
+                ObservedProcess(
+                    pid: 500,
+                    parentPID: 0,
+                    executableName: "launchd",
+                    executablePath: "/sbin/launchd"
+                )
+            ]
+        )
+
+        let detector = RunningAIDetector(query: query)
+        XCTAssertEqual(detector.activeChildPIDs(forParentPIDs: [100]), Set([200, 300, 400]))
+        XCTAssertEqual(detector.activeChildPIDs(forParentPIDs: [0, -1]), Set())
+    }
 }
