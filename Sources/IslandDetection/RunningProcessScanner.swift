@@ -56,6 +56,13 @@ public struct ObservedProcess: Hashable, Sendable {
 public protocol SystemProcessQuerying: Sendable {
     func runningDesktopApps() -> [ObservedDesktopApp]
     func runningCLIProcesses() -> [ObservedProcess]
+    func processArguments(forPID pid: Int32) -> [String]
+}
+
+public extension SystemProcessQuerying {
+    func processArguments(forPID pid: Int32) -> [String] {
+        []
+    }
 }
 
 public struct MacOSSystemProcessQuery: SystemProcessQuerying {
@@ -94,6 +101,11 @@ public struct MacOSSystemProcessQuery: SystemProcessQuerying {
                 executableName: app.executableURL?.lastPathComponent
             )
         }
+    }
+
+    public func processArguments(forPID pid: Int32) -> [String] {
+        guard pid > 0 else { return [] }
+        return Self.readProcessArgumentsAndEnvironment(pid: pid, includeEnvironment: false).arguments
     }
 
     public func runningCLIProcesses() -> [ObservedProcess] {
@@ -231,7 +243,10 @@ public struct MacOSSystemProcessQuery: SystemProcessQuerying {
         }
     }
 
-    private static func readProcessArgumentsAndEnvironment(pid: Int32) -> (arguments: [String], environment: [String: String]) {
+    private static func readProcessArgumentsAndEnvironment(
+        pid: Int32,
+        includeEnvironment: Bool = true
+    ) -> (arguments: [String], environment: [String: String]) {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var size: Int = 0
         guard Darwin.sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
@@ -269,6 +284,10 @@ public struct MacOSSystemProcessQuery: SystemProcessQuerying {
             }
             args.append(String(decoding: buffer[start..<index], as: UTF8.self))
             index += 1
+        }
+
+        guard includeEnvironment else {
+            return (args, [:])
         }
 
         var environment: [String: String] = [:]
@@ -641,24 +660,247 @@ public struct RunningAIDetector: Sendable {
         return (sessionAgents + serviceAgents).sorted(by: Self.sortAgents)
     }
 
+    public struct CommandExecutionCheck: Sendable {
+        public let toolCallID: String
+        public let dedicatedParentPIDs: Set<Int32>
+        public let baselinePIDs: Set<Int32>
+        public let commandPreview: String
+
+        public init(
+            toolCallID: String,
+            dedicatedParentPIDs: Set<Int32>,
+            baselinePIDs: Set<Int32>,
+            commandPreview: String
+        ) {
+            self.toolCallID = toolCallID
+            self.dedicatedParentPIDs = dedicatedParentPIDs
+            self.baselinePIDs = baselinePIDs
+            self.commandPreview = commandPreview
+        }
+    }
+
+    public func sharedAgyServerPIDs() -> Set<Int32> {
+        Self.sharedAgyServerPIDs(in: query.runningCLIProcesses())
+    }
+
     public func activeChildPIDs(forParentPIDs parentPIDs: Set<Int32>) -> Set<Int32> {
+        activeChildPIDs(forParentPIDs: parentPIDs, includingSharedAgyServers: false)
+    }
+
+    public func activeChildPIDs(
+        forParentPIDs parentPIDs: Set<Int32>,
+        includingSharedAgyServers: Bool
+    ) -> Set<Int32> {
         let validParentPIDs = parentPIDs.filter { $0 > 0 }
-        guard !validParentPIDs.isEmpty else {
+        if !includingSharedAgyServers && validParentPIDs.isEmpty {
             return []
         }
 
+        let allProcesses = query.runningCLIProcesses()
+        let effectiveParentPIDs: Set<Int32>
+        if includingSharedAgyServers {
+            effectiveParentPIDs = validParentPIDs.union(Self.sharedAgyServerPIDs(in: allProcesses))
+        } else {
+            effectiveParentPIDs = validParentPIDs
+        }
+        guard !effectiveParentPIDs.isEmpty else {
+            return []
+        }
+
+        let childrenByPPID = Self.buildChildrenByPPID(from: allProcesses)
+        return Self.descendantPIDs(of: effectiveParentPIDs, childrenByPPID: childrenByPPID)
+    }
+
+    private static let shellExecutableNames: Set<String> = [
+        "sh",
+        "zsh",
+        "bash",
+        "dash",
+        "ksh",
+        "fish"
+    ]
+
+    public static func commandArguments(_ arguments: [String], matchCommandPreview preview: String) -> Bool {
+        guard let cleanedPreview = normalizedCommandPreview(preview) else {
+            return false
+        }
+
+        let normalizedArgs = arguments
+            .map(collapseWhitespace)
+            .filter { !$0.isEmpty }
+        let joined = normalizedArgs.joined(separator: " ")
+        guard !joined.isEmpty else {
+            return false
+        }
+
+        if cleanedPreview.count >= 4 {
+            return joined.contains(cleanedPreview) || joined.localizedCaseInsensitiveContains(cleanedPreview)
+        }
+
+        let executable = normalizedArgs[0]
+        let executableName = (executable as NSString).lastPathComponent
+        if executable == cleanedPreview || executableName == cleanedPreview {
+            return true
+        }
+
+        if let script = shellCommandScript(from: normalizedArgs) {
+            return matchesCommandInShellPosition(script, command: cleanedPreview)
+        }
+        return false
+    }
+
+    public func hasMatchingCommandChildProcess(
+        forSharedServerPIDs serverPIDs: Set<Int32>,
+        excludingBaselinePIDs baseline: Set<Int32>,
+        commandPreview: String
+    ) -> Bool {
+        let validServerPIDs = serverPIDs.filter { $0 > 0 }
+        guard !validServerPIDs.isEmpty,
+              Self.normalizedCommandPreview(commandPreview) != nil else {
+            return false
+        }
+
+        let allProcesses = query.runningCLIProcesses()
+        let childrenByPPID = Self.buildChildrenByPPID(from: allProcesses)
+        let processByPID = Self.buildProcessByPID(from: allProcesses)
+        let candidates = Self.descendantPIDs(of: validServerPIDs, childrenByPPID: childrenByPPID)
+            .subtracting(baseline)
+        guard !candidates.isEmpty else {
+            return false
+        }
+
+        for pid in candidates {
+            let args: [String]
+            if let inlineArgs = processByPID[pid]?.arguments, !inlineArgs.isEmpty {
+                args = inlineArgs
+            } else {
+                args = query.processArguments(forPID: pid)
+            }
+            if Self.commandArguments(args, matchCommandPreview: commandPreview) {
+                return true
+            }
+        }
+        return false
+    }
+
+    public func detectStartedCommandTools(_ checks: [CommandExecutionCheck]) -> [String: Bool] {
+        guard !checks.isEmpty else {
+            return [:]
+        }
+
+        let allProcesses = query.runningCLIProcesses()
+        let childrenByPPID = Self.buildChildrenByPPID(from: allProcesses)
+        let processByPID = Self.buildProcessByPID(from: allProcesses)
+        let serverPIDs = Self.sharedAgyServerPIDs(in: allProcesses)
+        var serverDescendants: Set<Int32>?
+        var fetchedArgsCache: [Int32: [String]] = [:]
+        var results: [String: Bool] = [:]
+        results.reserveCapacity(checks.count)
+
+        for check in checks {
+            let validDedicatedParents = check.dedicatedParentPIDs
+                .filter { $0 > 0 }
+                .subtracting(serverPIDs)
+            if !validDedicatedParents.isEmpty {
+                let descendants = Self.descendantPIDs(
+                    of: validDedicatedParents,
+                    childrenByPPID: childrenByPPID,
+                    stopPIDs: serverPIDs
+                )
+                if !descendants.subtracting(check.baselinePIDs).isEmpty {
+                    results[check.toolCallID] = true
+                    continue
+                }
+            }
+
+            if !serverPIDs.isEmpty, Self.normalizedCommandPreview(check.commandPreview) != nil {
+                let resolvedServerDescendants: Set<Int32>
+                if let cached = serverDescendants {
+                    resolvedServerDescendants = cached
+                } else {
+                    let computed = Self.descendantPIDs(of: serverPIDs, childrenByPPID: childrenByPPID)
+                    serverDescendants = computed
+                    resolvedServerDescendants = computed
+                }
+
+                let candidates = resolvedServerDescendants.subtracting(check.baselinePIDs)
+                var matched = false
+                for pid in candidates {
+                    let args: [String]
+                    if let inlineArgs = processByPID[pid]?.arguments, !inlineArgs.isEmpty {
+                        args = inlineArgs
+                    } else if let cachedArgs = fetchedArgsCache[pid] {
+                        args = cachedArgs
+                    } else {
+                        let queriedArgs = query.processArguments(forPID: pid)
+                        fetchedArgsCache[pid] = queriedArgs
+                        args = queriedArgs
+                    }
+                    if Self.commandArguments(args, matchCommandPreview: check.commandPreview) {
+                        matched = true
+                        break
+                    }
+                }
+                results[check.toolCallID] = matched
+            } else {
+                results[check.toolCallID] = false
+            }
+        }
+
+        return results
+    }
+
+    private static func sharedAgyServerPIDs(in processes: [ObservedProcess]) -> Set<Int32> {
+        var serverPIDs = Set<Int32>()
+        for process in processes {
+            guard process.pid > 0 else {
+                continue
+            }
+            if isExcludedCLIExecutable(process) || process.executablePath.contains(".app/Contents/MacOS/") {
+                continue
+            }
+            guard let entry = InstalledAICatalog.matchCLIAgent(executableName: process.executableName),
+                  entry.id == "agy" else {
+                continue
+            }
+            if firstPositionalSubcommand(in: process.arguments, entryID: "agy") == "server" {
+                serverPIDs.insert(process.pid)
+            }
+        }
+        return serverPIDs
+    }
+
+    private static func buildChildrenByPPID(from processes: [ObservedProcess]) -> [Int32: [ObservedProcess]] {
         var childrenByPPID: [Int32: [ObservedProcess]] = [:]
-        for process in query.runningCLIProcesses() {
+        for process in processes {
             guard let ppid = process.parentPID, ppid > 0 else {
                 continue
             }
             childrenByPPID[ppid, default: []].append(process)
         }
+        return childrenByPPID
+    }
 
-        var visited = parentPIDs
-        var queue = Array(validParentPIDs)
+    private static func buildProcessByPID(from processes: [ObservedProcess]) -> [Int32: ObservedProcess] {
+        var processByPID: [Int32: ObservedProcess] = [:]
+        for process in processes where process.pid > 0 {
+            if let existing = processByPID[process.pid], !existing.arguments.isEmpty {
+                continue
+            }
+            processByPID[process.pid] = process
+        }
+        return processByPID
+    }
+
+    private static func descendantPIDs(
+        of parentPIDs: Set<Int32>,
+        childrenByPPID: [Int32: [ObservedProcess]],
+        stopPIDs: Set<Int32> = []
+    ) -> Set<Int32> {
+        var visited = parentPIDs.union(stopPIDs)
+        var queue = Array(parentPIDs.subtracting(stopPIDs))
         var head = 0
-        var descendantPIDs = Set<Int32>()
+        var descendants = Set<Int32>()
 
         while head < queue.count {
             let currentPID = queue[head]
@@ -672,15 +914,98 @@ public struct RunningAIDetector: Sendable {
                 guard child.pid > 0, visited.insert(child.pid).inserted else {
                     continue
                 }
-                if Self.isExcludedCLIExecutable(child) {
+                if isExcludedCLIExecutable(child) {
                     continue
                 }
-                descendantPIDs.insert(child.pid)
+                descendants.insert(child.pid)
                 queue.append(child.pid)
             }
         }
 
-        return descendantPIDs
+        return descendants
+    }
+
+    private static func collapseWhitespace(_ string: String) -> String {
+        string.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    private static func normalizedCommandPreview(_ preview: String) -> String? {
+        let normalized = collapseWhitespace(preview)
+        guard !normalized.isEmpty else {
+            return nil
+        }
+        let cleaned: String
+        if normalized.count > 10 && normalized.hasSuffix("...") {
+            cleaned = String(normalized.dropLast(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            cleaned = normalized
+        }
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    private static func shellCommandScript(from normalizedArgs: [String]) -> String? {
+        guard normalizedArgs.count >= 3 else {
+            return nil
+        }
+        let executableName = (normalizedArgs[0] as NSString).lastPathComponent.lowercased()
+        guard shellExecutableNames.contains(executableName) else {
+            return nil
+        }
+        var index = 1
+        while index < normalizedArgs.count {
+            let arg = normalizedArgs[index]
+            if arg == "--" {
+                return nil
+            }
+            if arg == "-c" || (arg.hasPrefix("-") && !arg.hasPrefix("--") && arg.contains("c")) {
+                let scriptIndex = index + 1
+                return scriptIndex < normalizedArgs.count ? normalizedArgs[scriptIndex] : nil
+            }
+            index += 1
+        }
+        return nil
+    }
+
+    private static func matchesCommandInShellPosition(_ script: String, command: String) -> Bool {
+        var index = script.startIndex
+        var inCommandPosition = true
+
+        while index < script.endIndex {
+            if inCommandPosition {
+                while index < script.endIndex && script[index].isWhitespace {
+                    index = script.index(after: index)
+                }
+                guard index < script.endIndex else {
+                    return false
+                }
+                let remainder = script[index...]
+                if remainder.hasPrefix(command) {
+                    let afterIndex = script.index(index, offsetBy: command.count)
+                    if afterIndex == script.endIndex {
+                        return true
+                    }
+                    let nextChar = script[afterIndex]
+                    if nextChar.isWhitespace || ";&|><)".contains(nextChar) {
+                        return true
+                    }
+                }
+                inCommandPosition = false
+                continue
+            }
+
+            let remainder = script[index...]
+            if remainder.hasPrefix("&&") || remainder.hasPrefix("||") {
+                index = script.index(index, offsetBy: 2)
+                inCommandPosition = true
+            } else if script[index] == ";" || script[index] == "|" {
+                index = script.index(after: index)
+                inCommandPosition = true
+            } else {
+                index = script.index(after: index)
+            }
+        }
+
+        return false
     }
 
     private static func isExcludedCLIExecutable(_ process: ObservedProcess) -> Bool {

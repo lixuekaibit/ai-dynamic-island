@@ -995,4 +995,407 @@ final class AgyHookTranslatorTests: XCTestCase {
             }
         }
     }
+
+    func testDecodeContinuationActiveAndIntermediateStop() throws {
+        let fixedDate = Date(timeIntervalSince1970: 1_735_000_000)
+
+        let truePayload = #"{"conversationId":"conv-cont-1","hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":true,"continuationActive":true}"#
+        let trueInput = try AgyHookTranslator.decodeInput(from: Data(truePayload.utf8))
+        XCTAssertEqual(trueInput.continuationActive, true)
+        XCTAssertEqual(trueInput.fullyIdle, true)
+
+        let falsePayload = #"{"conversationId":"conv-cont-2","hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":true,"continuationActive":false}"#
+        let falseInput = try AgyHookTranslator.decodeInput(from: Data(falsePayload.utf8))
+        XCTAssertEqual(falseInput.continuationActive, false)
+
+        let absentPayload = #"{"conversationId":"conv-cont-3","hookEventName":"Stop","terminationReason":"NO_TOOL_CALL"}"#
+        let absentInput = try AgyHookTranslator.decodeInput(from: Data(absentPayload.utf8))
+        XCTAssertNil(absentInput.continuationActive)
+
+        // isIntermediateStop matrix
+        let nonIdleOnly = AgyHookInput(
+            conversationId: "conv-mid",
+            terminationReason: "NO_TOOL_CALL",
+            fullyIdle: false
+        )
+        XCTAssertTrue(AgyHookTranslator.isIntermediateStop(nonIdleOnly))
+
+        let continuationWithTrueIdle = AgyHookInput(
+            conversationId: "conv-cont-true",
+            terminationReason: "NO_TOOL_CALL",
+            fullyIdle: true,
+            continuationActive: true
+        )
+        XCTAssertTrue(AgyHookTranslator.isIntermediateStop(continuationWithTrueIdle))
+
+        let continuationWithNilIdle = AgyHookInput(
+            conversationId: "conv-cont-nil",
+            terminationReason: "NO_TOOL_CALL",
+            fullyIdle: nil,
+            continuationActive: true
+        )
+        XCTAssertTrue(AgyHookTranslator.isIntermediateStop(continuationWithNilIdle))
+
+        let completedFalseContinuation = AgyHookInput(
+            conversationId: "conv-done-false",
+            terminationReason: "NO_TOOL_CALL",
+            fullyIdle: true,
+            continuationActive: false
+        )
+        XCTAssertFalse(AgyHookTranslator.isIntermediateStop(completedFalseContinuation))
+
+        let completedNilContinuation = AgyHookInput(
+            conversationId: "conv-done-nil",
+            terminationReason: "NO_TOOL_CALL",
+            fullyIdle: true,
+            continuationActive: nil
+        )
+        XCTAssertFalse(AgyHookTranslator.isIntermediateStop(completedNilContinuation))
+
+        let nonIdleErrorReason = AgyHookInput(
+            conversationId: "conv-mid-err-reason",
+            terminationReason: "ERROR",
+            fullyIdle: false
+        )
+        XCTAssertFalse(AgyHookTranslator.isIntermediateStop(nonIdleErrorReason))
+
+        let nonIdleErrorMessage = AgyHookInput(
+            conversationId: "conv-mid-err-msg",
+            error: "Build crashed",
+            terminationReason: "NO_TOOL_CALL",
+            fullyIdle: false
+        )
+        XCTAssertFalse(AgyHookTranslator.isIntermediateStop(nonIdleErrorMessage))
+
+        let continuationErrorReason = AgyHookInput(
+            conversationId: "conv-cont-err-reason",
+            error: "Fatal error",
+            terminationReason: "ERROR",
+            continuationActive: true
+        )
+        XCTAssertFalse(AgyHookTranslator.isIntermediateStop(continuationErrorReason))
+
+        let continuationErrorMessage = AgyHookInput(
+            conversationId: "conv-cont-err-msg",
+            error: "Socket closed",
+            terminationReason: "NO_TOOL_CALL",
+            continuationActive: true
+        )
+        XCTAssertFalse(AgyHookTranslator.isIntermediateStop(continuationErrorMessage))
+
+        let nonIdleCanceled = AgyHookInput(
+            conversationId: "conv-mid-cancel",
+            terminationReason: "USER_CANCELED",
+            fullyIdle: false
+        )
+        XCTAssertFalse(AgyHookTranslator.isIntermediateStop(nonIdleCanceled))
+
+        let continuationCanceled = AgyHookInput(
+            conversationId: "conv-cont-cancel",
+            terminationReason: "USER_CANCELED",
+            continuationActive: true
+        )
+        XCTAssertFalse(AgyHookTranslator.isIntermediateStop(continuationCanceled))
+
+        // makeAgentInstance + makeCompletionNotice matrix
+        let nonIdleAgent = AgyHookTranslator.makeAgentInstance(from: nonIdleOnly, event: .Stop, now: fixedDate)
+        XCTAssertEqual(nonIdleAgent.status, .running)
+        XCTAssertEqual(nonIdleAgent.subtitle, "等待后台任务完成")
+        XCTAssertNil(AgyHookTranslator.makeCompletionNotice(from: nonIdleOnly, now: fixedDate))
+
+        let continuationAgent = AgyHookTranslator.makeAgentInstance(from: continuationWithTrueIdle, event: .Stop, now: fixedDate)
+        XCTAssertEqual(continuationAgent.status, .running)
+        XCTAssertEqual(continuationAgent.subtitle, "等待后台任务完成")
+        XCTAssertNil(AgyHookTranslator.makeCompletionNotice(from: continuationWithTrueIdle, now: fixedDate))
+
+        let continuationNilIdleAgent = AgyHookTranslator.makeAgentInstance(from: continuationWithNilIdle, event: .Stop, now: fixedDate)
+        XCTAssertEqual(continuationNilIdleAgent.status, .running)
+        XCTAssertEqual(continuationNilIdleAgent.subtitle, "等待后台任务完成")
+        XCTAssertNil(AgyHookTranslator.makeCompletionNotice(from: continuationWithNilIdle, now: fixedDate))
+
+        let nonIdleErrorAgent = AgyHookTranslator.makeAgentInstance(from: nonIdleErrorReason, event: .Stop, now: fixedDate)
+        XCTAssertEqual(nonIdleErrorAgent.status, .error)
+        XCTAssertEqual(AgyHookTranslator.makeCompletionNotice(from: nonIdleErrorReason, now: fixedDate)?.style, .error)
+
+        let nonIdleErrorMsgAgent = AgyHookTranslator.makeAgentInstance(from: nonIdleErrorMessage, event: .Stop, now: fixedDate)
+        XCTAssertEqual(nonIdleErrorMsgAgent.status, .error)
+        XCTAssertEqual(AgyHookTranslator.makeCompletionNotice(from: nonIdleErrorMessage, now: fixedDate)?.style, .error)
+
+        let contErrorAgent = AgyHookTranslator.makeAgentInstance(from: continuationErrorReason, event: .Stop, now: fixedDate)
+        XCTAssertEqual(contErrorAgent.status, .error)
+        XCTAssertEqual(AgyHookTranslator.makeCompletionNotice(from: continuationErrorReason, now: fixedDate)?.style, .error)
+
+        let contErrorMsgAgent = AgyHookTranslator.makeAgentInstance(from: continuationErrorMessage, event: .Stop, now: fixedDate)
+        XCTAssertEqual(contErrorMsgAgent.status, .error)
+        XCTAssertEqual(AgyHookTranslator.makeCompletionNotice(from: continuationErrorMessage, now: fixedDate)?.style, .error)
+
+        let nonIdleCanceledAgent = AgyHookTranslator.makeAgentInstance(from: nonIdleCanceled, event: .Stop, now: fixedDate)
+        XCTAssertEqual(nonIdleCanceledAgent.status, .idle)
+        XCTAssertEqual(nonIdleCanceledAgent.subtitle, "已中断")
+        XCTAssertNil(AgyHookTranslator.makeCompletionNotice(from: nonIdleCanceled, now: fixedDate))
+
+        let completedAgent = AgyHookTranslator.makeAgentInstance(from: completedFalseContinuation, event: .Stop, now: fixedDate)
+        XCTAssertEqual(completedAgent.status, .completed)
+        XCTAssertEqual(completedAgent.subtitle, "NO_TOOL_CALL")
+        XCTAssertEqual(AgyHookTranslator.makeCompletionNotice(from: completedFalseContinuation, now: fixedDate)?.style, .completion)
+    }
+
+    func testUnsandboxedAllowlistAndToolPermissionAlwaysProceedEndToEnd() {
+        let allModes: [ApprovalManagementMode] = [.notifyOnly, .smartManaged, .strict]
+
+        let pushBypass = AgyHookInput(
+            conversationId: "c-unsbx-push",
+            workspacePaths: ["/repo"],
+            cwd: "/repo",
+            toolCall: AgyToolCall(
+                id: "t-up",
+                name: "run_command",
+                args: ["CommandLine": .string("git push origin main"), "BypassSandbox": .bool(true)]
+            )
+        )
+        let pushSandboxed = AgyHookInput(
+            conversationId: "c-sbx-push",
+            workspacePaths: ["/repo"],
+            cwd: "/repo",
+            toolCall: AgyToolCall(
+                id: "t-sp",
+                name: "run_command",
+                args: ["CommandLine": .string("git push origin main"), "BypassSandbox": .bool(false)]
+            )
+        )
+        let mixedCompoundBypass = AgyHookInput(
+            conversationId: "c-unsbx-mixed",
+            workspacePaths: ["/repo"],
+            cwd: "/repo",
+            toolCall: AgyToolCall(
+                id: "t-um",
+                name: "run_command",
+                args: ["CommandLine": .string("git status && git push origin main"), "BypassSandbox": .bool(true)]
+            )
+        )
+        let dynamicPushBypass = AgyHookInput(
+            conversationId: "c-unsbx-dyn",
+            workspacePaths: ["/repo"],
+            cwd: "/repo",
+            toolCall: AgyToolCall(
+                id: "t-ud",
+                name: "run_command",
+                args: ["CommandLine": .string("git push $(whoami)"), "BypassSandbox": .bool(true)]
+            )
+        )
+        let statusBypass = AgyHookInput(
+            conversationId: "c-unsbx-status",
+            workspacePaths: ["/repo"],
+            cwd: "/repo",
+            toolCall: AgyToolCall(
+                id: "t-us",
+                name: "run_command",
+                args: ["CommandLine": .string("git status"), "BypassSandbox": .bool(true)]
+            )
+        )
+        let statusSandboxed = AgyHookInput(
+            conversationId: "c-sbx-status",
+            workspacePaths: ["/repo"],
+            cwd: "/repo",
+            toolCall: AgyToolCall(
+                id: "t-ss",
+                name: "run_command",
+                args: ["CommandLine": .string("git status"), "BypassSandbox": .bool(false)]
+            )
+        )
+        let insideEdit = AgyHookInput(
+            conversationId: "c-edit-in",
+            workspacePaths: ["/repo"],
+            cwd: "/repo",
+            toolCall: AgyToolCall(id: "t-ei", name: "edit_file", args: ["Path": .string("/repo/App.swift")])
+        )
+        let outsideEdit = AgyHookInput(
+            conversationId: "c-edit-out",
+            workspacePaths: ["/repo"],
+            cwd: "/repo",
+            toolCall: AgyToolCall(id: "t-eo", name: "edit_file", args: ["Path": .string("/outside/App.swift")])
+        )
+        let askQuestion = AgyHookInput(
+            conversationId: "c-ask-q",
+            workspacePaths: ["/repo"],
+            cwd: "/repo",
+            toolCall: AgyToolCall(id: "t-aq", name: "ask_question", args: ["question": .string("Proceed?")])
+        )
+
+        let allowUnsandboxedPush = AgyPermissionSettings(allow: ["unsandboxed(git push)"])
+        let allowMixed = AgyPermissionSettings(allow: ["command(git status)", "unsandboxed(git push)"])
+        let askUnsandboxed = AgyPermissionSettings(allow: ["command(git)"], ask: ["unsandboxed(*)"])
+        let alwaysProceed = AgyPermissionSettings.parse(
+            data: Data(#"{"toolPermission":"always-proceed","ask":["unsandboxed(rm -rf)"]}"#.utf8)
+        )
+        let proceedInSandbox = AgyPermissionSettings.parse(
+            data: Data(#"{"toolPermission":"proceed-in-sandbox"}"#.utf8)
+        )
+
+        for mode in allModes {
+            // unsandboxed(git push) allows BypassSandbox: true, not BypassSandbox: false.
+            XCTAssertEqual(
+                AgyHookTranslator.evaluatePreToolUse(input: pushBypass, mode: mode, nativeSettings: allowUnsandboxedPush),
+                .passThrough,
+                "mode=\(mode)"
+            )
+            XCTAssertFalse(
+                AgyHookTranslator.mayRequireTerminalConfirmation(
+                    input: pushBypass,
+                    mode: mode,
+                    nativeSettings: allowUnsandboxedPush
+                ),
+                "mode=\(mode)"
+            )
+            XCTAssertTrue(
+                AgyHookTranslator.mayRequireTerminalConfirmation(
+                    input: pushSandboxed,
+                    mode: mode,
+                    nativeSettings: allowUnsandboxedPush
+                ),
+                "mode=\(mode)"
+            )
+
+            // Mixed compound command allowed when BypassSandbox: true.
+            XCTAssertEqual(
+                AgyHookTranslator.evaluatePreToolUse(input: mixedCompoundBypass, mode: mode, nativeSettings: allowMixed),
+                .passThrough,
+                "mode=\(mode)"
+            )
+            XCTAssertFalse(
+                AgyHookTranslator.mayRequireTerminalConfirmation(
+                    input: mixedCompoundBypass,
+                    mode: mode,
+                    nativeSettings: allowMixed
+                ),
+                "mode=\(mode)"
+            )
+
+            // Dynamic shell construct blocks unsandboxed prefix allow.
+            XCTAssertTrue(
+                AgyHookTranslator.mayRequireTerminalConfirmation(
+                    input: dynamicPushBypass,
+                    mode: mode,
+                    nativeSettings: allowUnsandboxedPush
+                ),
+                "mode=\(mode)"
+            )
+
+            // ask: unsandboxed(*) triggers on BypassSandbox: true, ignored on BypassSandbox: false.
+            XCTAssertTrue(
+                AgyHookTranslator.mayRequireTerminalConfirmation(
+                    input: statusBypass,
+                    mode: mode,
+                    nativeSettings: askUnsandboxed
+                ),
+                "mode=\(mode)"
+            )
+            XCTAssertFalse(
+                AgyHookTranslator.mayRequireTerminalConfirmation(
+                    input: statusSandboxed,
+                    mode: mode,
+                    nativeSettings: askUnsandboxed
+                ),
+                "mode=\(mode)"
+            )
+
+            // toolPermission: "always-proceed" suppresses non-ask alerts while preserving ask_question and explicit ask.
+            XCTAssertFalse(
+                AgyHookTranslator.mayRequireTerminalConfirmation(
+                    input: pushBypass,
+                    mode: mode,
+                    nativeSettings: alwaysProceed
+                ),
+                "mode=\(mode)"
+            )
+            XCTAssertFalse(
+                AgyHookTranslator.mayRequireTerminalConfirmation(
+                    input: outsideEdit,
+                    mode: mode,
+                    nativeSettings: alwaysProceed
+                ),
+                "mode=\(mode)"
+            )
+            if mode != .strict {
+                XCTAssertEqual(
+                    AgyHookTranslator.evaluatePreToolUse(input: pushBypass, mode: mode, nativeSettings: alwaysProceed),
+                    .passThrough,
+                    "mode=\(mode)"
+                )
+            }
+            XCTAssertTrue(
+                AgyHookTranslator.mayRequireTerminalConfirmation(
+                    input: askQuestion,
+                    mode: mode,
+                    nativeSettings: alwaysProceed
+                ),
+                "mode=\(mode)"
+            )
+
+            // toolPermission: "proceed-in-sandbox" allows workspace edit & sandboxed command silently,
+            // while alerting on outside-workspace edit and non-whitelisted BypassSandbox command.
+            XCTAssertEqual(
+                AgyHookTranslator.mayRequireTerminalConfirmation(
+                    input: insideEdit,
+                    mode: mode,
+                    nativeSettings: proceedInSandbox
+                ),
+                mode == .strict,
+                "mode=\(mode)"
+            )
+            XCTAssertEqual(
+                AgyHookTranslator.mayRequireTerminalConfirmation(
+                    input: statusSandboxed,
+                    mode: mode,
+                    nativeSettings: proceedInSandbox
+                ),
+                mode == .strict,
+                "mode=\(mode)"
+            )
+            XCTAssertTrue(
+                AgyHookTranslator.mayRequireTerminalConfirmation(
+                    input: outsideEdit,
+                    mode: mode,
+                    nativeSettings: proceedInSandbox
+                ),
+                "mode=\(mode)"
+            )
+            XCTAssertTrue(
+                AgyHookTranslator.mayRequireTerminalConfirmation(
+                    input: pushBypass,
+                    mode: mode,
+                    nativeSettings: proceedInSandbox
+                ),
+                "mode=\(mode)"
+            )
+        }
+
+        // Explicit ask: unsandboxed(rm -rf) still overrides always-proceed when BypassSandbox: true.
+        let rmBypass = AgyHookInput(
+            conversationId: "c-unsbx-rm",
+            workspacePaths: ["/repo"],
+            cwd: "/repo",
+            toolCall: AgyToolCall(
+                id: "t-ur",
+                name: "run_command",
+                args: ["CommandLine": .string("rm -rf /tmp/x"), "BypassSandbox": .bool(true)]
+            )
+        )
+        XCTAssertTrue(
+            AgyHookTranslator.mayRequireTerminalConfirmation(
+                input: rmBypass,
+                mode: .smartManaged,
+                nativeSettings: alwaysProceed
+            )
+        )
+        if case .requireApproval(let risk, _) = AgyHookTranslator.evaluatePreToolUse(
+            input: rmBypass,
+            mode: .smartManaged,
+            nativeSettings: alwaysProceed
+        ) {
+            XCTAssertEqual(risk, .destructive)
+        } else {
+            XCTFail("Expected explicit unsandboxed ask rule to override always-proceed")
+        }
+    }
 }

@@ -5,6 +5,7 @@ public enum AgyPermissionMode: String, Hashable, Codable, Sendable {
     case acceptEdits = "accept-edits"
     case auto = "auto"
     case plan = "plan"
+    case proceedInSandbox = "proceed-in-sandbox"
     case bypassPermissions = "bypass-permissions"
     case unknown
 
@@ -18,6 +19,8 @@ public enum AgyPermissionMode: String, Hashable, Codable, Sendable {
             return .auto
         case "plan":
             return .plan
+        case "proceed-in-sandbox", "proceed_in_sandbox", "proceedinsandbox":
+            return .proceedInSandbox
         case "bypass-permissions", "bypasspermissions", "bypass_permissions",
              "turbo", "yolo", "dontask", "dont-ask", "dont_ask",
              "always-proceed", "always_proceed":
@@ -462,7 +465,8 @@ public struct AgyPermissionSettings: Equatable, Sendable {
         mcpServer: String? = nil,
         mcpTool: String? = nil,
         workspacePaths: [String] = [],
-        cwd: String? = nil
+        cwd: String? = nil,
+        bypassSandbox: Bool = false
     ) -> AgyPermissionRuleVerdict {
         let context = MatchContext(
             toolName: toolName,
@@ -472,7 +476,8 @@ public struct AgyPermissionSettings: Equatable, Sendable {
             mcpServer: mcpServer,
             mcpTool: mcpTool,
             workspacePaths: workspacePaths,
-            cwd: cwd
+            cwd: cwd,
+            bypassSandbox: bypassSandbox
         )
 
         if matchesList(deny, context: context, listKind: .deny) {
@@ -507,6 +512,7 @@ public struct AgyPermissionSettings: Equatable, Sendable {
         let mcpServer: String?
         let mcpTool: String?
         let baseRoot: String?
+        let bypassSandbox: Bool
 
         init(
             toolName: String,
@@ -516,10 +522,12 @@ public struct AgyPermissionSettings: Equatable, Sendable {
             mcpServer: String?,
             mcpTool: String?,
             workspacePaths: [String],
-            cwd: String?
+            cwd: String?,
+            bypassSandbox: Bool
         ) {
             self.normalizedTool = toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             self.normalizedCommand = AgyPermissionSettings.normalizeCommandText(commandPreview)
+            self.bypassSandbox = bypassSandbox
             if ApprovalRiskClassifier.isCommandTool(normalizedTool) {
                 self.commandSegments = AgyPermissionSettings.splitCommandSegments(commandPreview).map { rawSegment in
                     CommandSegment(
@@ -582,8 +590,10 @@ public struct AgyPermissionSettings: Equatable, Sendable {
         var commandTargets: [String] = []
         for rawRule in rules {
             guard let parsed = parseRule(rawRule) else { continue }
-            if parsed.action == "command" {
+            if parsed.action == "command" || (parsed.action == "unsandboxed" && context.bypassSandbox) {
                 commandTargets.append(parsed.target)
+            } else if parsed.action == "unsandboxed" {
+                continue
             } else if matchesParsedRule(parsed, context: context, listKind: listKind) {
                 return true
             }
@@ -689,6 +699,13 @@ public struct AgyPermissionSettings: Equatable, Sendable {
             }
             return Self.matchesCommandTarget(parsed.target, command: context.normalizedCommand, allowPrefixMatch: true)
 
+        case "unsandboxed":
+            guard ApprovalRiskClassifier.isCommandTool(context.normalizedTool),
+                  context.bypassSandbox else {
+                return false
+            }
+            return Self.matchesCommandTarget(parsed.target, command: context.normalizedCommand, allowPrefixMatch: true)
+
         case "mcp":
             guard ApprovalRiskClassifier.isMCPTool(context.normalizedTool) else {
                 return false
@@ -742,6 +759,8 @@ public struct AgyPermissionSettings: Equatable, Sendable {
         case "command", "run_command", "run_shell_command", "execute_command",
              "bash", "shell", "sh", "zsh":
             return "command"
+        case "unsandboxed":
+            return "unsandboxed"
         case "read_file", "view_file", "list_dir", "grep_search",
              "find_by_name", "glob", "grep":
             return "read_file"
@@ -1217,22 +1236,22 @@ public struct AgyPermissionSettings: Equatable, Sendable {
         }
 
         // Resolve mode in specificity order: permissions > userSettings.permissions > userSettings > top-level.
-        if let permissions, let parsed = parseMode(from: permissions, keys: ["defaultMode", "permissionMode", "mode"]) {
+        if let permissions, let parsed = parseMode(from: permissions, keys: ["defaultMode", "permissionMode", "approvalMode", "toolPermission", "mode"]) {
             mode = parsed
             hasExplicitMode = true
         }
         if !hasExplicitMode, let userPermissions,
-           let parsed = parseMode(from: userPermissions, keys: ["defaultMode", "permissionMode", "mode"]) {
+           let parsed = parseMode(from: userPermissions, keys: ["defaultMode", "permissionMode", "approvalMode", "toolPermission", "mode"]) {
             mode = parsed
             hasExplicitMode = true
         }
         if !hasExplicitMode, let userSettings,
-           let parsed = parseMode(from: userSettings, keys: ["permissionMode", "defaultMode", "approvalMode", "mode"]) {
+           let parsed = parseMode(from: userSettings, keys: ["permissionMode", "defaultMode", "approvalMode", "toolPermission", "mode"]) {
             mode = parsed
             hasExplicitMode = true
         }
         if !hasExplicitMode,
-           let parsed = parseMode(from: dict, keys: ["permissionMode", "defaultMode"]) {
+           let parsed = parseMode(from: dict, keys: ["permissionMode", "defaultMode", "approvalMode", "toolPermission", "mode"]) {
             mode = parsed
             hasExplicitMode = true
         }

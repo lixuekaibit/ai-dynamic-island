@@ -1563,4 +1563,405 @@ final class SmartManagedApprovalTests: XCTestCase {
             }
         }
     }
+
+    func testToolPermissionModesAlwaysProceedProceedInSandboxAndRequestReview() {
+        let workspace = "/tmp/ws-tool-perm"
+        let allModes: [ApprovalManagementMode] = [.notifyOnly, .smartManaged, .strict]
+
+        let alwaysProceed = AgyPermissionSettings.parse(
+            data: Data(#"{"toolPermission":"always-proceed","ask":["command(deploy-prod)"]}"#.utf8)
+        )
+        let proceedInSandbox = AgyPermissionSettings.parse(
+            data: Data(#"{"toolPermission":"proceed-in-sandbox"}"#.utf8)
+        )
+        let requestReview = AgyPermissionSettings.parse(
+            data: Data(#"{"toolPermission":"request-review"}"#.utf8)
+        )
+
+        XCTAssertEqual(alwaysProceed.permissionMode, .bypassPermissions)
+        XCTAssertEqual(proceedInSandbox.permissionMode, .proceedInSandbox)
+        XCTAssertEqual(requestReview.permissionMode, .defaultMode)
+
+        let insideEdit = ToolCallContext(
+            toolName: "edit_file",
+            commandPreview: "\(workspace)/Sources/App.swift",
+            targetPath: "\(workspace)/Sources/App.swift",
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let outsideEdit = ToolCallContext(
+            toolName: "edit_file",
+            commandPreview: "/outside/Secret.swift",
+            targetPath: "/outside/Secret.swift",
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let sandboxedCmd = ToolCallContext(
+            toolName: "run_command",
+            commandPreview: "swift test",
+            bypassSandbox: false,
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let bypassCmd = ToolCallContext(
+            toolName: "run_command",
+            commandPreview: "git push origin main",
+            bypassSandbox: true,
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let askQuestion = ToolCallContext(
+            toolName: "ask_question",
+            commandPreview: "Continue?",
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let explicitAskCmd = ToolCallContext(
+            toolName: "run_command",
+            commandPreview: "deploy-prod --force",
+            bypassSandbox: false,
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+
+        for mode in allModes {
+            // always-proceed suppresses non-ask tool alerts while keeping ask_question and explicit ask rules.
+            for ctx in [insideEdit, outsideEdit, sandboxedCmd, bypassCmd] {
+                XCTAssertFalse(
+                    ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                        ctx,
+                        mode: mode,
+                        nativeSettings: alwaysProceed
+                    ),
+                    "always-proceed should suppress \(ctx.toolName) mode=\(mode)"
+                )
+                if mode != .strict {
+                    XCTAssertEqual(
+                        ToolApprovalEvaluator.evaluate(ctx, mode: mode, nativeSettings: alwaysProceed),
+                        .passThrough,
+                        "mode=\(mode)"
+                    )
+                }
+            }
+            XCTAssertTrue(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    askQuestion,
+                    mode: mode,
+                    nativeSettings: alwaysProceed
+                ),
+                "mode=\(mode)"
+            )
+            XCTAssertTrue(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    explicitAskCmd,
+                    mode: mode,
+                    nativeSettings: alwaysProceed
+                ),
+                "mode=\(mode)"
+            )
+
+            // proceed-in-sandbox allows workspace edit_file and sandboxed run_command silently (except strict mode).
+            XCTAssertEqual(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    insideEdit,
+                    mode: mode,
+                    nativeSettings: proceedInSandbox
+                ),
+                mode == .strict,
+                "mode=\(mode)"
+            )
+            XCTAssertEqual(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    sandboxedCmd,
+                    mode: mode,
+                    nativeSettings: proceedInSandbox
+                ),
+                mode == .strict,
+                "mode=\(mode)"
+            )
+            if mode == .strict {
+                if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
+                    insideEdit,
+                    mode: mode,
+                    nativeSettings: proceedInSandbox
+                ) {
+                    XCTAssertEqual(risk, .fileWrite)
+                } else {
+                    XCTFail("Expected strict mode to intercept insideEdit in proceedInSandbox")
+                }
+            } else {
+                XCTAssertEqual(
+                    ToolApprovalEvaluator.evaluate(insideEdit, mode: mode, nativeSettings: proceedInSandbox),
+                    .passThrough,
+                    "mode=\(mode)"
+                )
+                XCTAssertEqual(
+                    ToolApprovalEvaluator.evaluate(sandboxedCmd, mode: mode, nativeSettings: proceedInSandbox),
+                    .passThrough,
+                    "mode=\(mode)"
+                )
+            }
+
+            // proceed-in-sandbox still alerts on outside-workspace edit_file and non-whitelisted bypass command.
+            XCTAssertTrue(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    outsideEdit,
+                    mode: mode,
+                    nativeSettings: proceedInSandbox
+                ),
+                "mode=\(mode)"
+            )
+            XCTAssertTrue(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    bypassCmd,
+                    mode: mode,
+                    nativeSettings: proceedInSandbox
+                ),
+                "mode=\(mode)"
+            )
+            if mode != .notifyOnly {
+                if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
+                    outsideEdit,
+                    mode: mode,
+                    nativeSettings: proceedInSandbox
+                ) {
+                    XCTAssertEqual(risk, .fileWrite)
+                } else {
+                    XCTFail("Expected outsideEdit to require approval in proceedInSandbox mode=\(mode)")
+                }
+                if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
+                    bypassCmd,
+                    mode: mode,
+                    nativeSettings: proceedInSandbox
+                ) {
+                    XCTAssertEqual(risk, .externalPush)
+                } else {
+                    XCTFail("Expected bypassCmd to require approval in proceedInSandbox mode=\(mode)")
+                }
+            }
+
+            // request-review behaves like defaultMode (workspace edit_file requires confirmation).
+            XCTAssertTrue(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    insideEdit,
+                    mode: mode,
+                    nativeSettings: requestReview
+                ),
+                "mode=\(mode)"
+            )
+            if mode != .notifyOnly {
+                if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
+                    insideEdit,
+                    mode: mode,
+                    nativeSettings: requestReview
+                ) {
+                    XCTAssertEqual(risk, .fileWrite)
+                } else {
+                    XCTFail("Expected request-review to require approval for insideEdit mode=\(mode)")
+                }
+            }
+        }
+    }
+
+    func testUnsandboxedRulesInToolApprovalEvaluator() {
+        let workspace = "/tmp/ws-unsandboxed"
+        let allModes: [ApprovalManagementMode] = [.notifyOnly, .smartManaged, .strict]
+
+        let pushBypass = ToolCallContext(
+            toolName: "run_command",
+            commandPreview: "git push origin main",
+            bypassSandbox: true,
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let pushSandboxed = ToolCallContext(
+            toolName: "run_command",
+            commandPreview: "git push origin main",
+            bypassSandbox: false,
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let statusBypass = ToolCallContext(
+            toolName: "run_command",
+            commandPreview: "git status",
+            bypassSandbox: true,
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let statusSandboxed = ToolCallContext(
+            toolName: "run_command",
+            commandPreview: "git status",
+            bypassSandbox: false,
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let rmBypass = ToolCallContext(
+            toolName: "run_command",
+            commandPreview: "rm -rf /tmp/x",
+            bypassSandbox: true,
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let rmSandboxed = ToolCallContext(
+            toolName: "run_command",
+            commandPreview: "rm -rf /tmp/x",
+            bypassSandbox: false,
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let mixedCompoundBypass = ToolCallContext(
+            toolName: "run_command",
+            commandPreview: "git status && git push origin main",
+            bypassSandbox: true,
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let mixedCompoundSandboxed = ToolCallContext(
+            toolName: "run_command",
+            commandPreview: "git status && git push origin main",
+            bypassSandbox: false,
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let dynamicPushBypass = ToolCallContext(
+            toolName: "run_command",
+            commandPreview: "git push $(whoami)",
+            bypassSandbox: true,
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+
+        let allowPush = AgyPermissionSettings(allow: ["unsandboxed(git push)"])
+        let askUnsandboxed = AgyPermissionSettings(allow: ["command(git)"], ask: ["unsandboxed(*)"])
+        let denyRmRf = AgyPermissionSettings(deny: ["unsandboxed(rm -rf)"])
+        let allowMixed = AgyPermissionSettings(allow: ["command(git status)", "unsandboxed(git push)"])
+
+        for mode in allModes {
+            // allow: unsandboxed(git push) suppresses BypassSandbox: true across all modes, not sandboxed calls.
+            XCTAssertEqual(
+                ToolApprovalEvaluator.evaluate(pushBypass, mode: mode, nativeSettings: allowPush),
+                .passThrough,
+                "mode=\(mode)"
+            )
+            XCTAssertFalse(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(pushBypass, mode: mode, nativeSettings: allowPush),
+                "mode=\(mode)"
+            )
+            XCTAssertTrue(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(pushSandboxed, mode: mode, nativeSettings: allowPush),
+                "mode=\(mode)"
+            )
+            if mode != .notifyOnly {
+                if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
+                    pushSandboxed,
+                    mode: mode,
+                    nativeSettings: allowPush
+                ) {
+                    XCTAssertEqual(risk, .externalPush)
+                } else {
+                    XCTFail("Expected sandboxed git push not to match unsandboxed allow in mode=\(mode)")
+                }
+            }
+
+            // ask: unsandboxed(*) triggers on BypassSandbox: true even with command(git) allow, ignored when false.
+            XCTAssertTrue(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(statusBypass, mode: mode, nativeSettings: askUnsandboxed),
+                "mode=\(mode)"
+            )
+            XCTAssertFalse(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    statusSandboxed,
+                    mode: mode,
+                    nativeSettings: askUnsandboxed
+                ),
+                "mode=\(mode)"
+            )
+            XCTAssertEqual(
+                ToolApprovalEvaluator.evaluate(statusSandboxed, mode: mode, nativeSettings: askUnsandboxed),
+                .passThrough,
+                "mode=\(mode)"
+            )
+            if mode != .notifyOnly {
+                if case .requireApproval = ToolApprovalEvaluator.evaluate(
+                    statusBypass,
+                    mode: mode,
+                    nativeSettings: askUnsandboxed
+                ) {
+                    // expected
+                } else {
+                    XCTFail("Expected ask unsandboxed(*) to override command(git) in mode=\(mode)")
+                }
+            }
+
+            // deny: unsandboxed(rm -rf) denies when BypassSandbox: true, ignored when false.
+            XCTAssertEqual(
+                ToolApprovalEvaluator.evaluate(rmBypass, mode: mode, nativeSettings: denyRmRf),
+                .passThrough,
+                "mode=\(mode)"
+            )
+            XCTAssertFalse(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(rmBypass, mode: mode, nativeSettings: denyRmRf),
+                "mode=\(mode)"
+            )
+            XCTAssertTrue(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(rmSandboxed, mode: mode, nativeSettings: denyRmRf),
+                "mode=\(mode)"
+            )
+            if mode != .notifyOnly {
+                if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
+                    rmSandboxed,
+                    mode: mode,
+                    nativeSettings: denyRmRf
+                ) {
+                    XCTAssertEqual(risk, .destructive)
+                } else {
+                    XCTFail("Expected sandboxed rm -rf to ignore unsandboxed deny in mode=\(mode)")
+                }
+            }
+
+            // Mixed compound command with command(git status) + unsandboxed(git push).
+            XCTAssertEqual(
+                ToolApprovalEvaluator.evaluate(mixedCompoundBypass, mode: mode, nativeSettings: allowMixed),
+                .passThrough,
+                "mode=\(mode)"
+            )
+            XCTAssertFalse(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    mixedCompoundBypass,
+                    mode: mode,
+                    nativeSettings: allowMixed
+                ),
+                "mode=\(mode)"
+            )
+            XCTAssertTrue(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    mixedCompoundSandboxed,
+                    mode: mode,
+                    nativeSettings: allowMixed
+                ),
+                "mode=\(mode)"
+            )
+
+            // Dynamic shell construct disables prefix allow for unsandboxed(git push).
+            XCTAssertTrue(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    dynamicPushBypass,
+                    mode: mode,
+                    nativeSettings: allowPush
+                ),
+                "mode=\(mode)"
+            )
+            if mode != .notifyOnly {
+                if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
+                    dynamicPushBypass,
+                    mode: mode,
+                    nativeSettings: allowPush
+                ) {
+                    XCTAssertEqual(risk, .externalPush)
+                } else {
+                    XCTFail("Expected dynamic shell construct to defeat unsandboxed prefix allow in mode=\(mode)")
+                }
+            }
+        }
+    }
 }

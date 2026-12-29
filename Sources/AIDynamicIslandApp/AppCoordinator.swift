@@ -1288,9 +1288,10 @@ public final class AppCoordinator: NSObject {
                 explicitPID: event.agentPID,
                 workingDirectory: event.workingDirectory
             )
-            if !parentPIDs.isEmpty {
-                baselineChildPIDs = processDetector.activeChildPIDs(forParentPIDs: parentPIDs)
-            }
+            baselineChildPIDs = processDetector.activeChildPIDs(
+                forParentPIDs: parentPIDs,
+                includingSharedAgyServers: true
+            )
         }
         store.handleToolActivity(event, baselineChildPIDs: baselineChildPIDs)
         syncStallWatchdogTask()
@@ -1325,26 +1326,28 @@ public final class AppCoordinator: NSObject {
     private func evaluateInFlightToolStalls() async {
         var newChildByToolCallID: [String: Bool] = [:]
         if store.hasInFlightCommandTool {
-            var checks: [(toolCallID: String, parentPIDs: Set<Int32>, baseline: Set<Int32>)] = []
+            var checks: [RunningAIDetector.CommandExecutionCheck] = []
             for record in store.inFlightTools.values where record.isCommandTool && !record.observedChildProcess {
                 let parentPIDs = candidateParentPIDs(
                     agentID: record.agentID,
                     explicitPID: record.agentPID,
                     workingDirectory: record.workingDirectory
                 )
-                checks.append((record.toolCallID, parentPIDs, record.baselineChildPIDs))
-            }
-            let detector = self.processDetector
-            newChildByToolCallID = await Task.detached(priority: .utility) {
-                var results: [String: Bool] = [:]
-                for check in checks {
-                    results[check.toolCallID] = detector.hasNewChildProcess(
-                        forParentPIDs: check.parentPIDs,
-                        excludingBaselinePIDs: check.baseline
+                checks.append(
+                    RunningAIDetector.CommandExecutionCheck(
+                        toolCallID: record.toolCallID,
+                        dedicatedParentPIDs: parentPIDs,
+                        baselinePIDs: record.baselineChildPIDs,
+                        commandPreview: record.preview
                     )
-                }
-                return results
-            }.value
+                )
+            }
+            if !checks.isEmpty {
+                let detector = self.processDetector
+                newChildByToolCallID = await Task.detached(priority: .utility) {
+                    detector.detectStartedCommandTools(checks)
+                }.value
+            }
         }
 
         _ = store.detectStalledTools(
@@ -1391,13 +1394,6 @@ public final class AppCoordinator: NSObject {
             }
         }
 
-        if pids.isEmpty {
-            for fallback in allFallbackAgy {
-                if let pid = fallback.processIdentifier {
-                    pids.insert(pid)
-                }
-            }
-        }
         return pids
     }
 
