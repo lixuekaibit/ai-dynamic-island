@@ -8,18 +8,23 @@ private final class StubProcessQuery: SystemProcessQuerying, @unchecked Sendable
     private let lock = NSLock()
     private var desktopApps: [ObservedDesktopApp]
     private var cliProcesses: [ObservedProcess]
+    private var argumentsByPID: [Int32: [String]]
+    private var processArgumentLookups: [Int32: Int] = [:]
 
     init(
         desktopApps: [ObservedDesktopApp] = [],
-        cliProcesses: [ObservedProcess] = []
+        cliProcesses: [ObservedProcess] = [],
+        argumentsByPID: [Int32: [String]] = [:]
     ) {
         self.desktopApps = desktopApps
         self.cliProcesses = cliProcesses
+        self.argumentsByPID = argumentsByPID
     }
 
     func update(
         desktopApps: [ObservedDesktopApp]? = nil,
-        cliProcesses: [ObservedProcess]? = nil
+        cliProcesses: [ObservedProcess]? = nil,
+        argumentsByPID: [Int32: [String]]? = nil
     ) {
         lock.lock()
         defer { lock.unlock() }
@@ -28,6 +33,9 @@ private final class StubProcessQuery: SystemProcessQuerying, @unchecked Sendable
         }
         if let cliProcesses {
             self.cliProcesses = cliProcesses
+        }
+        if let argumentsByPID {
+            self.argumentsByPID = argumentsByPID
         }
     }
 
@@ -41,6 +49,19 @@ private final class StubProcessQuery: SystemProcessQuerying, @unchecked Sendable
         lock.lock()
         defer { lock.unlock() }
         return cliProcesses
+    }
+
+    func processArguments(forPID pid: Int32) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        processArgumentLookups[pid, default: 0] += 1
+        return argumentsByPID[pid] ?? []
+    }
+
+    func argumentLookupCount(forPID pid: Int32) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return processArgumentLookups[pid] ?? 0
     }
 }
 
@@ -1349,5 +1370,398 @@ final class IslandDetectionTests: XCTestCase {
         let detector = RunningAIDetector(query: query)
         XCTAssertEqual(detector.activeChildPIDs(forParentPIDs: [100]), Set([200, 300, 400]))
         XCTAssertEqual(detector.activeChildPIDs(forParentPIDs: [0, -1]), Set())
+    }
+
+    func testSharedAgyServerPIDsMatchesOnlyDaemonServerProcesses() {
+        let query = StubProcessQuery(
+            cliProcesses: [
+                ObservedProcess(
+                    pid: 1001,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["/Users/dev/.local/bin/agy", "--log-file=/Users/dev/.gemini/daemon/cli-server.log", "server", "run"]
+                ),
+                ObservedProcess(
+                    pid: 1002,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["agy", "--log-file", "/tmp/cli-server.log", "server", "run"]
+                ),
+                ObservedProcess(
+                    pid: 1003,
+                    executableName: "agy.1797957813389169000.old",
+                    executablePath: "/Users/dev/.local/bin/agy.1797957813389169000.old",
+                    arguments: ["agy", "server", "run"]
+                ),
+                ObservedProcess(
+                    pid: 1004,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["agy"]
+                ),
+                ObservedProcess(
+                    pid: 1005,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["agy", "usage", "--json"]
+                ),
+                ObservedProcess(
+                    pid: 1006,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["agy", "agentview"]
+                ),
+                ObservedProcess(
+                    pid: 1007,
+                    executableName: "agy",
+                    executablePath: "/Applications/Antigravity.app/Contents/MacOS/agy",
+                    arguments: ["agy", "server", "run"]
+                ),
+                ObservedProcess(
+                    pid: 1008,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["agy", "--project", "server"]
+                )
+            ]
+        )
+
+        let detector = RunningAIDetector(query: query)
+        XCTAssertEqual(detector.sharedAgyServerPIDs(), Set([1001, 1002, 1003]))
+        XCTAssertEqual(
+            detector.activeChildPIDs(forParentPIDs: [], includingSharedAgyServers: true),
+            Set()
+        )
+    }
+
+    func testCommandArgumentsMatchesPreviewRulesAndAvoidsShortCommandFalsePositives() {
+        XCTAssertTrue(
+            RunningAIDetector.commandArguments(
+                ["/bin/zsh", "-c", "python3 workflow_cli.py wt-verify --conv-id abc"],
+                matchCommandPreview: "python3 workflow_cli.py wt-verify --conv-id abc"
+            )
+        )
+        XCTAssertTrue(
+            RunningAIDetector.commandArguments(
+                ["/bin/zsh", "-c", "cd /repo &&   swift   test\n--filter Foo"],
+                matchCommandPreview: "swift test --filter Foo"
+            )
+        )
+
+        let fullCommand = "python3 /Users/dev/workspace/ai-dynamic-island/scripts/workflow_cli.py wt-verify --worktree /Users/dev/workspace/ai-dynamic-island/.worktrees/feature --conv-id 123456"
+        let truncatedPreview = String(fullCommand.prefix(140)) + "..."
+        XCTAssertTrue(
+            RunningAIDetector.commandArguments(
+                ["/bin/zsh", "-c", fullCommand],
+                matchCommandPreview: truncatedPreview
+            )
+        )
+
+        XCTAssertFalse(
+            RunningAIDetector.commandArguments(
+                ["/usr/bin/lsof", "-i"],
+                matchCommandPreview: "ls"
+            )
+        )
+        XCTAssertFalse(
+            RunningAIDetector.commandArguments(
+                ["/bin/zsh", "-c", "lsof"],
+                matchCommandPreview: "ls"
+            )
+        )
+        XCTAssertTrue(
+            RunningAIDetector.commandArguments(
+                ["/bin/zsh", "-c", "ls"],
+                matchCommandPreview: "ls"
+            )
+        )
+        XCTAssertTrue(
+            RunningAIDetector.commandArguments(
+                ["/bin/zsh", "-c", "ls; pwd"],
+                matchCommandPreview: "ls"
+            )
+        )
+        XCTAssertTrue(
+            RunningAIDetector.commandArguments(
+                ["/bin/zsh", "-c", "cd /tmp && ls"],
+                matchCommandPreview: "ls"
+            )
+        )
+        XCTAssertFalse(
+            RunningAIDetector.commandArguments(
+                ["/bin/zsh", "-c", "echo hi"],
+                matchCommandPreview: "   "
+            )
+        )
+        XCTAssertFalse(
+            RunningAIDetector.commandArguments(
+                ["/bin/zsh", "-c", "echo hi"],
+                matchCommandPreview: ""
+            )
+        )
+        XCTAssertFalse(
+            RunningAIDetector.commandArguments(
+                [],
+                matchCommandPreview: "swift test"
+            )
+        )
+    }
+
+    func testDetectStartedCommandToolsSharedServerIsolationMatchingAndPruning() {
+        let serverPID: Int32 = 500
+        let baselineChildPID: Int32 = 510
+        let query = StubProcessQuery(
+            cliProcesses: [
+                ObservedProcess(
+                    pid: serverPID,
+                    parentPID: 1,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["/Users/dev/.local/bin/agy", "--log-file=/tmp/cli-server.log", "server", "run"]
+                ),
+                ObservedProcess(
+                    pid: baselineChildPID,
+                    parentPID: serverPID,
+                    executableName: "zsh",
+                    executablePath: "/bin/zsh",
+                    arguments: ["/bin/zsh", "-c", "python3 workflow_cli.py wt-verify --conv-id conv-a"]
+                )
+            ]
+        )
+
+        let detector = RunningAIDetector(query: query)
+        let baseline = detector.activeChildPIDs(forParentPIDs: [], includingSharedAgyServers: true)
+        XCTAssertEqual(baseline, Set([baselineChildPID]))
+
+        let checkA = RunningAIDetector.CommandExecutionCheck(
+            toolCallID: "tool-a",
+            dedicatedParentPIDs: [],
+            baselinePIDs: baseline,
+            commandPreview: "python3 workflow_cli.py wt-verify"
+        )
+        let checkA2 = RunningAIDetector.CommandExecutionCheck(
+            toolCallID: "tool-a2",
+            dedicatedParentPIDs: [],
+            baselinePIDs: baseline,
+            commandPreview: "python3 workflow_cli.py wt-verify --conv-id conv-a"
+        )
+
+        // Baseline child under agy server must not satisfy either check.
+        XCTAssertEqual(
+            detector.detectStartedCommandTools([checkA]),
+            ["tool-a": false]
+        )
+        XCTAssertFalse(
+            detector.hasMatchingCommandChildProcess(
+                forSharedServerPIDs: [serverPID],
+                excludingBaselinePIDs: baseline,
+                commandPreview: "python3 workflow_cli.py wt-verify"
+            )
+        )
+
+        // Conversation B spawns `swift test` and aidi-hook-bridge carries A's command:
+        // neither should falsely match Conversation A.
+        query.update(
+            cliProcesses: [
+                ObservedProcess(
+                    pid: serverPID,
+                    parentPID: 1,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["/Users/dev/.local/bin/agy", "--log-file=/tmp/cli-server.log", "server", "run"]
+                ),
+                ObservedProcess(
+                    pid: baselineChildPID,
+                    parentPID: serverPID,
+                    executableName: "zsh",
+                    executablePath: "/bin/zsh",
+                    arguments: ["/bin/zsh", "-c", "python3 workflow_cli.py wt-verify --conv-id conv-a"]
+                ),
+                ObservedProcess(
+                    pid: 520,
+                    parentPID: serverPID,
+                    executableName: "zsh",
+                    executablePath: "/bin/zsh",
+                    arguments: []
+                ),
+                ObservedProcess(
+                    pid: 530,
+                    parentPID: serverPID,
+                    executableName: "aidi-hook-bridge",
+                    executablePath: "/Applications/AIDynamicIsland.app/Contents/MacOS/aidi-hook-bridge",
+                    arguments: ["aidi-hook-bridge", "python3 workflow_cli.py wt-verify --conv-id conv-a"]
+                ),
+                ObservedProcess(
+                    pid: 531,
+                    parentPID: 530,
+                    executableName: "zsh",
+                    executablePath: "/bin/zsh",
+                    arguments: ["/bin/zsh", "-c", "python3 workflow_cli.py wt-verify --conv-id conv-a"]
+                )
+            ],
+            argumentsByPID: [
+                520: ["/bin/zsh", "-c", "swift test"]
+            ]
+        )
+
+        XCTAssertEqual(
+            detector.detectStartedCommandTools([checkA, checkA2]),
+            ["tool-a": false, "tool-a2": false]
+        )
+        // Multiple checks in one sweep should cache processArguments(forPID:) per PID.
+        XCTAssertEqual(query.argumentLookupCount(forPID: 520), 1)
+        XCTAssertFalse(
+            detector.hasMatchingCommandChildProcess(
+                forSharedServerPIDs: [serverPID],
+                excludingBaselinePIDs: baseline,
+                commandPreview: "python3 workflow_cli.py wt-verify"
+            )
+        )
+
+        // Conversation A spawns sandbox-exec -> zsh (with queried argv fallback).
+        query.update(
+            cliProcesses: [
+                ObservedProcess(
+                    pid: serverPID,
+                    parentPID: 1,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["/Users/dev/.local/bin/agy", "--log-file=/tmp/cli-server.log", "server", "run"]
+                ),
+                ObservedProcess(
+                    pid: 520,
+                    parentPID: serverPID,
+                    executableName: "zsh",
+                    executablePath: "/bin/zsh",
+                    arguments: ["/bin/zsh", "-c", "swift test"]
+                ),
+                ObservedProcess(
+                    pid: 540,
+                    parentPID: serverPID,
+                    executableName: "sandbox-exec",
+                    executablePath: "/usr/bin/sandbox-exec",
+                    arguments: []
+                ),
+                ObservedProcess(
+                    pid: 541,
+                    parentPID: 540,
+                    executableName: "zsh",
+                    executablePath: "/bin/zsh",
+                    arguments: []
+                )
+            ],
+            argumentsByPID: [
+                540: ["/usr/bin/sandbox-exec", "-f", "/tmp/profile"],
+                541: ["/bin/zsh", "-c", "python3 workflow_cli.py wt-verify --conv-id conv-a"]
+            ]
+        )
+
+        XCTAssertEqual(
+            detector.detectStartedCommandTools([checkA]),
+            ["tool-a": true]
+        )
+        XCTAssertTrue(
+            detector.hasMatchingCommandChildProcess(
+                forSharedServerPIDs: [serverPID],
+                excludingBaselinePIDs: baseline,
+                commandPreview: "python3 workflow_cli.py wt-verify"
+            )
+        )
+
+        // Inline ObservedProcess.arguments match also succeeds without querying processArguments.
+        query.update(
+            cliProcesses: [
+                ObservedProcess(
+                    pid: serverPID,
+                    parentPID: 1,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["/Users/dev/.local/bin/agy", "--log-file=/tmp/cli-server.log", "server", "run"]
+                ),
+                ObservedProcess(
+                    pid: 550,
+                    parentPID: serverPID,
+                    executableName: "sandbox-exec",
+                    executablePath: "/usr/bin/sandbox-exec",
+                    arguments: ["/usr/bin/sandbox-exec", "-f", "/tmp/profile"]
+                ),
+                ObservedProcess(
+                    pid: 551,
+                    parentPID: 550,
+                    executableName: "zsh",
+                    executablePath: "/bin/zsh",
+                    arguments: ["/bin/zsh", "-c", "python3 workflow_cli.py wt-verify --conv-id conv-a"]
+                )
+            ],
+            argumentsByPID: [:]
+        )
+
+        XCTAssertEqual(
+            detector.detectStartedCommandTools([checkA]),
+            ["tool-a": true]
+        )
+        XCTAssertEqual(query.argumentLookupCount(forPID: 551), 0)
+    }
+
+    func testDetectStartedCommandToolsFallsThroughFromIdleDedicatedParentToSharedServer() {
+        let tuiPID: Int32 = 100
+        let serverPID: Int32 = 500
+        let query = StubProcessQuery(
+            cliProcesses: [
+                ObservedProcess(
+                    pid: tuiPID,
+                    parentPID: 1,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["agy"]
+                ),
+                ObservedProcess(
+                    pid: serverPID,
+                    parentPID: 1,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["/Users/dev/.local/bin/agy", "--log-file=/tmp/cli-server.log", "server", "run"]
+                )
+            ]
+        )
+        let detector = RunningAIDetector(query: query)
+        let baseline = detector.activeChildPIDs(forParentPIDs: [tuiPID], includingSharedAgyServers: true)
+        let check = RunningAIDetector.CommandExecutionCheck(
+            toolCallID: "tool-tui-plus-server",
+            dedicatedParentPIDs: [tuiPID],
+            baselinePIDs: baseline,
+            commandPreview: "python3 workflow_cli.py wt-verify"
+        )
+
+        XCTAssertEqual(detector.detectStartedCommandTools([check]), ["tool-tui-plus-server": false])
+
+        // TUI itself stays idle, while agy server spawns the matching command.
+        query.update(
+            cliProcesses: [
+                ObservedProcess(
+                    pid: tuiPID,
+                    parentPID: 1,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["agy"]
+                ),
+                ObservedProcess(
+                    pid: serverPID,
+                    parentPID: 1,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["/Users/dev/.local/bin/agy", "--log-file=/tmp/cli-server.log", "server", "run"]
+                ),
+                ObservedProcess(
+                    pid: 560,
+                    parentPID: serverPID,
+                    executableName: "zsh",
+                    executablePath: "/bin/zsh",
+                    arguments: ["/bin/zsh", "-c", "python3 workflow_cli.py wt-verify --conv-id conv-a"]
+                )
+            ]
+        )
+
+        XCTAssertEqual(detector.detectStartedCommandTools([check]), ["tool-tui-plus-server": true])
     }
 }
