@@ -1469,9 +1469,39 @@ final class IslandDetectionTests: XCTestCase {
                 matchCommandPreview: "ls"
             )
         )
+        XCTAssertFalse(
+            RunningAIDetector.commandArguments(
+                ["zsh", "-c", "echo ls"],
+                matchCommandPreview: "ls"
+            )
+        )
+        XCTAssertFalse(
+            RunningAIDetector.commandArguments(
+                ["node", "script.js", "--conv", "id"],
+                matchCommandPreview: "id"
+            )
+        )
+        XCTAssertFalse(
+            RunningAIDetector.commandArguments(
+                ["zsh", "-c", "echo hi > cat"],
+                matchCommandPreview: "cat"
+            )
+        )
         XCTAssertTrue(
             RunningAIDetector.commandArguments(
-                ["/bin/zsh", "-c", "ls"],
+                ["zsh", "-c", "cd /tmp && ls; echo done"],
+                matchCommandPreview: "ls"
+            )
+        )
+        XCTAssertTrue(
+            RunningAIDetector.commandArguments(
+                ["zsh", "-c", "ls"],
+                matchCommandPreview: "ls"
+            )
+        )
+        XCTAssertTrue(
+            RunningAIDetector.commandArguments(
+                ["/bin/ls", "-la"],
                 matchCommandPreview: "ls"
             )
         )
@@ -1763,5 +1793,74 @@ final class IslandDetectionTests: XCTestCase {
         )
 
         XCTAssertEqual(detector.detectStartedCommandTools([check]), ["tool-tui-plus-server": true])
+    }
+
+    func testDetectStartedCommandToolsStopsDedicatedTraversalAtSharedAgyServer() {
+        let tuiPID: Int32 = 100
+        let serverPID: Int32 = 500
+        let query = StubProcessQuery(
+            cliProcesses: [
+                ObservedProcess(
+                    pid: tuiPID,
+                    parentPID: 1,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["agy"]
+                ),
+                ObservedProcess(
+                    pid: serverPID,
+                    parentPID: tuiPID,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["/Users/dev/.local/bin/agy", "--log-file=/tmp/cli-server.log", "server", "run"]
+                ),
+                ObservedProcess(
+                    pid: 560,
+                    parentPID: serverPID,
+                    executableName: "zsh",
+                    executablePath: "/bin/zsh",
+                    arguments: ["/bin/zsh", "-c", "swift test"]
+                )
+            ]
+        )
+        let detector = RunningAIDetector(query: query)
+        let check = RunningAIDetector.CommandExecutionCheck(
+            toolCallID: "tool-ancestor-tui",
+            dedicatedParentPIDs: [tuiPID],
+            baselinePIDs: [],
+            commandPreview: "python3 workflow_cli.py wt-verify"
+        )
+
+        // Even though serverPID is a child of tuiPID, traversal must stop at serverPID
+        // so unrelated server children cannot bypass argv matching.
+        XCTAssertEqual(detector.detectStartedCommandTools([check]), ["tool-ancestor-tui": false])
+
+        // A matching command under serverPID still resolves to true via argv matching.
+        query.update(
+            cliProcesses: [
+                ObservedProcess(
+                    pid: tuiPID,
+                    parentPID: 1,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["agy"]
+                ),
+                ObservedProcess(
+                    pid: serverPID,
+                    parentPID: tuiPID,
+                    executableName: "agy",
+                    executablePath: "/Users/dev/.local/bin/agy",
+                    arguments: ["/Users/dev/.local/bin/agy", "--log-file=/tmp/cli-server.log", "server", "run"]
+                ),
+                ObservedProcess(
+                    pid: 561,
+                    parentPID: serverPID,
+                    executableName: "zsh",
+                    executablePath: "/bin/zsh",
+                    arguments: ["/bin/zsh", "-c", "python3 workflow_cli.py wt-verify --conv-id conv-a"]
+                )
+            ]
+        )
+        XCTAssertEqual(detector.detectStartedCommandTools([check]), ["tool-ancestor-tui": true])
     }
 }

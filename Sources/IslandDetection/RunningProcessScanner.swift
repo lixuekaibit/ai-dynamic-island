@@ -105,7 +105,7 @@ public struct MacOSSystemProcessQuery: SystemProcessQuerying {
 
     public func processArguments(forPID pid: Int32) -> [String] {
         guard pid > 0 else { return [] }
-        return Self.readProcessArgumentsAndEnvironment(pid: pid).arguments
+        return Self.readProcessArgumentsAndEnvironment(pid: pid, includeEnvironment: false).arguments
     }
 
     public func runningCLIProcesses() -> [ObservedProcess] {
@@ -243,7 +243,10 @@ public struct MacOSSystemProcessQuery: SystemProcessQuerying {
         }
     }
 
-    private static func readProcessArgumentsAndEnvironment(pid: Int32) -> (arguments: [String], environment: [String: String]) {
+    private static func readProcessArgumentsAndEnvironment(
+        pid: Int32,
+        includeEnvironment: Bool = true
+    ) -> (arguments: [String], environment: [String: String]) {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var size: Int = 0
         guard Darwin.sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
@@ -281,6 +284,10 @@ public struct MacOSSystemProcessQuery: SystemProcessQuerying {
             }
             args.append(String(decoding: buffer[start..<index], as: UTF8.self))
             index += 1
+        }
+
+        guard includeEnvironment else {
+            return (args, [:])
         }
 
         var environment: [String: String] = [:]
@@ -704,6 +711,15 @@ public struct RunningAIDetector: Sendable {
         return Self.descendantPIDs(of: effectiveParentPIDs, childrenByPPID: childrenByPPID)
     }
 
+    private static let shellExecutableNames: Set<String> = [
+        "sh",
+        "zsh",
+        "bash",
+        "dash",
+        "ksh",
+        "fish"
+    ]
+
     public static func commandArguments(_ arguments: [String], matchCommandPreview preview: String) -> Bool {
         guard let cleanedPreview = normalizedCommandPreview(preview) else {
             return false
@@ -718,22 +734,19 @@ public struct RunningAIDetector: Sendable {
         }
 
         if cleanedPreview.count >= 4 {
-            if normalizedArgs.contains(where: { $0 == cleanedPreview || $0.contains(cleanedPreview) }) {
-                return true
-            }
-            if joined.contains(cleanedPreview) {
-                return true
-            }
-            if normalizedArgs.contains(where: { $0.localizedCaseInsensitiveContains(cleanedPreview) }) {
-                return true
-            }
-            return joined.localizedCaseInsensitiveContains(cleanedPreview)
+            return joined.contains(cleanedPreview) || joined.localizedCaseInsensitiveContains(cleanedPreview)
         }
 
-        if normalizedArgs.contains(where: { $0 == cleanedPreview || hasWordBoundedPrefix($0, prefix: cleanedPreview) }) {
+        let executable = normalizedArgs[0]
+        let executableName = (executable as NSString).lastPathComponent
+        if executable == cleanedPreview || executableName == cleanedPreview {
             return true
         }
-        return joined == cleanedPreview || joined.hasSuffix(" " + cleanedPreview)
+
+        if let script = shellCommandScript(from: normalizedArgs) {
+            return matchesCommandInShellPosition(script, command: cleanedPreview)
+        }
+        return false
     }
 
     public func hasMatchingCommandChildProcess(
@@ -785,11 +798,14 @@ public struct RunningAIDetector: Sendable {
         results.reserveCapacity(checks.count)
 
         for check in checks {
-            let validDedicatedParents = check.dedicatedParentPIDs.filter { $0 > 0 }
+            let validDedicatedParents = check.dedicatedParentPIDs
+                .filter { $0 > 0 }
+                .subtracting(serverPIDs)
             if !validDedicatedParents.isEmpty {
                 let descendants = Self.descendantPIDs(
                     of: validDedicatedParents,
-                    childrenByPPID: childrenByPPID
+                    childrenByPPID: childrenByPPID,
+                    stopPIDs: serverPIDs
                 )
                 if !descendants.subtracting(check.baselinePIDs).isEmpty {
                     results[check.toolCallID] = true
@@ -878,10 +894,11 @@ public struct RunningAIDetector: Sendable {
 
     private static func descendantPIDs(
         of parentPIDs: Set<Int32>,
-        childrenByPPID: [Int32: [ObservedProcess]]
+        childrenByPPID: [Int32: [ObservedProcess]],
+        stopPIDs: Set<Int32> = []
     ) -> Set<Int32> {
-        var visited = parentPIDs
-        var queue = Array(parentPIDs)
+        var visited = parentPIDs.union(stopPIDs)
+        var queue = Array(parentPIDs.subtracting(stopPIDs))
         var head = 0
         var descendants = Set<Int32>()
 
@@ -926,16 +943,69 @@ public struct RunningAIDetector: Sendable {
         return cleaned.isEmpty ? nil : cleaned
     }
 
-    private static func hasWordBoundedPrefix(_ text: String, prefix: String) -> Bool {
-        guard text.hasPrefix(prefix) else {
-            return false
+    private static func shellCommandScript(from normalizedArgs: [String]) -> String? {
+        guard normalizedArgs.count >= 3 else {
+            return nil
         }
-        if text.count == prefix.count {
-            return true
+        let executableName = (normalizedArgs[0] as NSString).lastPathComponent.lowercased()
+        guard shellExecutableNames.contains(executableName) else {
+            return nil
         }
-        let nextIndex = text.index(text.startIndex, offsetBy: prefix.count)
-        let nextChar = text[nextIndex]
-        return nextChar.isWhitespace || ";|&)>".contains(nextChar)
+        var index = 1
+        while index < normalizedArgs.count {
+            let arg = normalizedArgs[index]
+            if arg == "--" {
+                return nil
+            }
+            if arg == "-c" || (arg.hasPrefix("-") && !arg.hasPrefix("--") && arg.contains("c")) {
+                let scriptIndex = index + 1
+                return scriptIndex < normalizedArgs.count ? normalizedArgs[scriptIndex] : nil
+            }
+            index += 1
+        }
+        return nil
+    }
+
+    private static func matchesCommandInShellPosition(_ script: String, command: String) -> Bool {
+        var index = script.startIndex
+        var inCommandPosition = true
+
+        while index < script.endIndex {
+            if inCommandPosition {
+                while index < script.endIndex && script[index].isWhitespace {
+                    index = script.index(after: index)
+                }
+                guard index < script.endIndex else {
+                    return false
+                }
+                let remainder = script[index...]
+                if remainder.hasPrefix(command) {
+                    let afterIndex = script.index(index, offsetBy: command.count)
+                    if afterIndex == script.endIndex {
+                        return true
+                    }
+                    let nextChar = script[afterIndex]
+                    if nextChar.isWhitespace || ";&|><)".contains(nextChar) {
+                        return true
+                    }
+                }
+                inCommandPosition = false
+                continue
+            }
+
+            let remainder = script[index...]
+            if remainder.hasPrefix("&&") || remainder.hasPrefix("||") {
+                index = script.index(index, offsetBy: 2)
+                inCommandPosition = true
+            } else if script[index] == ";" || script[index] == "|" {
+                index = script.index(after: index)
+                inCommandPosition = true
+            } else {
+                index = script.index(after: index)
+            }
+        }
+
+        return false
     }
 
     private static func isExcludedCLIExecutable(_ process: ObservedProcess) -> Bool {
