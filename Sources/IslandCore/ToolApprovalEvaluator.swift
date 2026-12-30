@@ -145,13 +145,16 @@ public enum ToolApprovalEvaluator {
                     : .shellCommand
                 return .requireApproval(riskLevel: effectiveRisk, reason: "请求跳出沙箱执行命令")
             }
-            if risk == .destructive {
-                return .requireApproval(riskLevel: .destructive, reason: "高风险破坏性终端命令")
-            }
-            if risk == .externalPush {
-                return .requireApproval(riskLevel: .externalPush, reason: "外部推送或网络发布命令")
-            }
             if nativeSettings.terminalSandboxEnabled == false {
+                if risk == .destructive {
+                    return .requireApproval(riskLevel: .destructive, reason: "高风险破坏性终端命令")
+                }
+                if risk == .externalPush {
+                    return .requireApproval(riskLevel: .externalPush, reason: "外部推送或网络发布命令")
+                }
+                if nativeSettings.permissionMode == .auto && mode != .strict {
+                    return .passThrough
+                }
                 return .requireApproval(riskLevel: .shellCommand, reason: "终端沙箱已关闭，需确认执行命令")
             }
             if mode == .strict {
@@ -254,11 +257,19 @@ public enum ToolApprovalEvaluator {
         }
 
         if ApprovalRiskClassifier.isCommandTool(normalizedTool) {
-            if context.bypassSandbox
-                || risk == .destructive
-                || risk == .externalPush
-                || nativeSettings.terminalSandboxEnabled == false
-                || mode == .strict {
+            if context.bypassSandbox {
+                return true
+            }
+            if nativeSettings.terminalSandboxEnabled == false {
+                if risk == .destructive || risk == .externalPush {
+                    return true
+                }
+                if nativeSettings.permissionMode == .auto && mode != .strict {
+                    return false
+                }
+                return true
+            }
+            if mode == .strict {
                 return true
             }
             return false

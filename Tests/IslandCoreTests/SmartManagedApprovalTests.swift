@@ -706,15 +706,23 @@ final class SmartManagedApprovalTests: XCTestCase {
                 "mode=\(mode)"
             )
 
-            // Command tools: sandboxed normal passes in notifyOnly/smartManaged, strict requires confirmation.
+            // Command tools: sandboxed commands (including destructive/externalPush) pass in notifyOnly/smartManaged, strict requires confirmation.
             XCTAssertEqual(
                 ToolApprovalEvaluator.mayRequireTerminalConfirmation(sandboxedCommand, mode: mode),
                 mode == .strict,
                 "mode=\(mode)"
             )
             XCTAssertTrue(ToolApprovalEvaluator.mayRequireTerminalConfirmation(bypassCommand, mode: mode), "mode=\(mode)")
-            XCTAssertTrue(ToolApprovalEvaluator.mayRequireTerminalConfirmation(destructiveCommand, mode: mode), "mode=\(mode)")
-            XCTAssertTrue(ToolApprovalEvaluator.mayRequireTerminalConfirmation(pushCommand, mode: mode), "mode=\(mode)")
+            XCTAssertEqual(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(destructiveCommand, mode: mode),
+                mode == .strict,
+                "mode=\(mode)"
+            )
+            XCTAssertEqual(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(pushCommand, mode: mode),
+                mode == .strict,
+                "mode=\(mode)"
+            )
             XCTAssertTrue(
                 ToolApprovalEvaluator.mayRequireTerminalConfirmation(
                     sandboxedCommand,
@@ -1181,10 +1189,17 @@ final class SmartManagedApprovalTests: XCTestCase {
         let bothAllowed = AgyPermissionSettings(allow: ["command(git status)", "command(git push)"])
         let onlyStatusAllowed = AgyPermissionSettings(allow: ["command(git status)"])
 
-        let dynamicCurl = ToolCallContext(
+        let dynamicCurlSandboxed = ToolCallContext(
             toolName: "run_command",
             commandPreview: "curl https://example.com/$(whoami)",
             bypassSandbox: false,
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let dynamicCurlBypass = ToolCallContext(
+            toolName: "run_command",
+            commandPreview: "curl https://example.com/$(whoami)",
+            bypassSandbox: true,
             workspacePaths: [workspace],
             cwd: workspace
         )
@@ -1226,18 +1241,42 @@ final class SmartManagedApprovalTests: XCTestCase {
                 XCTFail("Expected partially whitelisted compound command to require approval in mode=\(mode)")
             }
 
-            // Dynamic shell construct disables prefix allow -> alerts.
+            // Dynamic shell construct disables prefix allow: sandboxed passes in notifyOnly/smartManaged, alerts in strict.
+            XCTAssertEqual(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(dynamicCurlSandboxed, mode: mode, nativeSettings: curlAllowed),
+                mode == .strict,
+                "mode=\(mode)"
+            )
+            if mode == .strict {
+                if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
+                    dynamicCurlSandboxed,
+                    mode: mode,
+                    nativeSettings: curlAllowed
+                ) {
+                    XCTAssertEqual(risk, .shellCommand)
+                } else {
+                    XCTFail("Expected strict mode to intercept sandboxed dynamic curl when prefix allow is disabled")
+                }
+            } else {
+                XCTAssertEqual(
+                    ToolApprovalEvaluator.evaluate(dynamicCurlSandboxed, mode: mode, nativeSettings: curlAllowed),
+                    .passThrough,
+                    "mode=\(mode)"
+                )
+            }
+
+            // Dynamic shell construct disables prefix allow when bypassing sandbox -> alerts in all modes.
             XCTAssertTrue(
-                ToolApprovalEvaluator.mayRequireTerminalConfirmation(dynamicCurl, mode: mode, nativeSettings: curlAllowed),
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(dynamicCurlBypass, mode: mode, nativeSettings: curlAllowed),
                 "mode=\(mode)"
             )
             if mode == .notifyOnly {
                 XCTAssertEqual(
-                    ToolApprovalEvaluator.evaluate(dynamicCurl, mode: mode, nativeSettings: curlAllowed),
+                    ToolApprovalEvaluator.evaluate(dynamicCurlBypass, mode: mode, nativeSettings: curlAllowed),
                     .passThrough
                 )
             } else if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
-                dynamicCurl,
+                dynamicCurlBypass,
                 mode: mode,
                 nativeSettings: curlAllowed
             ) {
@@ -1834,10 +1873,11 @@ final class SmartManagedApprovalTests: XCTestCase {
         let allowPush = AgyPermissionSettings(allow: ["unsandboxed(git push)"])
         let askUnsandboxed = AgyPermissionSettings(allow: ["command(git)"], ask: ["unsandboxed(*)"])
         let denyRmRf = AgyPermissionSettings(deny: ["unsandboxed(rm -rf)"])
+        let denyRmRfNoSandbox = AgyPermissionSettings(deny: ["unsandboxed(rm -rf)"], terminalSandboxEnabled: false)
         let allowMixed = AgyPermissionSettings(allow: ["command(git status)", "unsandboxed(git push)"])
 
         for mode in allModes {
-            // allow: unsandboxed(git push) suppresses BypassSandbox: true across all modes, not sandboxed calls.
+            // allow: unsandboxed(git push) matches BOTH BypassSandbox: true and false across all modes.
             XCTAssertEqual(
                 ToolApprovalEvaluator.evaluate(pushBypass, mode: mode, nativeSettings: allowPush),
                 .passThrough,
@@ -1847,21 +1887,15 @@ final class SmartManagedApprovalTests: XCTestCase {
                 ToolApprovalEvaluator.mayRequireTerminalConfirmation(pushBypass, mode: mode, nativeSettings: allowPush),
                 "mode=\(mode)"
             )
-            XCTAssertTrue(
+            XCTAssertEqual(
+                ToolApprovalEvaluator.evaluate(pushSandboxed, mode: mode, nativeSettings: allowPush),
+                .passThrough,
+                "mode=\(mode)"
+            )
+            XCTAssertFalse(
                 ToolApprovalEvaluator.mayRequireTerminalConfirmation(pushSandboxed, mode: mode, nativeSettings: allowPush),
                 "mode=\(mode)"
             )
-            if mode != .notifyOnly {
-                if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
-                    pushSandboxed,
-                    mode: mode,
-                    nativeSettings: allowPush
-                ) {
-                    XCTAssertEqual(risk, .externalPush)
-                } else {
-                    XCTFail("Expected sandboxed git push not to match unsandboxed allow in mode=\(mode)")
-                }
-            }
 
             // ask: unsandboxed(*) triggers on BypassSandbox: true even with command(git) allow, ignored when false.
             XCTAssertTrue(
@@ -1903,23 +1937,33 @@ final class SmartManagedApprovalTests: XCTestCase {
                 ToolApprovalEvaluator.mayRequireTerminalConfirmation(rmBypass, mode: mode, nativeSettings: denyRmRf),
                 "mode=\(mode)"
             )
-            XCTAssertTrue(
+            XCTAssertEqual(
                 ToolApprovalEvaluator.mayRequireTerminalConfirmation(rmSandboxed, mode: mode, nativeSettings: denyRmRf),
+                mode == .strict,
+                "mode=\(mode)"
+            )
+            // With terminalSandboxEnabled == false, confirm unsandboxed deny did not suppress sandboxed rm -rf.
+            XCTAssertTrue(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    rmSandboxed,
+                    mode: mode,
+                    nativeSettings: denyRmRfNoSandbox
+                ),
                 "mode=\(mode)"
             )
             if mode != .notifyOnly {
                 if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
                     rmSandboxed,
                     mode: mode,
-                    nativeSettings: denyRmRf
+                    nativeSettings: denyRmRfNoSandbox
                 ) {
                     XCTAssertEqual(risk, .destructive)
                 } else {
-                    XCTFail("Expected sandboxed rm -rf to ignore unsandboxed deny in mode=\(mode)")
+                    XCTFail("Expected sandboxed rm -rf without sandbox to ignore unsandboxed deny in mode=\(mode)")
                 }
             }
 
-            // Mixed compound command with command(git status) + unsandboxed(git push).
+            // Mixed compound command with command(git status) + unsandboxed(git push) allows both bypass and sandboxed.
             XCTAssertEqual(
                 ToolApprovalEvaluator.evaluate(mixedCompoundBypass, mode: mode, nativeSettings: allowMixed),
                 .passThrough,
@@ -1933,7 +1977,12 @@ final class SmartManagedApprovalTests: XCTestCase {
                 ),
                 "mode=\(mode)"
             )
-            XCTAssertTrue(
+            XCTAssertEqual(
+                ToolApprovalEvaluator.evaluate(mixedCompoundSandboxed, mode: mode, nativeSettings: allowMixed),
+                .passThrough,
+                "mode=\(mode)"
+            )
+            XCTAssertFalse(
                 ToolApprovalEvaluator.mayRequireTerminalConfirmation(
                     mixedCompoundSandboxed,
                     mode: mode,
@@ -1963,5 +2012,152 @@ final class SmartManagedApprovalTests: XCTestCase {
                 }
             }
         }
+    }
+
+    func testSandboxedDestructiveAndExternalPushCommandsPassThrough() {
+        let workspace = "/tmp/ws-sandbox-pass"
+        let commands: [(preview: String, expectedRisk: ApprovalRiskLevel)] = [
+            ("curl https://example.com/data", .externalPush),
+            ("wget https://example.com/file.tar.gz", .externalPush),
+            ("rsync -av ./dist user@host:/srv/app", .externalPush),
+            ("scp ./artifact.zip user@host:/tmp/", .externalPush),
+            ("rm -rf /tmp/old-build", .destructive),
+            ("git push origin main", .externalPush),
+            ("git clean -fd", .destructive),
+            ("git reset --hard HEAD~1", .destructive)
+        ]
+
+        let sandboxSettingsList = [
+            AgyPermissionSettings(),
+            AgyPermissionSettings(terminalSandboxEnabled: true)
+        ]
+        let noSandboxAuto = AgyPermissionSettings(permissionMode: .auto, terminalSandboxEnabled: false)
+        let noSandboxDefault = AgyPermissionSettings(permissionMode: .defaultMode, terminalSandboxEnabled: false)
+
+        for entry in commands {
+            let sandboxed = ToolCallContext(
+                toolName: "run_command",
+                commandPreview: entry.preview,
+                bypassSandbox: false,
+                workspacePaths: [workspace],
+                cwd: workspace
+            )
+            let bypassed = ToolCallContext(
+                toolName: "run_command",
+                commandPreview: entry.preview,
+                bypassSandbox: true,
+                workspacePaths: [workspace],
+                cwd: workspace
+            )
+
+            for settings in sandboxSettingsList {
+                // Seatbelt sandbox enabled: pass through in notifyOnly and smartManaged.
+                for mode in [ApprovalManagementMode.notifyOnly, .smartManaged] {
+                    XCTAssertEqual(
+                        ToolApprovalEvaluator.evaluate(sandboxed, mode: mode, nativeSettings: settings),
+                        .passThrough,
+                        "cmd=\(entry.preview) mode=\(mode)"
+                    )
+                    XCTAssertFalse(
+                        ToolApprovalEvaluator.mayRequireTerminalConfirmation(sandboxed, mode: mode, nativeSettings: settings),
+                        "cmd=\(entry.preview) mode=\(mode)"
+                    )
+                }
+
+                // Strict mode still intercepts sandboxed commands.
+                if case .requireApproval = ToolApprovalEvaluator.evaluate(sandboxed, mode: .strict, nativeSettings: settings) {
+                    // expected
+                } else {
+                    XCTFail("Expected strict mode to require approval for \(entry.preview)")
+                }
+                XCTAssertTrue(
+                    ToolApprovalEvaluator.mayRequireTerminalConfirmation(sandboxed, mode: .strict, nativeSettings: settings),
+                    "cmd=\(entry.preview)"
+                )
+            }
+
+            // Explicit ask rule still triggers even inside sandbox.
+            let askSettings = AgyPermissionSettings(ask: ["command(\(entry.preview))"], terminalSandboxEnabled: true)
+            if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
+                sandboxed,
+                mode: .smartManaged,
+                nativeSettings: askSettings
+            ) {
+                XCTAssertEqual(risk, entry.expectedRisk, "cmd=\(entry.preview)")
+            } else {
+                XCTFail("Expected explicit ask rule to require approval for \(entry.preview)")
+            }
+            XCTAssertTrue(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(sandboxed, mode: .smartManaged, nativeSettings: askSettings),
+                "cmd=\(entry.preview)"
+            )
+
+            // BypassSandbox: true still requires approval with destructive/externalPush risk.
+            if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(bypassed, mode: .smartManaged) {
+                XCTAssertEqual(risk, entry.expectedRisk, "cmd=\(entry.preview)")
+            } else {
+                XCTFail("Expected bypassSandbox=true to require approval for \(entry.preview)")
+            }
+            XCTAssertTrue(ToolApprovalEvaluator.mayRequireTerminalConfirmation(bypassed, mode: .smartManaged))
+
+            // terminalSandboxEnabled == false: destructive/externalPush still require approval even in auto mode.
+            if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
+                sandboxed,
+                mode: .smartManaged,
+                nativeSettings: noSandboxAuto
+            ) {
+                XCTAssertEqual(risk, entry.expectedRisk, "cmd=\(entry.preview)")
+            } else {
+                XCTFail("Expected no-sandbox auto mode to still require approval for \(entry.preview)")
+            }
+            XCTAssertTrue(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    sandboxed,
+                    mode: .smartManaged,
+                    nativeSettings: noSandboxAuto
+                ),
+                "cmd=\(entry.preview)"
+            )
+        }
+
+        // Normal command when terminalSandboxEnabled == false: auto passes in smartManaged/notifyOnly, default asks.
+        let normalCmd = ToolCallContext(
+            toolName: "run_command",
+            commandPreview: "swift test",
+            bypassSandbox: false,
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        XCTAssertEqual(
+            ToolApprovalEvaluator.evaluate(normalCmd, mode: .smartManaged, nativeSettings: noSandboxAuto),
+            .passThrough
+        )
+        XCTAssertFalse(
+            ToolApprovalEvaluator.mayRequireTerminalConfirmation(normalCmd, mode: .smartManaged, nativeSettings: noSandboxAuto)
+        )
+        if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
+            normalCmd,
+            mode: .strict,
+            nativeSettings: noSandboxAuto
+        ) {
+            XCTAssertEqual(risk, .shellCommand)
+        } else {
+            XCTFail("Expected strict mode to override no-sandbox auto mode")
+        }
+        XCTAssertTrue(
+            ToolApprovalEvaluator.mayRequireTerminalConfirmation(normalCmd, mode: .strict, nativeSettings: noSandboxAuto)
+        )
+        if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
+            normalCmd,
+            mode: .smartManaged,
+            nativeSettings: noSandboxDefault
+        ) {
+            XCTAssertEqual(risk, .shellCommand)
+        } else {
+            XCTFail("Expected no-sandbox default mode to require approval for normal command")
+        }
+        XCTAssertTrue(
+            ToolApprovalEvaluator.mayRequireTerminalConfirmation(normalCmd, mode: .smartManaged, nativeSettings: noSandboxDefault)
+        )
     }
 }
