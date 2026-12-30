@@ -5,6 +5,7 @@ import IslandCore
 @MainActor
 public final class WindowFocusActivator {
     public static let preferredTerminalBundleIdentifiers: [String] = [
+        "so.stencil.tern",
         "com.mitchellh.ghostty",
         "com.googlecode.iterm2",
         "com.apple.Terminal",
@@ -21,6 +22,8 @@ public final class WindowFocusActivator {
         }
 
         switch normalized {
+        case "tern", "so.stencil.tern":
+            return "so.stencil.tern"
         case "ghostty":
             return "com.mitchellh.ghostty"
         case "iterm2", "iterm", "iterm.app":
@@ -76,53 +79,72 @@ public final class WindowFocusActivator {
         return false
     }
 
-    private func focusMultiplexerPaneIfNeeded(_ terminalInfo: TerminalSessionInfo?) {
-        guard let multiplexer = terminalInfo?.multiplexer?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased(),
-              let paneID = terminalInfo?.paneID?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
+    public nonisolated static func focusArguments(
+        for terminalInfo: TerminalSessionInfo?
+    ) -> (executableKind: String, arguments: [String])? {
+        guard let paneID = terminalInfo?.paneID?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
               !paneID.isEmpty else {
-            return
+            return nil
         }
 
+        let multiplexer = terminalInfo?.multiplexer?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let terminalApp = terminalInfo?.terminalApp?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
+        if multiplexer == "tern" {
+            return (executableKind: "tern", arguments: ["focus", paneID])
+        }
         if multiplexer == "zellij" {
             guard let session = terminalInfo?.multiplexerSession?
                 .trimmingCharacters(in: .whitespacesAndNewlines),
                   !session.isEmpty else {
-                return
+                return nil
             }
-
-            Task.detached(priority: .userInitiated) {
-                guard let executable = LiveTerminalMetadataResolver.resolveZellijExecutable() else {
-                    return
-                }
-                _ = LiveTerminalMetadataResolver.runCommand(
-                    executable: executable,
-                    arguments: ["-s", session, "action", "focus-pane-id", paneID],
-                    timeout: LiveTerminalMetadataResolver.defaultCommandTimeout
-                )
-            }
-        } else if multiplexer == "tmux" {
+            return (executableKind: "zellij", arguments: ["-s", session, "action", "focus-pane-id", paneID])
+        }
+        if multiplexer == "tmux" {
             let session = terminalInfo?.multiplexerSession?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let arguments: [String]
             if let session, session.hasPrefix("/") {
-                arguments = ["-S", session, "select-pane", "-t", paneID]
-            } else {
-                arguments = ["select-pane", "-t", paneID]
+                return (executableKind: "tmux", arguments: ["-S", session, "select-pane", "-t", paneID])
             }
+            return (executableKind: "tmux", arguments: ["select-pane", "-t", paneID])
+        }
+        if terminalApp == "tern" || terminalApp == "so.stencil.tern" {
+            return (executableKind: "tern", arguments: ["focus", paneID])
+        }
+        return nil
+    }
 
-            Task.detached(priority: .userInitiated) {
-                guard let executable = LiveTerminalMetadataResolver.resolveTmuxExecutable() else {
-                    return
-                }
-                _ = LiveTerminalMetadataResolver.runCommand(
-                    executable: executable,
-                    arguments: arguments,
-                    timeout: LiveTerminalMetadataResolver.defaultCommandTimeout
-                )
+    private func focusMultiplexerPaneIfNeeded(_ terminalInfo: TerminalSessionInfo?) {
+        guard let focusCommand = Self.focusArguments(for: terminalInfo) else {
+            return
+        }
+
+        Task.detached(priority: .userInitiated) {
+            let executable: String?
+            switch focusCommand.executableKind {
+            case "tern":
+                executable = LiveTerminalMetadataResolver.resolveTernExecutable()
+            case "zellij":
+                executable = LiveTerminalMetadataResolver.resolveZellijExecutable()
+            case "tmux":
+                executable = LiveTerminalMetadataResolver.resolveTmuxExecutable()
+            default:
+                executable = nil
             }
+            guard let executable else {
+                return
+            }
+            _ = LiveTerminalMetadataResolver.runCommand(
+                executable: executable,
+                arguments: focusCommand.arguments,
+                timeout: LiveTerminalMetadataResolver.defaultCommandTimeout
+            )
         }
     }
 
