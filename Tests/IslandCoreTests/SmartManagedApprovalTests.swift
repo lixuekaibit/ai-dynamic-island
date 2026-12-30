@@ -339,23 +339,45 @@ final class SmartManagedApprovalTests: XCTestCase {
         )
         state.handleToolActivity(readEvent)
 
-        // Before 1.5s threshold: no stall notice
+        // Zero-FP policy: read_file never fires a timer-based stall notice.
         XCTAssertTrue(state.detectStalledTools(now: fixedDate.addingTimeInterval(1.0)).isEmpty)
+        XCTAssertTrue(state.detectStalledTools(now: fixedDate.addingTimeInterval(1.6)).isEmpty)
+        XCTAssertTrue(state.detectStalledTools(now: fixedDate.addingTimeInterval(10.0)).isEmpty)
+        XCTAssertTrue(state.extensionNotices.isEmpty)
 
-        // After 1.5s threshold: persistent stall notice generated and presented
+        // ask_question DOES emit a persistent terminal-wait notice after 1.5s and clears on finish.
+        let askEvent = ToolActivityEvent(
+            toolCallID: "tc-ask-stall",
+            agentID: "agy:conv-ask",
+            agentName: "agy CLI",
+            company: .google,
+            conversationID: "conv-ask",
+            toolName: "ask_question",
+            preview: "Proceed with release?",
+            agentPID: 61054,
+            phase: .started,
+            isCommandTool: false,
+            timestamp: fixedDate
+        )
+        state.handleToolActivity(askEvent)
+        XCTAssertTrue(state.detectStalledTools(now: fixedDate.addingTimeInterval(1.0)).isEmpty)
         let generated = state.detectStalledTools(now: fixedDate.addingTimeInterval(1.6))
         XCTAssertEqual(generated.count, 1)
-        XCTAssertEqual(generated[0].id, "terminal-wait:tc-read-1")
+        XCTAssertEqual(generated[0].id, "terminal-wait:tc-ask-stall")
         XCTAssertEqual(generated[0].badgeText, "终端待确认")
         XCTAssertTrue(generated[0].persistUntilDismissed)
         if case .extensionAlert(let active) = state.presentationMode {
-            XCTAssertEqual(active.id, "terminal-wait:tc-read-1")
+            XCTAssertEqual(active.id, "terminal-wait:tc-ask-stall")
             XCTAssertTrue(active.persistUntilDismissed)
         } else {
             XCTFail("Expected terminal-wait extension alert to be presented")
         }
 
         // PostToolUse (.finished) clears in-flight record and auto-dismisses notice
+        var finishedAsk = askEvent
+        finishedAsk.phase = .finished
+        finishedAsk.timestamp = fixedDate.addingTimeInterval(4.0)
+        state.handleToolActivity(finishedAsk)
         var finishedRead = readEvent
         finishedRead.phase = .finished
         finishedRead.timestamp = fixedDate.addingTimeInterval(4.0)
@@ -364,7 +386,7 @@ final class SmartManagedApprovalTests: XCTestCase {
         XCTAssertTrue(state.extensionNotices.isEmpty)
         XCTAssertEqual(state.presentationMode, .collapsed)
 
-        // Command tool WITH a newly spawned child process must NOT false-alert
+        // Command tool never fires a timer-based stall alert even without a new child process.
         let buildEvent = ToolActivityEvent(
             toolCallID: "tc-build-1",
             agentID: "agy:conv-2",
@@ -381,12 +403,11 @@ final class SmartManagedApprovalTests: XCTestCase {
         state.handleToolActivity(buildEvent, baselineChildPIDs: [61057])
         let whileRunning = state.detectStalledTools(
             now: fixedDate.addingTimeInterval(10.0),
-            recordHasNewChildProcess: { $0.toolCallID == "tc-build-1" }
+            recordHasNewChildProcess: { _ in false }
         )
         XCTAssertTrue(whileRunning.isEmpty)
-        XCTAssertEqual(state.inFlightTools["tc-build-1"]?.observedChildProcess, true)
 
-        // Command tool with ONLY baseline MCP child DOES alert at 1.5s, and auto-dismisses once a new child spawns
+        // Authoritative transcript WAITING_FOR_USER pops up for run_command and clears on Stop (.completed).
         let promptCmdEvent = ToolActivityEvent(
             toolCallID: "tc-cmd-prompt",
             agentID: "agy:conv-3",
@@ -401,27 +422,28 @@ final class SmartManagedApprovalTests: XCTestCase {
             timestamp: fixedDate
         )
         state.handleToolActivity(promptCmdEvent, baselineChildPIDs: [61057])
-        let cmdStalled = state.detectStalledTools(
-            now: fixedDate.addingTimeInterval(1.6),
-            recordHasNewChildProcess: { _ in false }
+        XCTAssertTrue(
+            state.detectStalledTools(
+                now: fixedDate.addingTimeInterval(1.6),
+                recordHasNewChildProcess: { _ in false }
+            ).isEmpty
         )
-        XCTAssertEqual(cmdStalled.map(\.id), ["terminal-wait:tc-cmd-prompt"])
+        let cmdWaitNotice = state.handleTranscriptStepStatus(
+            agentID: "agy:conv-3",
+            isWaitingForUser: true,
+            isTerminalStep: false,
+            toolName: "run_command",
+            preview: "git add . && git commit -m test",
+            now: fixedDate.addingTimeInterval(1.6)
+        )
+        XCTAssertEqual(cmdWaitNotice?.id, IslandState.transcriptWaitNoticeID(for: "agy:conv-3"))
         if case .extensionAlert(let active) = state.presentationMode {
-            XCTAssertEqual(active.id, "terminal-wait:tc-cmd-prompt")
+            XCTAssertEqual(active.id, IslandState.transcriptWaitNoticeID(for: "agy:conv-3"))
         } else {
-            XCTFail("Expected stalled command alert to be visible")
+            XCTFail("Expected transcript-wait alert to be visible")
         }
 
-        // User approves in terminal -> new zsh child process spawns -> alert auto-dismisses immediately
-        _ = state.detectStalledTools(
-            now: fixedDate.addingTimeInterval(3.0),
-            recordHasNewChildProcess: { $0.toolCallID == "tc-cmd-prompt" }
-        )
-        XCTAssertEqual(state.inFlightTools["tc-cmd-prompt"]?.observedChildProcess, true)
-        XCTAssertFalse(state.extensionNotices.contains(where: { $0.id == "terminal-wait:tc-cmd-prompt" }))
-        XCTAssertEqual(state.presentationMode, .collapsed)
-
-        // Stop cleans up remaining in-flight tools
+        // Stop cleans up remaining in-flight tools and dismisses the transcript-wait notice.
         state.upsertAgent(
             AgentInstance(
                 id: "agy:conv-3",
@@ -437,6 +459,8 @@ final class SmartManagedApprovalTests: XCTestCase {
             emitCompletionAlert: false
         )
         XCTAssertNil(state.inFlightTools["tc-cmd-prompt"])
+        XCTAssertFalse(state.extensionNotices.contains(where: { $0.id == IslandState.transcriptWaitNoticeID(for: "agy:conv-3") }))
+        XCTAssertEqual(state.presentationMode, .collapsed)
     }
 
     @MainActor
@@ -452,11 +476,11 @@ final class SmartManagedApprovalTests: XCTestCase {
             agentName: "agy CLI",
             company: .google,
             conversationID: "conv-p",
-            toolName: "run_command",
-            preview: "git commit -m persist",
+            toolName: "ask_question",
+            preview: "Proceed with commit?",
             agentPID: 61054,
             phase: .started,
-            isCommandTool: true,
+            isCommandTool: false,
             timestamp: fixedDate
         )
         store.handleToolActivity(event, baselineChildPIDs: [61057])
@@ -474,11 +498,11 @@ final class SmartManagedApprovalTests: XCTestCase {
             XCTFail("Expected persistent terminal-wait alert to stay visible")
         }
 
-        // Unblocked when new child spawns -> collapses immediately
-        _ = store.detectStalledTools(
-            now: fixedDate.addingTimeInterval(3.0),
-            recordHasNewChildProcess: { $0.toolCallID == "tc-persist-1" }
-        )
+        // Unblocked when tool finishes -> collapses immediately
+        var finished = event
+        finished.phase = .finished
+        finished.timestamp = fixedDate.addingTimeInterval(3.0)
+        store.handleToolActivity(finished)
         XCTAssertEqual(store.presentationMode, .collapsed)
     }
 
@@ -706,15 +730,23 @@ final class SmartManagedApprovalTests: XCTestCase {
                 "mode=\(mode)"
             )
 
-            // Command tools: sandboxed normal passes in notifyOnly/smartManaged, strict requires confirmation.
+            // Command tools: sandboxed commands (including destructive/externalPush) pass in notifyOnly/smartManaged, strict requires confirmation.
             XCTAssertEqual(
                 ToolApprovalEvaluator.mayRequireTerminalConfirmation(sandboxedCommand, mode: mode),
                 mode == .strict,
                 "mode=\(mode)"
             )
             XCTAssertTrue(ToolApprovalEvaluator.mayRequireTerminalConfirmation(bypassCommand, mode: mode), "mode=\(mode)")
-            XCTAssertTrue(ToolApprovalEvaluator.mayRequireTerminalConfirmation(destructiveCommand, mode: mode), "mode=\(mode)")
-            XCTAssertTrue(ToolApprovalEvaluator.mayRequireTerminalConfirmation(pushCommand, mode: mode), "mode=\(mode)")
+            XCTAssertEqual(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(destructiveCommand, mode: mode),
+                mode == .strict,
+                "mode=\(mode)"
+            )
+            XCTAssertEqual(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(pushCommand, mode: mode),
+                mode == .strict,
+                "mode=\(mode)"
+            )
             XCTAssertTrue(
                 ToolApprovalEvaluator.mayRequireTerminalConfirmation(
                     sandboxedCommand,
@@ -847,10 +879,16 @@ final class SmartManagedApprovalTests: XCTestCase {
         state.handleToolActivity(workspaceRead)
         state.handleToolActivity(sandboxedCmd)
 
-        XCTAssertTrue(state.inFlightTools.isEmpty)
+        // Non-safe tools are recorded for preview enrichment even when mayRequireApproval == false,
+        // while search_web is ignored and hasInFlightCommandTool remains false.
+        XCTAssertNil(state.inFlightTools["tc-search-false"])
+        XCTAssertNil(state.inFlightTools["tc-search-true"])
+        XCTAssertNotNil(state.inFlightTools["tc-ws-read"])
+        XCTAssertNotNil(state.inFlightTools["tc-sandbox-cmd"])
         XCTAssertFalse(state.hasInFlightCommandTool)
         XCTAssertTrue(state.detectStalledTools(now: fixedDate.addingTimeInterval(6.0)).isEmpty)
         XCTAssertEqual(state.presentationMode, .collapsed)
+        state.inFlightTools.removeAll()
 
         // 3. Direct InFlightToolRecord with mayRequireApproval: false or search_web is defensively skipped.
         state.inFlightTools["tc-direct-false"] = InFlightToolRecord(
@@ -883,12 +921,13 @@ final class SmartManagedApprovalTests: XCTestCase {
         XCTAssertEqual(state.presentationMode, .collapsed)
         state.inFlightTools.removeAll()
 
-        // 4. ask_question and approval-eligible tools produce persistent alerts at 1.5s and auto-dismiss on finish.
-        let cases: [(id: String, toolName: String, preview: String, isCommandTool: Bool)] = [
-            ("tc-ask-1", "ask_question", "Confirm deployment?", false),
-            ("tc-out-read-1", "read_file", "/Users/dev/.gemini/config/hooks.json", false),
-            ("tc-mcp-1", "call_mcp_tool", "google-drive/search", false),
-            ("tc-bypass-1", "run_command", "git status", true)
+        // 4. Only ask_question produces a timer-based persistent alert at 1.5s;
+        // regular tools never fire timer alerts and rely on positive waiting signals.
+        let cases: [(id: String, toolName: String, preview: String, isCommandTool: Bool, firesTimer: Bool)] = [
+            ("tc-ask-1", "ask_question", "Confirm deployment?", false, true),
+            ("tc-out-read-1", "read_file", "/Users/dev/.gemini/config/hooks.json", false, false),
+            ("tc-mcp-1", "call_mcp_tool", "google-drive/search", false, false),
+            ("tc-bypass-1", "run_command", "git status", true, false)
         ]
 
         for (index, item) in cases.enumerated() {
@@ -918,19 +957,23 @@ final class SmartManagedApprovalTests: XCTestCase {
                 ).isEmpty
             )
 
-            // After 1.5s threshold: persistent terminal-wait notice is created and shown.
             let generated = state.detectStalledTools(
                 now: start.addingTimeInterval(1.6),
                 recordHasNewChildProcess: { _ in false }
             )
-            let expectedNoticeID = "terminal-wait:\(item.id)"
-            XCTAssertEqual(generated.map(\.id), [expectedNoticeID])
-            XCTAssertEqual(generated.first?.badgeText, "终端待确认")
-            XCTAssertEqual(generated.first?.persistUntilDismissed, true)
-            if case .extensionAlert(let active) = state.presentationMode {
-                XCTAssertEqual(active.id, expectedNoticeID)
+            if item.firesTimer {
+                let expectedNoticeID = "terminal-wait:\(item.id)"
+                XCTAssertEqual(generated.map(\.id), [expectedNoticeID])
+                XCTAssertEqual(generated.first?.badgeText, "终端待确认")
+                XCTAssertEqual(generated.first?.persistUntilDismissed, true)
+                if case .extensionAlert(let active) = state.presentationMode {
+                    XCTAssertEqual(active.id, expectedNoticeID)
+                } else {
+                    XCTFail("Expected alert \(expectedNoticeID) to be presented")
+                }
             } else {
-                XCTFail("Expected alert \(expectedNoticeID) to be presented")
+                XCTAssertTrue(generated.isEmpty, "Unexpected timer alert for \(item.toolName)")
+                XCTAssertEqual(state.presentationMode, .collapsed)
             }
 
             // Finish clears record, dismisses alert, and collapses island.
@@ -939,7 +982,7 @@ final class SmartManagedApprovalTests: XCTestCase {
             finished.timestamp = start.addingTimeInterval(3.0)
             state.handleToolActivity(finished)
             XCTAssertNil(state.inFlightTools[item.id])
-            XCTAssertFalse(state.extensionNotices.contains(where: { $0.id == expectedNoticeID }))
+            XCTAssertTrue(state.extensionNotices.isEmpty)
             XCTAssertEqual(state.presentationMode, .collapsed)
         }
     }
@@ -1181,10 +1224,17 @@ final class SmartManagedApprovalTests: XCTestCase {
         let bothAllowed = AgyPermissionSettings(allow: ["command(git status)", "command(git push)"])
         let onlyStatusAllowed = AgyPermissionSettings(allow: ["command(git status)"])
 
-        let dynamicCurl = ToolCallContext(
+        let dynamicCurlSandboxed = ToolCallContext(
             toolName: "run_command",
             commandPreview: "curl https://example.com/$(whoami)",
             bypassSandbox: false,
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        let dynamicCurlBypass = ToolCallContext(
+            toolName: "run_command",
+            commandPreview: "curl https://example.com/$(whoami)",
+            bypassSandbox: true,
             workspacePaths: [workspace],
             cwd: workspace
         )
@@ -1226,18 +1276,42 @@ final class SmartManagedApprovalTests: XCTestCase {
                 XCTFail("Expected partially whitelisted compound command to require approval in mode=\(mode)")
             }
 
-            // Dynamic shell construct disables prefix allow -> alerts.
+            // Dynamic shell construct disables prefix allow: sandboxed passes in notifyOnly/smartManaged, alerts in strict.
+            XCTAssertEqual(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(dynamicCurlSandboxed, mode: mode, nativeSettings: curlAllowed),
+                mode == .strict,
+                "mode=\(mode)"
+            )
+            if mode == .strict {
+                if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
+                    dynamicCurlSandboxed,
+                    mode: mode,
+                    nativeSettings: curlAllowed
+                ) {
+                    XCTAssertEqual(risk, .shellCommand)
+                } else {
+                    XCTFail("Expected strict mode to intercept sandboxed dynamic curl when prefix allow is disabled")
+                }
+            } else {
+                XCTAssertEqual(
+                    ToolApprovalEvaluator.evaluate(dynamicCurlSandboxed, mode: mode, nativeSettings: curlAllowed),
+                    .passThrough,
+                    "mode=\(mode)"
+                )
+            }
+
+            // Dynamic shell construct disables prefix allow when bypassing sandbox -> alerts in all modes.
             XCTAssertTrue(
-                ToolApprovalEvaluator.mayRequireTerminalConfirmation(dynamicCurl, mode: mode, nativeSettings: curlAllowed),
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(dynamicCurlBypass, mode: mode, nativeSettings: curlAllowed),
                 "mode=\(mode)"
             )
             if mode == .notifyOnly {
                 XCTAssertEqual(
-                    ToolApprovalEvaluator.evaluate(dynamicCurl, mode: mode, nativeSettings: curlAllowed),
+                    ToolApprovalEvaluator.evaluate(dynamicCurlBypass, mode: mode, nativeSettings: curlAllowed),
                     .passThrough
                 )
             } else if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
-                dynamicCurl,
+                dynamicCurlBypass,
                 mode: mode,
                 nativeSettings: curlAllowed
             ) {
@@ -1834,10 +1908,11 @@ final class SmartManagedApprovalTests: XCTestCase {
         let allowPush = AgyPermissionSettings(allow: ["unsandboxed(git push)"])
         let askUnsandboxed = AgyPermissionSettings(allow: ["command(git)"], ask: ["unsandboxed(*)"])
         let denyRmRf = AgyPermissionSettings(deny: ["unsandboxed(rm -rf)"])
+        let denyRmRfNoSandbox = AgyPermissionSettings(deny: ["unsandboxed(rm -rf)"], terminalSandboxEnabled: false)
         let allowMixed = AgyPermissionSettings(allow: ["command(git status)", "unsandboxed(git push)"])
 
         for mode in allModes {
-            // allow: unsandboxed(git push) suppresses BypassSandbox: true across all modes, not sandboxed calls.
+            // allow: unsandboxed(git push) matches BOTH BypassSandbox: true and false across all modes.
             XCTAssertEqual(
                 ToolApprovalEvaluator.evaluate(pushBypass, mode: mode, nativeSettings: allowPush),
                 .passThrough,
@@ -1847,21 +1922,15 @@ final class SmartManagedApprovalTests: XCTestCase {
                 ToolApprovalEvaluator.mayRequireTerminalConfirmation(pushBypass, mode: mode, nativeSettings: allowPush),
                 "mode=\(mode)"
             )
-            XCTAssertTrue(
+            XCTAssertEqual(
+                ToolApprovalEvaluator.evaluate(pushSandboxed, mode: mode, nativeSettings: allowPush),
+                .passThrough,
+                "mode=\(mode)"
+            )
+            XCTAssertFalse(
                 ToolApprovalEvaluator.mayRequireTerminalConfirmation(pushSandboxed, mode: mode, nativeSettings: allowPush),
                 "mode=\(mode)"
             )
-            if mode != .notifyOnly {
-                if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
-                    pushSandboxed,
-                    mode: mode,
-                    nativeSettings: allowPush
-                ) {
-                    XCTAssertEqual(risk, .externalPush)
-                } else {
-                    XCTFail("Expected sandboxed git push not to match unsandboxed allow in mode=\(mode)")
-                }
-            }
 
             // ask: unsandboxed(*) triggers on BypassSandbox: true even with command(git) allow, ignored when false.
             XCTAssertTrue(
@@ -1903,23 +1972,33 @@ final class SmartManagedApprovalTests: XCTestCase {
                 ToolApprovalEvaluator.mayRequireTerminalConfirmation(rmBypass, mode: mode, nativeSettings: denyRmRf),
                 "mode=\(mode)"
             )
-            XCTAssertTrue(
+            XCTAssertEqual(
                 ToolApprovalEvaluator.mayRequireTerminalConfirmation(rmSandboxed, mode: mode, nativeSettings: denyRmRf),
+                mode == .strict,
+                "mode=\(mode)"
+            )
+            // With terminalSandboxEnabled == false, confirm unsandboxed deny did not suppress sandboxed rm -rf.
+            XCTAssertTrue(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    rmSandboxed,
+                    mode: mode,
+                    nativeSettings: denyRmRfNoSandbox
+                ),
                 "mode=\(mode)"
             )
             if mode != .notifyOnly {
                 if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
                     rmSandboxed,
                     mode: mode,
-                    nativeSettings: denyRmRf
+                    nativeSettings: denyRmRfNoSandbox
                 ) {
                     XCTAssertEqual(risk, .destructive)
                 } else {
-                    XCTFail("Expected sandboxed rm -rf to ignore unsandboxed deny in mode=\(mode)")
+                    XCTFail("Expected sandboxed rm -rf without sandbox to ignore unsandboxed deny in mode=\(mode)")
                 }
             }
 
-            // Mixed compound command with command(git status) + unsandboxed(git push).
+            // Mixed compound command with command(git status) + unsandboxed(git push) allows both bypass and sandboxed.
             XCTAssertEqual(
                 ToolApprovalEvaluator.evaluate(mixedCompoundBypass, mode: mode, nativeSettings: allowMixed),
                 .passThrough,
@@ -1933,7 +2012,12 @@ final class SmartManagedApprovalTests: XCTestCase {
                 ),
                 "mode=\(mode)"
             )
-            XCTAssertTrue(
+            XCTAssertEqual(
+                ToolApprovalEvaluator.evaluate(mixedCompoundSandboxed, mode: mode, nativeSettings: allowMixed),
+                .passThrough,
+                "mode=\(mode)"
+            )
+            XCTAssertFalse(
                 ToolApprovalEvaluator.mayRequireTerminalConfirmation(
                     mixedCompoundSandboxed,
                     mode: mode,
@@ -1963,5 +2047,152 @@ final class SmartManagedApprovalTests: XCTestCase {
                 }
             }
         }
+    }
+
+    func testSandboxedDestructiveAndExternalPushCommandsPassThrough() {
+        let workspace = "/tmp/ws-sandbox-pass"
+        let commands: [(preview: String, expectedRisk: ApprovalRiskLevel)] = [
+            ("curl https://example.com/data", .externalPush),
+            ("wget https://example.com/file.tar.gz", .externalPush),
+            ("rsync -av ./dist user@host:/srv/app", .externalPush),
+            ("scp ./artifact.zip user@host:/tmp/", .externalPush),
+            ("rm -rf /tmp/old-build", .destructive),
+            ("git push origin main", .externalPush),
+            ("git clean -fd", .destructive),
+            ("git reset --hard HEAD~1", .destructive)
+        ]
+
+        let sandboxSettingsList = [
+            AgyPermissionSettings(),
+            AgyPermissionSettings(terminalSandboxEnabled: true)
+        ]
+        let noSandboxAuto = AgyPermissionSettings(permissionMode: .auto, terminalSandboxEnabled: false)
+        let noSandboxDefault = AgyPermissionSettings(permissionMode: .defaultMode, terminalSandboxEnabled: false)
+
+        for entry in commands {
+            let sandboxed = ToolCallContext(
+                toolName: "run_command",
+                commandPreview: entry.preview,
+                bypassSandbox: false,
+                workspacePaths: [workspace],
+                cwd: workspace
+            )
+            let bypassed = ToolCallContext(
+                toolName: "run_command",
+                commandPreview: entry.preview,
+                bypassSandbox: true,
+                workspacePaths: [workspace],
+                cwd: workspace
+            )
+
+            for settings in sandboxSettingsList {
+                // Seatbelt sandbox enabled: pass through in notifyOnly and smartManaged.
+                for mode in [ApprovalManagementMode.notifyOnly, .smartManaged] {
+                    XCTAssertEqual(
+                        ToolApprovalEvaluator.evaluate(sandboxed, mode: mode, nativeSettings: settings),
+                        .passThrough,
+                        "cmd=\(entry.preview) mode=\(mode)"
+                    )
+                    XCTAssertFalse(
+                        ToolApprovalEvaluator.mayRequireTerminalConfirmation(sandboxed, mode: mode, nativeSettings: settings),
+                        "cmd=\(entry.preview) mode=\(mode)"
+                    )
+                }
+
+                // Strict mode still intercepts sandboxed commands.
+                if case .requireApproval = ToolApprovalEvaluator.evaluate(sandboxed, mode: .strict, nativeSettings: settings) {
+                    // expected
+                } else {
+                    XCTFail("Expected strict mode to require approval for \(entry.preview)")
+                }
+                XCTAssertTrue(
+                    ToolApprovalEvaluator.mayRequireTerminalConfirmation(sandboxed, mode: .strict, nativeSettings: settings),
+                    "cmd=\(entry.preview)"
+                )
+            }
+
+            // Explicit ask rule still triggers even inside sandbox.
+            let askSettings = AgyPermissionSettings(ask: ["command(\(entry.preview))"], terminalSandboxEnabled: true)
+            if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
+                sandboxed,
+                mode: .smartManaged,
+                nativeSettings: askSettings
+            ) {
+                XCTAssertEqual(risk, entry.expectedRisk, "cmd=\(entry.preview)")
+            } else {
+                XCTFail("Expected explicit ask rule to require approval for \(entry.preview)")
+            }
+            XCTAssertTrue(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(sandboxed, mode: .smartManaged, nativeSettings: askSettings),
+                "cmd=\(entry.preview)"
+            )
+
+            // BypassSandbox: true still requires approval with destructive/externalPush risk.
+            if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(bypassed, mode: .smartManaged) {
+                XCTAssertEqual(risk, entry.expectedRisk, "cmd=\(entry.preview)")
+            } else {
+                XCTFail("Expected bypassSandbox=true to require approval for \(entry.preview)")
+            }
+            XCTAssertTrue(ToolApprovalEvaluator.mayRequireTerminalConfirmation(bypassed, mode: .smartManaged))
+
+            // terminalSandboxEnabled == false: destructive/externalPush still require approval even in auto mode.
+            if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
+                sandboxed,
+                mode: .smartManaged,
+                nativeSettings: noSandboxAuto
+            ) {
+                XCTAssertEqual(risk, entry.expectedRisk, "cmd=\(entry.preview)")
+            } else {
+                XCTFail("Expected no-sandbox auto mode to still require approval for \(entry.preview)")
+            }
+            XCTAssertTrue(
+                ToolApprovalEvaluator.mayRequireTerminalConfirmation(
+                    sandboxed,
+                    mode: .smartManaged,
+                    nativeSettings: noSandboxAuto
+                ),
+                "cmd=\(entry.preview)"
+            )
+        }
+
+        // Normal command when terminalSandboxEnabled == false: auto passes in smartManaged/notifyOnly, default asks.
+        let normalCmd = ToolCallContext(
+            toolName: "run_command",
+            commandPreview: "swift test",
+            bypassSandbox: false,
+            workspacePaths: [workspace],
+            cwd: workspace
+        )
+        XCTAssertEqual(
+            ToolApprovalEvaluator.evaluate(normalCmd, mode: .smartManaged, nativeSettings: noSandboxAuto),
+            .passThrough
+        )
+        XCTAssertFalse(
+            ToolApprovalEvaluator.mayRequireTerminalConfirmation(normalCmd, mode: .smartManaged, nativeSettings: noSandboxAuto)
+        )
+        if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
+            normalCmd,
+            mode: .strict,
+            nativeSettings: noSandboxAuto
+        ) {
+            XCTAssertEqual(risk, .shellCommand)
+        } else {
+            XCTFail("Expected strict mode to override no-sandbox auto mode")
+        }
+        XCTAssertTrue(
+            ToolApprovalEvaluator.mayRequireTerminalConfirmation(normalCmd, mode: .strict, nativeSettings: noSandboxAuto)
+        )
+        if case .requireApproval(let risk, _) = ToolApprovalEvaluator.evaluate(
+            normalCmd,
+            mode: .smartManaged,
+            nativeSettings: noSandboxDefault
+        ) {
+            XCTAssertEqual(risk, .shellCommand)
+        } else {
+            XCTFail("Expected no-sandbox default mode to require approval for normal command")
+        }
+        XCTAssertTrue(
+            ToolApprovalEvaluator.mayRequireTerminalConfirmation(normalCmd, mode: .smartManaged, nativeSettings: noSandboxDefault)
+        )
     }
 }

@@ -30,6 +30,15 @@ public struct ConversationSnapshot: Equatable, Sendable {
     }
 }
 
+public enum TranscriptStepStatus: Equatable, Sendable {
+    case active
+    case waitingForUser(toolName: String?, preview: String?)
+    case done
+    case error(message: String?)
+    case canceled
+    case unknown
+}
+
 public enum WorkingSessionProbeOutcome: Equatable, Sendable {
     case stillWorking
     case interruptedOrIdle
@@ -253,81 +262,146 @@ public enum WorkingSessionProbe {
         atPath path: String,
         workingSince: Date
     ) -> WorkingSessionProbeOutcome {
+        guard let object = readLatestTranscriptEntry(atPath: path, since: workingSince) else {
+            return .inconclusive
+        }
+
+        let status = trimmedNonEmpty(object["status"] as? String)?.uppercased()
+        let type = trimmedNonEmpty(object["type"] as? String)?.uppercased()
+
+        if let status, interruptedStatuses.contains(status) {
+            return .interruptedOrIdle
+        }
+
+        if type == "PLANNER_RESPONSE", status == "DONE" {
+            return hasNoToolCalls(object) ? .interruptedOrIdle : .inconclusive
+        }
+
+        return .inconclusive
+    }
+
+    public static func inspectLatestStepStatus(
+        atPath path: String,
+        since: Date
+    ) -> TranscriptStepStatus {
+        guard let object = readLatestTranscriptEntry(atPath: path, since: since) else {
+            return .unknown
+        }
+
+        let status = trimmedNonEmpty(object["status"] as? String)?.uppercased()
+        let type = trimmedNonEmpty(object["type"] as? String)?.uppercased()
+        let errorMessage = trimmedNonEmpty(object["error"] as? String)
+        let createdAt = (object["created_at"] as? String).flatMap(parseISO8601Date)
+
+        guard let status else {
+            return .unknown
+        }
+
+        if status == "WAITING_FOR_USER" {
+            let toolCall = object["tool_call"] as? [String: Any]
+            let lastToolCall = (object["tool_calls"] as? [[String: Any]])?.last
+            let toolName = trimmedNonEmpty(object["tool_name"] as? String)
+                ?? trimmedNonEmpty(object["toolName"] as? String)
+                ?? trimmedNonEmpty(toolCall?["name"] as? String)
+                ?? trimmedNonEmpty(lastToolCall?["name"] as? String)
+            let preview = trimmedNonEmpty(object["content"] as? String)
+                ?? trimmedNonEmpty(object["command"] as? String)
+                ?? trimmedNonEmpty(toolCall?["command"] as? String)
+                ?? trimmedNonEmpty(lastToolCall?["command"] as? String)
+            return .waitingForUser(toolName: toolName, preview: preview)
+        }
+
+        if status == "ERROR" {
+            // Require strict created_at >= since so a prior error step never clears a newly started tool.
+            guard let createdAt, createdAt >= since else {
+                return .unknown
+            }
+            return .error(message: errorMessage ?? trimmedNonEmpty(object["content"] as? String))
+        }
+
+        if interruptedStatuses.contains(status) {
+            return .canceled
+        }
+
+        if status == "ACTIVE" {
+            return .active
+        }
+
+        if status == "DONE" {
+            // Require strict created_at >= since so a prior completed step never clears a newly started tool.
+            guard let createdAt, createdAt >= since else {
+                return .unknown
+            }
+            if type == "PLANNER_RESPONSE" {
+                return hasNoToolCalls(object) ? .done : .unknown
+            }
+            return .done
+        }
+
+        return .unknown
+    }
+
+    private static func readLatestTranscriptEntry(
+        atPath path: String,
+        since: Date
+    ) -> [String: Any]? {
         let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPath.isEmpty,
               let handle = FileHandle(forReadingAtPath: trimmedPath) else {
-            return .inconclusive
+            return nil
         }
         defer { try? handle.close() }
 
-        let fileSize: UInt64
-        let rawTail: Data
         do {
-            fileSize = try handle.seekToEnd()
+            let fileSize = try handle.seekToEnd()
             guard fileSize > 0 else {
-                return .inconclusive
+                return nil
             }
             let startOffset = fileSize > tailByteLimit ? (fileSize - tailByteLimit) : 0
             try handle.seek(toOffset: startOffset)
-            rawTail = (try handle.readToEnd()) ?? Data()
-            guard !rawTail.isEmpty else {
-                return .inconclusive
+            guard let rawTail = try handle.readToEnd(), !rawTail.isEmpty else {
+                return nil
             }
 
             let alignedTail: Data
             if startOffset > 0 {
                 // Skip the first partial line so seeking mid-file never breaks UTF-8 decoding.
                 guard let firstNewline = rawTail.firstIndex(of: 0x0A) else {
-                    return .inconclusive
+                    return nil
                 }
                 alignedTail = Data(rawTail[rawTail.index(after: firstNewline)...])
             } else {
                 alignedTail = rawTail
             }
 
-            guard let lastLineData = lastNonEmptyLineBytes(in: alignedTail) else {
-                return .inconclusive
-            }
-            guard let lastLine = String(data: lastLineData, encoding: .utf8) else {
-                return .inconclusive
-            }
-            guard let lineBytes = lastLine.data(using: .utf8),
+            guard let lastLineData = lastNonEmptyLineBytes(in: alignedTail),
+                  let lastLine = String(data: lastLineData, encoding: .utf8),
+                  let lineBytes = lastLine.data(using: .utf8),
                   let object = try? JSONSerialization.jsonObject(with: lineBytes) as? [String: Any] else {
-                return .inconclusive
+                return nil
             }
 
             if let rawCreatedAt = object["created_at"] as? String,
                let createdAt = parseISO8601Date(rawCreatedAt),
-               createdAt < workingSince.addingTimeInterval(-timestampToleranceSeconds) {
-                return .inconclusive
+               createdAt < since.addingTimeInterval(-timestampToleranceSeconds) {
+                return nil
             }
 
-            let status = (object["status"] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .uppercased()
-            let type = (object["type"] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .uppercased()
-
-            if let status, interruptedStatuses.contains(status) {
-                return .interruptedOrIdle
-            }
-
-            if type == "PLANNER_RESPONSE", status == "DONE" {
-                let rawToolCalls = object["tool_calls"]
-                if rawToolCalls == nil || rawToolCalls is NSNull {
-                    return .interruptedOrIdle
-                }
-                if let toolCalls = rawToolCalls as? [Any], toolCalls.isEmpty {
-                    return .interruptedOrIdle
-                }
-                return .inconclusive
-            }
-
-            return .inconclusive
+            return object
         } catch {
-            return .inconclusive
+            return nil
         }
+    }
+
+    private static func hasNoToolCalls(_ object: [String: Any]) -> Bool {
+        let rawToolCalls = object["tool_calls"]
+        if rawToolCalls == nil || rawToolCalls is NSNull {
+            return true
+        }
+        if let toolCalls = rawToolCalls as? [Any], toolCalls.isEmpty {
+            return true
+        }
+        return false
     }
 
     public static func probe(

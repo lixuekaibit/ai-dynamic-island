@@ -388,4 +388,153 @@ final class WorkingSessionProbeTests: XCTestCase {
         let outcome = await WorkingSessionProbe.probe(runtimeInfo: info, workingSince: workingSince)
         XCTAssertEqual(outcome, .interruptedOrIdle)
     }
+
+    // MARK: - inspectLatestStepStatus
+
+    func testInspectLatestStepStatusErrorLiveSampleAndFallback() throws {
+        let since = Date(timeIntervalSince1970: 1_700_000_000)
+        let entryTime = isoString(since.addingTimeInterval(1), fractional: true)
+        let liveErrorMessage = #"permission check failed for read_file "/Users/lixuekaibit/.gemini/antigravity-cli/settings.json": Permission denied..."#
+        let liveLine = """
+        {"step_index":16,"source":"MODEL","type":"GENERIC","status":"ERROR","error":"permission check failed for read_file \\"/Users/lixuekaibit/.gemini/antigravity-cli/settings.json\\": Permission denied...","created_at":"\(entryTime)"}
+        """
+        let livePath = try writeTranscript(Data((liveLine + "\n").utf8), name: "step-error-live.jsonl")
+        XCTAssertEqual(
+            WorkingSessionProbe.inspectLatestStepStatus(atPath: livePath, since: since),
+            .error(message: liveErrorMessage)
+        )
+
+        let contentFallbackLine = """
+        {"step_index":17,"type":"GENERIC","status":"ERROR","error":"   ","content":"command exited with code 1","created_at":"\(entryTime)"}
+        """
+        let contentPath = try writeTranscript(Data((contentFallbackLine + "\n").utf8), name: "step-error-content.jsonl")
+        XCTAssertEqual(
+            WorkingSessionProbe.inspectLatestStepStatus(atPath: contentPath, since: since),
+            .error(message: "command exited with code 1")
+        )
+
+        let emptyErrorLine = """
+        {"step_index":18,"type":"GENERIC","status":"ERROR","created_at":"\(entryTime)"}
+        """
+        let emptyPath = try writeTranscript(Data((emptyErrorLine + "\n").utf8), name: "step-error-empty.jsonl")
+        XCTAssertEqual(
+            WorkingSessionProbe.inspectLatestStepStatus(atPath: emptyPath, since: since),
+            .error(message: nil)
+        )
+    }
+
+    func testInspectLatestStepStatusWaitingForUserExtractions() throws {
+        let since = Date(timeIntervalSince1970: 1_700_000_000)
+        let entryTime = isoString(since.addingTimeInterval(1))
+
+        let directLine = """
+        {"step_index":4,"type":"GENERIC","status":"WAITING_FOR_USER","tool_name":"run_command","content":"git push origin main","created_at":"\(entryTime)"}
+        """
+        let directPath = try writeTranscript(Data((directLine + "\n").utf8), name: "waiting-direct.jsonl")
+        XCTAssertEqual(
+            WorkingSessionProbe.inspectLatestStepStatus(atPath: directPath, since: since),
+            .waitingForUser(toolName: "run_command", preview: "git push origin main")
+        )
+
+        let camelLine = """
+        {"step_index":5,"type":"GENERIC","status":"waiting_for_user","toolName":"read_file","command":"/etc/hosts","created_at":"\(entryTime)"}
+        """
+        let camelPath = try writeTranscript(Data((camelLine + "\n").utf8), name: "waiting-camel.jsonl")
+        XCTAssertEqual(
+            WorkingSessionProbe.inspectLatestStepStatus(atPath: camelPath, since: since),
+            .waitingForUser(toolName: "read_file", preview: "/etc/hosts")
+        )
+
+        let toolCallLine = """
+        {"step_index":6,"type":"PLANNER_RESPONSE","status":"WAITING_FOR_USER","tool_call":{"name":"edit_file","command":"Sources/App.swift"},"created_at":"\(entryTime)"}
+        """
+        let toolCallPath = try writeTranscript(Data((toolCallLine + "\n").utf8), name: "waiting-toolcall.jsonl")
+        XCTAssertEqual(
+            WorkingSessionProbe.inspectLatestStepStatus(atPath: toolCallPath, since: since),
+            .waitingForUser(toolName: "edit_file", preview: "Sources/App.swift")
+        )
+
+        let toolCallsLine = """
+        {"step_index":7,"type":"PLANNER_RESPONSE","status":"WAITING_FOR_USER","tool_calls":[{"name":"first"},{"name":"last_tool","command":"rm -rf /tmp/x"}],"created_at":"\(entryTime)"}
+        """
+        let toolCallsPath = try writeTranscript(Data((toolCallsLine + "\n").utf8), name: "waiting-toolcalls.jsonl")
+        XCTAssertEqual(
+            WorkingSessionProbe.inspectLatestStepStatus(atPath: toolCallsPath, since: since),
+            .waitingForUser(toolName: "last_tool", preview: "rm -rf /tmp/x")
+        )
+
+        let bareLine = """
+        {"step_index":8,"type":"GENERIC","status":"WAITING_FOR_USER","created_at":"\(entryTime)"}
+        """
+        let barePath = try writeTranscript(Data((bareLine + "\n").utf8), name: "waiting-bare.jsonl")
+        XCTAssertEqual(
+            WorkingSessionProbe.inspectLatestStepStatus(atPath: barePath, since: since),
+            .waitingForUser(toolName: nil, preview: nil)
+        )
+    }
+
+    func testInspectLatestStepStatusActiveDoneCanceledAndStale() throws {
+        let since = Date(timeIntervalSince1970: 1_700_000_000)
+        let freshTime = isoString(since.addingTimeInterval(2))
+        let toleratedTime = isoString(since.addingTimeInterval(-1))
+        let staleTime = isoString(since.addingTimeInterval(-3))
+
+        let cases: [(name: String, json: String, expected: TranscriptStepStatus)] = [
+            ("active", #"{"step_index":1,"type":"GENERIC","status":"ACTIVE","created_at":"\#(freshTime)"}"#, .active),
+            ("done-generic", #"{"step_index":16,"type":"GENERIC","status":"DONE","created_at":"\#(freshTime)"}"#, .done),
+            ("done-planner-no-calls", #"{"step_index":17,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"\#(freshTime)"}"#, .done),
+            ("done-planner-empty-calls", #"{"step_index":18,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[],"created_at":"\#(freshTime)"}"#, .done),
+            ("done-planner-with-calls", #"{"step_index":19,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command"}],"created_at":"\#(freshTime)"}"#, .unknown),
+            ("canceled", #"{"step_index":20,"type":"PLANNER_RESPONSE","status":"CANCELED","created_at":"\#(freshTime)"}"#, .canceled),
+            ("interrupted", #"{"step_index":21,"type":"GENERIC","status":"INTERRUPTED","created_at":"\#(toleratedTime)"}"#, .canceled),
+            ("stale", #"{"step_index":22,"type":"GENERIC","status":"WAITING_FOR_USER","tool_name":"run_command","created_at":"\#(staleTime)"}"#, .unknown),
+            ("unknown-status", #"{"step_index":23,"type":"GENERIC","status":"PENDING","created_at":"\#(freshTime)"}"#, .unknown)
+        ]
+
+        for entry in cases {
+            let path = try writeTranscript(Data((entry.json + "\n").utf8), name: "step-\(entry.name).jsonl")
+            XCTAssertEqual(
+                WorkingSessionProbe.inspectLatestStepStatus(atPath: path, since: since),
+                entry.expected,
+                "case=\(entry.name)"
+            )
+        }
+
+        let missingPath = tempDirectoryURL.appendingPathComponent("missing-step.jsonl").path
+        XCTAssertEqual(
+            WorkingSessionProbe.inspectLatestStepStatus(atPath: missingPath, since: since),
+            .unknown
+        )
+    }
+
+    func testInspectLatestStepStatusStrictTimestampForDoneAndError() throws {
+        let since = Date(timeIntervalSince1970: 1_700_000_000)
+        let priorTime = isoString(since.addingTimeInterval(-1))
+        let exactTime = isoString(since)
+        let afterTime = isoString(since.addingTimeInterval(1))
+
+        let cases: [(name: String, json: String, expected: TranscriptStepStatus)] = [
+            ("done-generic-prior", #"{"step_index":10,"type":"GENERIC","status":"DONE","created_at":"\#(priorTime)"}"#, .unknown),
+            ("done-planner-prior", #"{"step_index":11,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"\#(priorTime)"}"#, .unknown),
+            ("error-generic-prior", #"{"step_index":12,"type":"GENERIC","status":"ERROR","error":"old failure","created_at":"\#(priorTime)"}"#, .unknown),
+            ("done-generic-missing-ts", #"{"step_index":13,"type":"GENERIC","status":"DONE"}"#, .unknown),
+            ("error-generic-missing-ts", #"{"step_index":14,"type":"GENERIC","status":"ERROR","error":"undated"}"#, .unknown),
+            ("done-generic-exact", #"{"step_index":15,"type":"GENERIC","status":"DONE","created_at":"\#(exactTime)"}"#, .done),
+            ("done-generic-after", #"{"step_index":16,"type":"GENERIC","status":"DONE","created_at":"\#(afterTime)"}"#, .done),
+            ("error-generic-exact", #"{"step_index":17,"type":"GENERIC","status":"ERROR","error":"boom","created_at":"\#(exactTime)"}"#, .error(message: "boom")),
+            ("error-generic-after", #"{"step_index":18,"type":"GENERIC","status":"ERROR","error":"boom","created_at":"\#(afterTime)"}"#, .error(message: "boom")),
+            ("interrupted-prior-tolerated", #"{"step_index":19,"type":"GENERIC","status":"INTERRUPTED","created_at":"\#(priorTime)"}"#, .canceled),
+            ("waiting-prior-tolerated", #"{"step_index":20,"type":"GENERIC","status":"WAITING_FOR_USER","tool_name":"run_command","content":"ls","created_at":"\#(priorTime)"}"#, .waitingForUser(toolName: "run_command", preview: "ls")),
+            ("waiting-missing-ts", #"{"step_index":21,"type":"GENERIC","status":"WAITING_FOR_USER","tool_name":"read_file","content":"/etc/hosts"}"#, .waitingForUser(toolName: "read_file", preview: "/etc/hosts"))
+        ]
+
+        for entry in cases {
+            let path = try writeTranscript(Data((entry.json + "\n").utf8), name: "strict-\(entry.name).jsonl")
+            XCTAssertEqual(
+                WorkingSessionProbe.inspectLatestStepStatus(atPath: path, since: since),
+                entry.expected,
+                "case=\(entry.name)"
+            )
+        }
+    }
 }

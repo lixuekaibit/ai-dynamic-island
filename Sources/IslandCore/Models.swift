@@ -212,19 +212,34 @@ public struct TerminalSessionInfo: Hashable, Codable, Sendable {
         var paneID: String?
         var isSplitPane = false
 
+        let ternPaneID = nonEmpty(environment["TERN_PANE"])
+        let hasTernSocketOrExe = nonEmpty(environment["TERN_PANE_SOCKET"]) != nil
+            || nonEmpty(environment["TERN_DAEMON_SOCKET"]) != nil
+            || nonEmpty(environment["TERN_EXE"]) != nil
+
+        if ternPaneID != nil || (terminalApp == "Tern" && hasTernSocketOrExe) {
+            terminalApp = "Tern"
+            multiplexer = "Tern"
+            paneID = ternPaneID
+            multiplexerSession = nonEmpty(environment["TERN_WINDOW_KEY"])
+            isSplitPane = (paneID != nil)
+        }
+
         let zellijPaneID = nonEmpty(environment["ZELLIJ_PANE_ID"])
         let zellijSession = nonEmpty(environment["ZELLIJ_SESSION_NAME"])
             ?? nonEmpty(environment["ZELLIJ_SESSION_ID"])
         let zellijMarker = nonEmpty(environment["ZELLIJ"])
 
-        if let zellijPaneID {
-            multiplexer = "Zellij"
-            multiplexerSession = zellijSession
-            paneID = zellijPaneID
-            isSplitPane = true
-        } else if zellijSession != nil || zellijMarker != nil {
-            multiplexer = "Zellij"
-            multiplexerSession = zellijSession
+        if multiplexer == nil {
+            if let zellijPaneID {
+                multiplexer = "Zellij"
+                multiplexerSession = zellijSession
+                paneID = zellijPaneID
+                isSplitPane = true
+            } else if zellijSession != nil || zellijMarker != nil {
+                multiplexer = "Zellij"
+                multiplexerSession = zellijSession
+            }
         }
 
         let tmuxPaneID = nonEmpty(environment["TMUX_PANE"])
@@ -305,6 +320,9 @@ public struct TerminalSessionInfo: Hashable, Codable, Sendable {
         }
         if let pane = Self.nonEmpty(paneID) {
             let mux = Self.nonEmpty(multiplexer)?.lowercased()
+            if mux == "tern" {
+                return "Tern #\(pane)"
+            }
             if mux == "tmux" {
                 return "tmux \(pane)"
             }
@@ -450,6 +468,12 @@ public struct TerminalSessionInfo: Hashable, Codable, Sendable {
            let known = normalizedTerminalName(bundleID) {
             return known
         }
+        if nonEmpty(environment["TERN_PANE"]) != nil
+            || nonEmpty(environment["TERN_PANE_SOCKET"]) != nil
+            || nonEmpty(environment["TERN_DAEMON_SOCKET"]) != nil
+            || nonEmpty(environment["TERN_EXE"]) != nil {
+            return "Tern"
+        }
         if let terminalVar = nonEmpty(environment["TERMINAL"]),
            let known = normalizedTerminalName(terminalVar) {
             return known
@@ -474,6 +498,8 @@ public struct TerminalSessionInfo: Hashable, Codable, Sendable {
 
     private static func normalizedTerminalName(_ raw: String) -> String? {
         switch raw.lowercased() {
+        case "tern", "so.stencil.tern":
+            return "Tern"
         case "ghostty", "com.mitchellh.ghostty":
             return "Ghostty"
         case "iterm.app", "iterm2", "iterm", "com.googlecode.iterm2":

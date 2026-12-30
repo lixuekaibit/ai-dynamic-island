@@ -138,6 +138,78 @@ final class TerminalSessionInfoAndSessionLifecycleTests: XCTestCase {
         XCTAssertNil(TerminalSessionInfo.fromEnvironment([:], tty: "?"))
     }
 
+    func testTerminalSessionInfoFromEnvironmentTernAndStaleOverrides() {
+        let ternStaleGhostty = TerminalSessionInfo.fromEnvironment([
+            "TERM_PROGRAM": "tern",
+            "TERMINAL": "ghostty"
+        ])
+        XCTAssertEqual(ternStaleGhostty?.terminalApp, "Tern")
+        XCTAssertNil(ternStaleGhostty?.multiplexer)
+        XCTAssertNil(ternStaleGhostty?.paneID)
+        XCTAssertFalse(ternStaleGhostty?.isSplitPane ?? true)
+
+        let ternBundle = TerminalSessionInfo.fromEnvironment([
+            "__CFBundleIdentifier": "so.stencil.tern",
+            "TERMINAL": "ghostty"
+        ])
+        XCTAssertEqual(ternBundle?.terminalApp, "Tern")
+
+        let ternPane = TerminalSessionInfo.fromEnvironment([
+            "TERM_PROGRAM": "tern",
+            "TERMINAL": "ghostty",
+            "TERN_PANE": "55834574868",
+            "TERN_WINDOW_KEY": "win-1",
+            "ZELLIJ_PANE_ID": "9",
+            "ZELLIJ_SESSION_NAME": "stale-zellij",
+            "TMUX_PANE": "%1",
+            "TMUX": "/tmp/tmux-501/stale,123,0"
+        ], tty: "/dev/ttys030")
+        XCTAssertEqual(ternPane?.terminalApp, "Tern")
+        XCTAssertEqual(ternPane?.multiplexer, "Tern")
+        XCTAssertEqual(ternPane?.multiplexerSession, "win-1")
+        XCTAssertEqual(ternPane?.paneID, "55834574868")
+        XCTAssertEqual(ternPane?.tty, "ttys030")
+        XCTAssertTrue(ternPane?.isSplitPane == true)
+        XCTAssertEqual(ternPane?.displayBadge, "Tern #55834574868")
+
+        var titledTern = ternPane
+        titledTern?.paneTitle = "Antigravity CLI · Fix popup"
+        XCTAssertEqual(titledTern?.displayBadge, "Antigravity CLI · Fix popup")
+
+        let ternPaneOverridesStaleTerminal = TerminalSessionInfo.fromEnvironment([
+            "TERMINAL": "ghostty",
+            "TERN_PANE": "123"
+        ])
+        XCTAssertEqual(ternPaneOverridesStaleTerminal?.terminalApp, "Tern")
+        XCTAssertEqual(ternPaneOverridesStaleTerminal?.multiplexer, "Tern")
+        XCTAssertEqual(ternPaneOverridesStaleTerminal?.paneID, "123")
+        XCTAssertTrue(ternPaneOverridesStaleTerminal?.isSplitPane == true)
+
+        let ternSocketOnly = TerminalSessionInfo.fromEnvironment([
+            "TERN_PANE_SOCKET": "/tmp/tern-pane.sock"
+        ])
+        XCTAssertEqual(ternSocketOnly?.terminalApp, "Tern")
+        XCTAssertEqual(ternSocketOnly?.multiplexer, "Tern")
+        XCTAssertNil(ternSocketOnly?.paneID)
+        XCTAssertFalse(ternSocketOnly?.isSplitPane ?? true)
+
+        let ternDaemonOnly = TerminalSessionInfo.fromEnvironment([
+            "TERN_DAEMON_SOCKET": "/tmp/tern.sock"
+        ])
+        XCTAssertEqual(ternDaemonOnly?.terminalApp, "Tern")
+        XCTAssertEqual(ternDaemonOnly?.multiplexer, "Tern")
+        XCTAssertNil(ternDaemonOnly?.paneID)
+        XCTAssertFalse(ternDaemonOnly?.isSplitPane ?? true)
+
+        let ternExeOnly = TerminalSessionInfo.fromEnvironment([
+            "TERN_EXE": "/Applications/Tern.app/Contents/MacOS/tern"
+        ])
+        XCTAssertEqual(ternExeOnly?.terminalApp, "Tern")
+        XCTAssertEqual(ternExeOnly?.multiplexer, "Tern")
+        XCTAssertNil(ternExeOnly?.paneID)
+        XCTAssertFalse(ternExeOnly?.isSplitPane ?? true)
+    }
+
     func testTerminalSessionInfoDisplayBadgeEnrichmentAndTooltip() {
         let base = TerminalSessionInfo(
             terminalApp: "Ghostty",
@@ -362,9 +434,16 @@ final class TerminalSessionInfoAndSessionLifecycleTests: XCTestCase {
                 timestamp: fixedDate
             )
         )
-        _ = state.detectStalledTools(now: fixedDate.addingTimeInterval(5), agentHasActiveChildProcess: { _ in false })
+        _ = state.handleTranscriptStepStatus(
+            agentID: "agy:t1",
+            isWaitingForUser: true,
+            isTerminalStep: false,
+            toolName: "run_command",
+            preview: "sleep 10",
+            now: fixedDate.addingTimeInterval(5)
+        )
         XCTAssertEqual(state.inFlightTools.count, 1)
-        XCTAssertEqual(state.extensionNotices.first?.id, IslandState.terminalWaitNoticeID(for: "tool-idle"))
+        XCTAssertEqual(state.extensionNotices.first?.id, IslandState.transcriptWaitNoticeID(for: "agy:t1"))
 
         state.upsertAgent(
             AgentInstance(
@@ -413,12 +492,19 @@ final class TerminalSessionInfoAndSessionLifecycleTests: XCTestCase {
                 timestamp: fixedDate
             )
         )
-        _ = store.detectStalledTools(now: fixedDate.addingTimeInterval(5), agentHasActiveChildProcess: { _ in false })
+        _ = store.handleTranscriptStepStatus(
+            agentID: "agy:int",
+            isWaitingForUser: true,
+            isTerminalStep: false,
+            toolName: "run_command",
+            preview: "long cmd",
+            now: fixedDate.addingTimeInterval(5)
+        )
         guard case .extensionAlert(let waitAlert) = store.presentationMode else {
             XCTFail("Expected terminal wait extension alert")
             return
         }
-        XCTAssertEqual(waitAlert.id, IslandState.terminalWaitNoticeID(for: "tool-int"))
+        XCTAssertEqual(waitAlert.id, IslandState.transcriptWaitNoticeID(for: "agy:int"))
 
         let interruptedAt = fixedDate.addingTimeInterval(8)
         XCTAssertTrue(store.markAgentInterrupted(id: "agy:int", now: interruptedAt))
@@ -770,8 +856,15 @@ final class TerminalSessionInfoAndSessionLifecycleTests: XCTestCase {
                 timestamp: fixedDate
             )
         )
-        _ = state.detectStalledTools(now: now, agentHasActiveChildProcess: { _ in false })
-        XCTAssertEqual(state.extensionNotices.first?.id, IslandState.terminalWaitNoticeID(for: "tool-32966"))
+        _ = state.handleTranscriptStepStatus(
+            agentID: "agy:32966",
+            isWaitingForUser: true,
+            isTerminalStep: false,
+            toolName: "run_command",
+            preview: "echo hi",
+            now: now
+        )
+        XCTAssertEqual(state.extensionNotices.first?.id, IslandState.transcriptWaitNoticeID(for: "agy:32966"))
 
         // Deep session for exited PID 77777 is protected while it has a pending approval.
         state.upsertAgent(

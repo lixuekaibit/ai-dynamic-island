@@ -79,6 +79,11 @@ public struct MacOSSystemProcessQuery: SystemProcessQuerying {
         "ZELLIJ_SESSION_ID",
         "TMUX",
         "TMUX_PANE",
+        "TERN_PANE",
+        "TERN_PANE_SOCKET",
+        "TERN_DAEMON_SOCKET",
+        "TERN_WINDOW_KEY",
+        "TERN_EXE",
         "ITERM_SESSION_ID",
         "TERM_SESSION_ID",
         "WEZTERM_PANE",
@@ -475,6 +480,7 @@ public struct RunningAIDetector: Sendable {
         let allProcesses = query.runningCLIProcesses()
         var zellijExecutableHint: String?
         var tmuxExecutableHint: String?
+        var ternExecutableHint: String?
 
         for process in allProcesses {
             let loweredName = process.executableName
@@ -484,11 +490,14 @@ public struct RunningAIDetector: Sendable {
                 zellijExecutableHint = process.executablePath
             } else if loweredName == "tmux", tmuxExecutableHint == nil {
                 tmuxExecutableHint = process.executablePath
+            } else if loweredName == "tern", ternExecutableHint == nil {
+                ternExecutableHint = process.executablePath
             }
         }
 
         var zellijPaneCache: [String: [String: ResolvedMultiplexerPane]] = [:]
         var tmuxPaneCache: [String: [String: ResolvedMultiplexerPane]] = [:]
+        var ternPaneCache: [String: ResolvedMultiplexerPane]?
         var singleServiceMatches: [String: (entry: KnownCLIAgent, representativePID: Int32, count: Int)] = [:]
         var sessionAgents: [AgentInstance] = []
 
@@ -602,6 +611,32 @@ public struct RunningAIDetector: Sendable {
                             info.multiplexerSession = resolvedSession
                         }
                         info.isSplitPane = matchedPane.isSplitPane
+                    }
+                } else if mux == "tern" {
+                    let panes: [String: ResolvedMultiplexerPane]
+                    if let cached = ternPaneCache {
+                        panes = cached
+                    } else {
+                        let envTernExe = process.environment["TERN_EXE"]?
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        let effectiveHint = (envTernExe?.isEmpty == false ? envTernExe : nil) ?? ternExecutableHint
+                        let resolved = terminalMetadataResolver.resolveTernPanes(
+                            ternExecutableHint: effectiveHint
+                        )
+                        ternPaneCache = resolved
+                        panes = resolved
+                    }
+
+                    if let paneID, !paneID.isEmpty, let matchedPane = panes[paneID] {
+                        info.paneTitle = matchedPane.paneTitle
+                        info.tabName = matchedPane.tabName
+                        if (info.multiplexerSession?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+                           let resolvedSession = matchedPane.sessionName, !resolvedSession.isEmpty {
+                            info.multiplexerSession = resolvedSession
+                        }
+                        info.isSplitPane = matchedPane.isSplitPane
+                        info.programTitle = matchedPane.programTitle
+                        info.programState = matchedPane.programState
                     }
                 }
 

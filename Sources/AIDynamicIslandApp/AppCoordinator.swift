@@ -16,8 +16,8 @@ public final class AppCoordinator: NSObject {
     private let panelController: NotchPanelController
     private let presenceMonitor: UserPresenceMonitor
     private let persistence: PendingTasksPersistence
-    private let processDetector: RunningAIDetector
     private let scheduledReminderScheduler: ScheduledReminderScheduler
+    private let ternEventMonitor: TernEventMonitor
 
     private var statusItem: NSStatusItem?
     private var demoAgentsLoaded = false
@@ -48,8 +48,8 @@ public final class AppCoordinator: NSObject {
         self.presenceMonitor = UserPresenceMonitor()
         self.focusActivator = WindowFocusActivator()
         self.hookConfigManager = AgyHookConfigManager()
-        self.processDetector = RunningAIDetector()
         self.scheduledReminderScheduler = ScheduledReminderScheduler()
+        self.ternEventMonitor = TernEventMonitor()
         self.launchInDemoMode = launchInDemoMode
 
         let storeRef = self.store
@@ -122,25 +122,21 @@ public final class AppCoordinator: NSObject {
         let activator = self.focusActivator
         let callbacks = IslandActionCallbacks(
             onFocusAgent: { agent in
-                _ = activator.focus(agent: agent)
+                _ = activator.focus(agent: storeRef.resolvedAgentForFocus(agent))
             },
             onFocusApproval: { request in
-                if let agent = storeRef.allAgents[request.agentID] {
-                    _ = activator.focus(agent: agent)
-                } else {
-                    let fallbackAgent = AgentInstance(
-                        id: request.agentID,
-                        name: request.agentName,
-                        company: request.company,
-                        source: .agyCLI,
-                        status: .active,
-                        subtitle: request.commandPreview,
-                        workspacePath: request.workingDirectory,
-                        isDeepIntegrated: true,
-                        quickActionLabel: "聚焦终端"
-                    )
-                    _ = activator.focus(agent: fallbackAgent)
-                }
+                let targetAgent = storeRef.allAgents[request.agentID] ?? AgentInstance(
+                    id: request.agentID,
+                    name: request.agentName,
+                    company: request.company,
+                    source: .agyCLI,
+                    status: .active,
+                    subtitle: request.commandPreview,
+                    workspacePath: request.workingDirectory,
+                    isDeepIntegrated: true,
+                    quickActionLabel: "聚焦终端"
+                )
+                _ = activator.focus(agent: storeRef.resolvedAgentForFocus(targetAgent))
             },
             onExtensionAction: { notice in
                 storeRef.dismissExtensionNotice(id: notice.id)
@@ -150,21 +146,17 @@ public final class AppCoordinator: NSObject {
                 let focusPrefix = "focus-agent:"
                 if payload.hasPrefix(focusPrefix) {
                     let agentID = String(payload.dropFirst(focusPrefix.count))
-                    if let agent = storeRef.allAgents[agentID] {
-                        _ = activator.focus(agent: agent)
-                    } else {
-                        let fallbackAgent = AgentInstance(
-                            id: agentID.isEmpty ? "agy:fallback" : agentID,
-                            name: notice.source,
-                            company: notice.company,
-                            source: .agyCLI,
-                            status: .completed,
-                            subtitle: notice.body,
-                            isDeepIntegrated: true,
-                            quickActionLabel: notice.actionLabel ?? "聚焦终端"
-                        )
-                        _ = activator.focus(agent: fallbackAgent)
-                    }
+                    let targetAgent = storeRef.allAgents[agentID] ?? AgentInstance(
+                        id: agentID.isEmpty ? "agy:fallback" : agentID,
+                        name: notice.source,
+                        company: notice.company,
+                        source: .agyCLI,
+                        status: .completed,
+                        subtitle: notice.body,
+                        isDeepIntegrated: true,
+                        quickActionLabel: notice.actionLabel ?? "聚焦终端"
+                    )
+                    _ = activator.focus(agent: storeRef.resolvedAgentForFocus(targetAgent))
                     return
                 }
                 if let url = URL(string: payload), url.scheme != nil {
@@ -244,6 +236,10 @@ public final class AppCoordinator: NSObject {
             self?.reconcileDetectedCLIAgents(cliAgents)
         }
         monitor.start()
+        ternEventMonitor.onEvent = { [weak self] event in
+            self?.handleTernEvent(event)
+        }
+        ternEventMonitor.start()
         scheduledReminderScheduler.start()
 
         setupMenuBarItem()
@@ -268,6 +264,7 @@ public final class AppCoordinator: NSObject {
         workingWatchdogTask?.cancel()
         workingWatchdogTask = nil
         presenceMonitor.stop()
+        ternEventMonitor.stop()
         monitor.stop()
         scheduledReminderScheduler.stop()
         socketServer.stop()
@@ -1029,8 +1026,17 @@ public final class AppCoordinator: NSObject {
         )
         handleIncomingToolActivity(startedEvent)
         Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(8))
+            try? await Task.sleep(for: .milliseconds(1500))
             guard !Task.isCancelled, let self else { return }
+            _ = self.store.handleTranscriptStepStatus(
+                agentID: startedEvent.agentID,
+                isWaitingForUser: true,
+                isTerminalStep: false,
+                toolName: startedEvent.toolName,
+                preview: startedEvent.preview
+            )
+            try? await Task.sleep(for: .milliseconds(6500))
+            guard !Task.isCancelled else { return }
             var finished = startedEvent
             finished.phase = .finished
             finished.timestamp = Date()
@@ -1277,23 +1283,26 @@ public final class AppCoordinator: NSObject {
         }
     }
 
-    private func handleIncomingToolActivity(_ event: ToolActivityEvent) {
-        var baselineChildPIDs: Set<Int32> = []
-        if event.phase == .started
-            && event.isCommandTool
-            && event.mayRequireApproval
-            && !ApprovalRiskClassifier.isNonInteractiveSafeTool(event.toolName) {
-            let parentPIDs = candidateParentPIDs(
-                agentID: event.agentID,
-                explicitPID: event.agentPID,
-                workingDirectory: event.workingDirectory
+    private func handleTernEvent(_ event: TernEvent) {
+        switch event {
+        case .statusChanged(let paneID, let state, let outcome):
+            _ = store.handleTerminalPaneState(
+                paneID: paneID,
+                multiplexer: "Tern",
+                state: state.rawValue,
+                outcome: outcome
             )
-            baselineChildPIDs = processDetector.activeChildPIDs(
-                forParentPIDs: parentPIDs,
-                includingSharedAgyServers: true
+        case .paneClosed(let paneID):
+            _ = store.handleTerminalPaneState(
+                paneID: paneID,
+                multiplexer: "Tern",
+                state: "closed"
             )
         }
-        store.handleToolActivity(event, baselineChildPIDs: baselineChildPIDs)
+    }
+
+    private func handleIncomingToolActivity(_ event: ToolActivityEvent) {
+        store.handleToolActivity(event)
         syncStallWatchdogTask()
     }
 
@@ -1324,77 +1333,77 @@ public final class AppCoordinator: NSObject {
     }
 
     private func evaluateInFlightToolStalls() async {
-        var newChildByToolCallID: [String: Bool] = [:]
-        if store.hasInFlightCommandTool {
-            var checks: [RunningAIDetector.CommandExecutionCheck] = []
-            for record in store.inFlightTools.values where record.isCommandTool && !record.observedChildProcess {
-                let parentPIDs = candidateParentPIDs(
-                    agentID: record.agentID,
-                    explicitPID: record.agentPID,
-                    workingDirectory: record.workingDirectory
-                )
-                checks.append(
-                    RunningAIDetector.CommandExecutionCheck(
-                        toolCallID: record.toolCallID,
-                        dedicatedParentPIDs: parentPIDs,
-                        baselinePIDs: record.baselineChildPIDs,
-                        commandPreview: record.preview
+        var earliestByAgentID: [String: (path: String, since: Date)] = [:]
+        for record in store.inFlightTools.values {
+            guard let rawPath = sessionRuntimeInfoByAgentID[record.agentID]?.transcriptPath?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawPath.isEmpty else {
+                continue
+            }
+            if let existing = earliestByAgentID[record.agentID] {
+                if record.startedAt < existing.since {
+                    earliestByAgentID[record.agentID] = (path: rawPath, since: record.startedAt)
+                }
+            } else {
+                earliestByAgentID[record.agentID] = (path: rawPath, since: record.startedAt)
+            }
+        }
+
+        if !earliestByAgentID.isEmpty {
+            let targets = earliestByAgentID
+            let statuses = await Task.detached(priority: .utility) { () -> [String: TranscriptStepStatus] in
+                var results: [String: TranscriptStepStatus] = [:]
+                for (agentID, target) in targets {
+                    results[agentID] = WorkingSessionProbe.inspectLatestStepStatus(
+                        atPath: target.path,
+                        since: target.since
                     )
-                )
-            }
-            if !checks.isEmpty {
-                let detector = self.processDetector
-                newChildByToolCallID = await Task.detached(priority: .utility) {
-                    detector.detectStartedCommandTools(checks)
-                }.value
-            }
-        }
+                }
+                return results
+            }.value
 
-        _ = store.detectStalledTools(
-            now: Date(),
-            recordHasNewChildProcess: { record in
-                newChildByToolCallID[record.toolCallID] ?? false
-            }
-        )
-    }
-
-    private func candidateParentPIDs(
-        agentID: String,
-        explicitPID: Int32?,
-        workingDirectory: String?
-    ) -> Set<Int32> {
-        var pids = Set<Int32>()
-        if let explicitPID, explicitPID > 1 {
-            pids.insert(explicitPID)
-        }
-        if let knownPID = store.allAgents[agentID]?.processIdentifier, knownPID > 1 {
-            pids.insert(knownPID)
-        }
-
-        let allFallbackAgy = store.allAgents.values.filter {
-            $0.source == .agyCLI && !$0.isDeepIntegrated && $0.processIdentifier != nil
-        }
-
-        let targetWorkspace = workingDirectory ?? store.allAgents[agentID]?.workspacePath
-        if let targetWorkspace {
-            let normalizedTarget = URL(fileURLWithPath: targetWorkspace)
-                .standardizedFileURL
-                .resolvingSymlinksInPath()
-                .path
-            for fallback in allFallbackAgy {
-                guard let pid = fallback.processIdentifier,
-                      let fbWorkspace = fallback.workspacePath else { continue }
-                let normalizedFB = URL(fileURLWithPath: fbWorkspace)
-                    .standardizedFileURL
-                    .resolvingSymlinksInPath()
-                    .path
-                if normalizedFB == normalizedTarget {
-                    pids.insert(pid)
+            guard !Task.isCancelled else { return }
+            let now = Date()
+            for (agentID, stepStatus) in statuses {
+                guard let target = earliestByAgentID[agentID],
+                      let currentEarliest = store.inFlightTools.values
+                        .filter({ $0.agentID == agentID })
+                        .map(\.startedAt)
+                        .min(),
+                      currentEarliest == target.since else {
+                    continue
+                }
+                switch stepStatus {
+                case .done, .error, .canceled:
+                    _ = store.handleTranscriptStepStatus(
+                        agentID: agentID,
+                        isWaitingForUser: false,
+                        isTerminalStep: true,
+                        now: now
+                    )
+                case .waitingForUser(let toolName, let preview):
+                    _ = store.handleTranscriptStepStatus(
+                        agentID: agentID,
+                        isWaitingForUser: true,
+                        isTerminalStep: false,
+                        toolName: toolName,
+                        preview: preview,
+                        now: now
+                    )
+                case .active:
+                    _ = store.handleTranscriptStepStatus(
+                        agentID: agentID,
+                        isWaitingForUser: false,
+                        isTerminalStep: false,
+                        now: now
+                    )
+                case .unknown:
+                    break
                 }
             }
         }
 
-        return pids
+        _ = store.detectStalledTools(now: Date())
     }
 
     public func triggerDemoMultiApproval() {
@@ -1614,12 +1623,12 @@ public final class AppCoordinator: NSObject {
                 subtitle: "ai-dynamic-island · 正在执行任务",
                 workspacePath: FileManager.default.currentDirectoryPath,
                 terminalInfo: TerminalSessionInfo(
-                    terminalApp: "Ghostty",
-                    terminalID: "0x828ef966bbff3312",
-                    multiplexer: "Zellij",
-                    multiplexerSession: "arcadian-oboe",
+                    terminalApp: "Tern",
+                    terminalID: "tern-win-1",
+                    multiplexer: "Tern",
+                    multiplexerSession: "win-1",
                     tabName: "01:CORE",
-                    paneID: "0",
+                    paneID: "p1",
                     paneTitle: "agy 1",
                     tty: "ttys025",
                     isSplitPane: true
@@ -1637,13 +1646,13 @@ public final class AppCoordinator: NSObject {
                 status: .active,
                 subtitle: "video-cratch · 终端会话",
                 terminalInfo: TerminalSessionInfo(
-                    terminalApp: "Ghostty",
-                    terminalID: "0x828ef966bbff3312",
-                    multiplexer: "Zellij",
-                    multiplexerSession: "arcadian-oboe",
+                    terminalApp: "Tern",
+                    terminalID: "tern-win-1",
+                    multiplexer: "Tern",
+                    multiplexerSession: "win-1",
                     tabName: "01:CORE",
-                    paneID: "3",
-                    paneTitle: "agy 2",
+                    paneID: "p2",
+                    paneTitle: "codex",
                     tty: "ttys000",
                     isSplitPane: true
                 ),
