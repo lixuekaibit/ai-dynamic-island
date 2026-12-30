@@ -39,9 +39,102 @@ public protocol TerminalMetadataResolving: Sendable {
         socketPath: String?,
         tmuxExecutableHint: String?
     ) -> [String: ResolvedMultiplexerPane]
+
+    func resolveTernPanes(
+        ternExecutableHint: String?
+    ) -> [String: ResolvedMultiplexerPane]
+}
+
+public extension TerminalMetadataResolving {
+    func resolveTernPanes(
+        ternExecutableHint: String?
+    ) -> [String: ResolvedMultiplexerPane] {
+        [:]
+    }
 }
 
 public enum TerminalMetadataParser {
+    private static let ternAntigravityTitlePrefixes = [
+        "antigravity cli · ",
+        "antigravity · "
+    ]
+
+    private struct TernIdentifier: Decodable {
+        let stringValue: String
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if let boolValue = try? container.decode(Bool.self) {
+                throw DecodingError.typeMismatch(
+                    String.self,
+                    DecodingError.Context(
+                        codingPath: decoder.codingPath,
+                        debugDescription: "Unexpected boolean identifier: \(boolValue)"
+                    )
+                )
+            }
+            if let intValue = try? container.decode(Int64.self) {
+                self.stringValue = String(intValue)
+                return
+            }
+            let rawString = try container.decode(String.self)
+            let trimmed = rawString.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                throw DecodingError.dataCorruptedError(
+                    in: container,
+                    debugDescription: "Empty identifier string"
+                )
+            }
+            self.stringValue = trimmed
+        }
+    }
+
+    private struct TernExitedField: Decodable {
+        let isExited: Bool
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if container.decodeNil() {
+                self.isExited = false
+            } else if let boolValue = try? container.decode(Bool.self) {
+                self.isExited = boolValue
+            } else {
+                self.isExited = true
+            }
+        }
+    }
+
+    private struct TernInspectSnapshot: Decodable {
+        let sessions: [TernSessionRecord]?
+        let panes: [TernPaneRecord]?
+    }
+
+    private struct TernSessionRecord: Decodable {
+        let name: String?
+        let tabs: [TernTabRecord]?
+    }
+
+    private struct TernTabRecord: Decodable {
+        let number: Int?
+        let name: String?
+        let blocks: [TernBlockRecord]?
+    }
+
+    private struct TernBlockRecord: Decodable {
+        let id: TernIdentifier
+        let title: String?
+        let exited: TernExitedField?
+        let hibernated: Bool?
+        let live: Bool?
+    }
+
+    private struct TernPaneRecord: Decodable {
+        let pane: TernIdentifier
+        let title: String?
+        let working: Bool?
+        let exited: TernExitedField?
+        let hibernated: Bool?
+    }
     private struct ProgramStatusRecord: Decodable {
         let app: String?
         let state: String?
@@ -138,6 +231,50 @@ public enum TerminalMetadataParser {
         return resolved
     }
 
+    public static func parseTernInspectJSON(_ data: Data) -> [String: ResolvedMultiplexerPane] {
+        guard !data.isEmpty,
+              let snapshot = try? JSONDecoder().decode(TernInspectSnapshot.self, from: data) else {
+            return [:]
+        }
+
+        var paneRecordsByID: [String: TernPaneRecord] = [:]
+        for record in snapshot.panes ?? [] {
+            paneRecordsByID[record.pane.stringValue] = record
+        }
+
+        var resolved: [String: ResolvedMultiplexerPane] = [:]
+        for session in snapshot.sessions ?? [] {
+            let sessionName = trimmedNonEmpty(session.name)
+            for tab in session.tabs ?? [] {
+                let tabName = trimmedNonEmpty(tab.name) ?? tab.number.map { "Tab \($0)" }
+                let liveBlocks = (tab.blocks ?? []).filter { block in
+                    block.exited?.isExited != true && block.hibernated != true && block.live != false
+                }
+                let isSplitPane = liveBlocks.count > 1
+
+                for block in liveBlocks {
+                    let paneID = block.id.stringValue
+                    let paneRecord = paneRecordsByID[paneID]
+                    let paneTitle = trimmedNonEmpty(block.title) ?? trimmedNonEmpty(paneRecord?.title)
+                    let programTitle = extractTernProgramTitle(from: paneTitle)
+                    let programState = paneRecord.map { $0.working == true ? "working" : "idle" }
+
+                    resolved[paneID] = ResolvedMultiplexerPane(
+                        paneID: paneID,
+                        paneTitle: paneTitle,
+                        tabName: tabName,
+                        sessionName: sessionName,
+                        isSplitPane: isSplitPane,
+                        programTitle: programTitle,
+                        programState: programState
+                    )
+                }
+            }
+        }
+
+        return resolved
+    }
+
     public static func extractTmuxSocketPath(from rawTMUX: String?) -> String? {
         guard let trimmed = trimmedNonEmpty(rawTMUX),
               let firstField = trimmed.split(separator: ",", maxSplits: 1, omittingEmptySubsequences: false).first else {
@@ -164,6 +301,24 @@ public enum TerminalMetadataParser {
             title: trimmedNonEmpty(preferred.title),
             state: trimmedNonEmpty(preferred.state)
         )
+    }
+
+    private static func extractTernProgramTitle(from paneTitle: String?) -> String? {
+        guard let title = trimmedNonEmpty(paneTitle) else {
+            return nil
+        }
+        let lowered = title.lowercased()
+        for prefix in ternAntigravityTitlePrefixes {
+            if lowered.hasPrefix(prefix) {
+                let stripped = String(title.dropFirst(prefix.count))
+                return trimmedNonEmpty(stripped)
+            }
+            let trimmedPrefix = prefix.trimmingCharacters(in: .whitespaces)
+            if lowered == trimmedPrefix {
+                return nil
+            }
+        }
+        return title
     }
 
     private static func trimmedNonEmpty(_ value: String?) -> String? {
@@ -202,6 +357,17 @@ public struct LiveTerminalMetadataResolver: TerminalMetadataResolving {
             "/opt/homebrew/bin/tmux",
             "/usr/local/bin/tmux",
             "/usr/bin/tmux"
+        ]
+        return firstExecutablePath(in: candidates)
+    }
+
+    public static func resolveTernExecutable(hint: String? = nil) -> String? {
+        let candidates: [String?] = [
+            hint,
+            "/Applications/Tern.app/Contents/MacOS/tern",
+            "\(NSHomeDirectory())/Applications/Tern.app/Contents/MacOS/tern",
+            "/opt/homebrew/bin/tern",
+            "/usr/local/bin/tern"
         ]
         return firstExecutablePath(in: candidates)
     }
@@ -260,6 +426,21 @@ public struct LiveTerminalMetadataResolver: TerminalMetadataResolving {
 
         let output = String(decoding: data, as: UTF8.self)
         return TerminalMetadataParser.parseTmuxListPanesOutput(output)
+    }
+
+    public func resolveTernPanes(
+        ternExecutableHint: String? = nil
+    ) -> [String: ResolvedMultiplexerPane] {
+        guard let executable = Self.resolveTernExecutable(hint: ternExecutableHint),
+              let data = Self.runCommand(
+                executable: executable,
+                arguments: ["inspect", "--json"],
+                timeout: timeout
+              ) else {
+            return [:]
+        }
+
+        return TerminalMetadataParser.parseTernInspectJSON(data)
     }
 
     static func runCommand(
