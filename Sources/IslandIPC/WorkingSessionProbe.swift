@@ -291,6 +291,7 @@ public enum WorkingSessionProbe {
         let status = trimmedNonEmpty(object["status"] as? String)?.uppercased()
         let type = trimmedNonEmpty(object["type"] as? String)?.uppercased()
         let errorMessage = trimmedNonEmpty(object["error"] as? String)
+        let createdAt = (object["created_at"] as? String).flatMap(parseISO8601Date)
 
         guard let status else {
             return .unknown
@@ -311,6 +312,10 @@ public enum WorkingSessionProbe {
         }
 
         if status == "ERROR" {
+            // Require strict created_at >= since so a prior error step never clears a newly started tool.
+            guard let createdAt, createdAt >= since else {
+                return .unknown
+            }
             return .error(message: errorMessage ?? trimmedNonEmpty(object["content"] as? String))
         }
 
@@ -323,6 +328,10 @@ public enum WorkingSessionProbe {
         }
 
         if status == "DONE" {
+            // Require strict created_at >= since so a prior completed step never clears a newly started tool.
+            guard let createdAt, createdAt >= since else {
+                return .unknown
+            }
             if type == "PLANNER_RESPONSE" {
                 return hasNoToolCalls(object) ? .done : .unknown
             }

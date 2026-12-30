@@ -2353,7 +2353,10 @@ public struct IslandState: Equatable, Sendable {
             inFlightTools.removeValue(forKey: trimmedID)
             dismissExtensionNotice(id: Self.terminalWaitNoticeID(for: trimmedID))
             dismissExtensionNotice(id: Self.transcriptWaitNoticeID(for: event.agentID))
-            dismissPaneWaitNoticeIfOwned(by: event.agentID)
+            let hasOtherInFlightTool = inFlightTools.values.contains { $0.agentID == event.agentID }
+            if !hasOtherInFlightTool {
+                dismissPaneWaitNoticeIfOwned(by: event.agentID)
+            }
         }
     }
 
@@ -2450,9 +2453,11 @@ public struct IslandState: Equatable, Sendable {
                   candidatePane == cleanPaneID else {
                 return false
             }
-            if let normalizedMux,
-               let candidateMux = TerminalSessionInfo.nonEmpty(info.multiplexer)?.lowercased() {
-                return candidateMux == normalizedMux
+            if let normalizedMux {
+                if let candidateMux = TerminalSessionInfo.nonEmpty(info.multiplexer)?.lowercased() {
+                    return candidateMux == normalizedMux
+                }
+                return TerminalSessionInfo.nonEmpty(info.terminalApp)?.lowercased() == normalizedMux
             }
             return true
         }

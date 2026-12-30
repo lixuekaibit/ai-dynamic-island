@@ -248,7 +248,16 @@ public enum TerminalMetadataParser {
             for tab in session.tabs ?? [] {
                 let tabName = trimmedNonEmpty(tab.name) ?? tab.number.map { "Tab \($0)" }
                 let liveBlocks = (tab.blocks ?? []).filter { block in
-                    block.exited?.isExited != true && block.hibernated != true && block.live != false
+                    guard block.exited?.isExited != true,
+                          block.hibernated != true,
+                          block.live != false else {
+                        return false
+                    }
+                    if let paneRecord = paneRecordsByID[block.id.stringValue],
+                       paneRecord.exited?.isExited == true || paneRecord.hibernated == true {
+                        return false
+                    }
+                    return true
                 }
                 let isSplitPane = liveBlocks.count > 1
 

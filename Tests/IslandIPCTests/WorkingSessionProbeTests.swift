@@ -506,4 +506,35 @@ final class WorkingSessionProbeTests: XCTestCase {
             .unknown
         )
     }
+
+    func testInspectLatestStepStatusStrictTimestampForDoneAndError() throws {
+        let since = Date(timeIntervalSince1970: 1_700_000_000)
+        let priorTime = isoString(since.addingTimeInterval(-1))
+        let exactTime = isoString(since)
+        let afterTime = isoString(since.addingTimeInterval(1))
+
+        let cases: [(name: String, json: String, expected: TranscriptStepStatus)] = [
+            ("done-generic-prior", #"{"step_index":10,"type":"GENERIC","status":"DONE","created_at":"\#(priorTime)"}"#, .unknown),
+            ("done-planner-prior", #"{"step_index":11,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"\#(priorTime)"}"#, .unknown),
+            ("error-generic-prior", #"{"step_index":12,"type":"GENERIC","status":"ERROR","error":"old failure","created_at":"\#(priorTime)"}"#, .unknown),
+            ("done-generic-missing-ts", #"{"step_index":13,"type":"GENERIC","status":"DONE"}"#, .unknown),
+            ("error-generic-missing-ts", #"{"step_index":14,"type":"GENERIC","status":"ERROR","error":"undated"}"#, .unknown),
+            ("done-generic-exact", #"{"step_index":15,"type":"GENERIC","status":"DONE","created_at":"\#(exactTime)"}"#, .done),
+            ("done-generic-after", #"{"step_index":16,"type":"GENERIC","status":"DONE","created_at":"\#(afterTime)"}"#, .done),
+            ("error-generic-exact", #"{"step_index":17,"type":"GENERIC","status":"ERROR","error":"boom","created_at":"\#(exactTime)"}"#, .error(message: "boom")),
+            ("error-generic-after", #"{"step_index":18,"type":"GENERIC","status":"ERROR","error":"boom","created_at":"\#(afterTime)"}"#, .error(message: "boom")),
+            ("interrupted-prior-tolerated", #"{"step_index":19,"type":"GENERIC","status":"INTERRUPTED","created_at":"\#(priorTime)"}"#, .canceled),
+            ("waiting-prior-tolerated", #"{"step_index":20,"type":"GENERIC","status":"WAITING_FOR_USER","tool_name":"run_command","content":"ls","created_at":"\#(priorTime)"}"#, .waitingForUser(toolName: "run_command", preview: "ls")),
+            ("waiting-missing-ts", #"{"step_index":21,"type":"GENERIC","status":"WAITING_FOR_USER","tool_name":"read_file","content":"/etc/hosts"}"#, .waitingForUser(toolName: "read_file", preview: "/etc/hosts"))
+        ]
+
+        for entry in cases {
+            let path = try writeTranscript(Data((entry.json + "\n").utf8), name: "strict-\(entry.name).jsonl")
+            XCTAssertEqual(
+                WorkingSessionProbe.inspectLatestStepStatus(atPath: path, since: since),
+                entry.expected,
+                "case=\(entry.name)"
+            )
+        }
+    }
 }

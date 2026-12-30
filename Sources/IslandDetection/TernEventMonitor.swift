@@ -94,6 +94,9 @@ private final class TernStreamSession: @unchecked Sendable {
     private var didTerminate = false
     private var didNotifyExit = false
     private var terminatedByCaller = false
+    private var cancelled = false
+    private var launched = false
+    private var didRequestProcessKill = false
 
     init(
         process: Process,
@@ -130,14 +133,49 @@ private final class TernStreamSession: @unchecked Sendable {
         }
     }
 
+    func launch(writeHandle: FileHandle, on workQueue: DispatchQueue) throws -> Bool {
+        lock.lock()
+        if cancelled || terminatedByCaller {
+            closeHandleLocked()
+            lock.unlock()
+            try? writeHandle.close()
+            return false
+        }
+        lock.unlock()
+
+        do {
+            try process.run()
+        } catch {
+            try? writeHandle.close()
+            throw error
+        }
+
+        try? writeHandle.close()
+
+        var shouldTerminateProcess = false
+        lock.lock()
+        launched = true
+        if (cancelled || terminatedByCaller) && !didRequestProcessKill {
+            didRequestProcessKill = true
+            shouldTerminateProcess = true
+        }
+        lock.unlock()
+
+        if shouldTerminateProcess {
+            terminateProcess(on: workQueue)
+            return false
+        }
+        return true
+    }
+
     func terminate(on workQueue: DispatchQueue? = nil) {
         var exitInfo: (Bool, TimeInterval, Bool)?
         var shouldTerminateProcess = false
 
         lock.lock()
-        if !terminatedByCaller {
+        if !cancelled {
+            cancelled = true
             terminatedByCaller = true
-            shouldTerminateProcess = true
             closeHandleLocked()
             lineBuffer.removeAll(keepingCapacity: false)
             didEOF = true
@@ -146,22 +184,33 @@ private final class TernStreamSession: @unchecked Sendable {
                 exitInfo = (didReceiveOutput, ProcessInfo.processInfo.systemUptime - startedAt, true)
             }
         }
+        if launched && !didRequestProcessKill {
+            didRequestProcessKill = true
+            shouldTerminateProcess = true
+        }
         lock.unlock()
 
-        if shouldTerminateProcess && process.isRunning {
-            process.terminate()
-            if let workQueue {
-                let proc = process
-                workQueue.asyncAfter(deadline: .now() + .milliseconds(200)) {
-                    if proc.isRunning {
-                        Darwin.kill(proc.processIdentifier, SIGKILL)
-                    }
-                }
-            }
+        if shouldTerminateProcess {
+            terminateProcess(on: workQueue)
         }
 
         if let exitInfo {
             onExit(self, exitInfo.0, exitInfo.1, exitInfo.2)
+        }
+    }
+
+    private func terminateProcess(on workQueue: DispatchQueue?) {
+        guard process.isRunning else {
+            return
+        }
+        process.terminate()
+        if let workQueue {
+            let proc = process
+            workQueue.asyncAfter(deadline: .now() + .milliseconds(200)) {
+                if proc.isRunning && proc.processIdentifier > 0 {
+                    Darwin.kill(proc.processIdentifier, SIGKILL)
+                }
+            }
         }
     }
 
@@ -344,6 +393,7 @@ public final class TernEventMonitor {
     ]
 
     private nonisolated static let reconnectBackoffSeconds: [TimeInterval] = [1.0, 2.0, 5.0, 15.0]
+    private nonisolated static let missingExecutableBackoffSeconds: [TimeInterval] = [5.0, 15.0, 30.0, 60.0]
     private nonisolated static let healthySessionResetThreshold: TimeInterval = 5.0
 
     public var onEvent: ((TernEvent) -> Void)?
@@ -358,6 +408,7 @@ public final class TernEventMonitor {
     private var reconnectTask: Task<Void, Never>?
     private var streamGeneration: UInt64 = 0
     private var backoffIndex = 0
+    private var missingExecutableBackoffIndex = 0
 
     public init(
         executableResolver: @escaping @Sendable () -> String? = { LiveTerminalMetadataResolver.resolveTernExecutable() },
@@ -382,6 +433,7 @@ public final class TernEventMonitor {
 
         isRunning = true
         backoffIndex = 0
+        missingExecutableBackoffIndex = 0
         registerWorkspaceObservers()
 
         if !isScreenAsleep {
@@ -452,6 +504,7 @@ public final class TernEventMonitor {
         }
 
         backoffIndex = 0
+        missingExecutableBackoffIndex = 0
         beginStream()
     }
 
@@ -475,7 +528,11 @@ public final class TernEventMonitor {
                   !executable.isEmpty else {
                 DispatchQueue.main.async { [weak self] in
                     MainActor.assumeIsolated {
-                        self?.handleStreamEnded(generation: generation, resetBackoff: false)
+                        self?.handleStreamEnded(
+                            generation: generation,
+                            resetBackoff: false,
+                            executableMissing: true
+                        )
                     }
                 }
                 return
@@ -514,21 +571,27 @@ public final class TernEventMonitor {
                 }
             )
 
+            let didLaunch: Bool
             do {
                 session.attachHandlers(on: workQueue)
                 processBox.replaceActive(session, workQueue: workQueue)
-                try process.run()
-                try? stdoutPipe.fileHandleForWriting.close()
+                didLaunch = try session.launch(
+                    writeHandle: stdoutPipe.fileHandleForWriting,
+                    on: workQueue
+                )
             } catch {
                 processBox.clearIfMatching(session)
-                stdoutPipe.fileHandleForReading.readabilityHandler = nil
-                try? stdoutPipe.fileHandleForReading.close()
-                try? stdoutPipe.fileHandleForWriting.close()
+                session.terminate(on: workQueue)
                 DispatchQueue.main.async { [weak self] in
                     MainActor.assumeIsolated {
                         self?.handleStreamEnded(generation: generation, resetBackoff: false)
                     }
                 }
+                return
+            }
+
+            guard didLaunch else {
+                processBox.clearIfMatching(session)
                 return
             }
 
@@ -562,18 +625,33 @@ public final class TernEventMonitor {
         }
     }
 
-    private func handleStreamEnded(generation: UInt64, resetBackoff: Bool) {
+    private func handleStreamEnded(
+        generation: UInt64,
+        resetBackoff: Bool,
+        executableMissing: Bool = false
+    ) {
         guard isRunning, !isScreenAsleep, streamGeneration == generation else {
             return
         }
 
-        if resetBackoff {
-            backoffIndex = 0
-        }
+        let delay: TimeInterval
+        if executableMissing {
+            delay = Self.missingExecutableBackoffSeconds[
+                min(missingExecutableBackoffIndex, Self.missingExecutableBackoffSeconds.count - 1)
+            ]
+            if missingExecutableBackoffIndex < Self.missingExecutableBackoffSeconds.count - 1 {
+                missingExecutableBackoffIndex += 1
+            }
+        } else {
+            missingExecutableBackoffIndex = 0
+            if resetBackoff {
+                backoffIndex = 0
+            }
 
-        let delay = Self.reconnectBackoffSeconds[min(backoffIndex, Self.reconnectBackoffSeconds.count - 1)]
-        if backoffIndex < Self.reconnectBackoffSeconds.count - 1 {
-            backoffIndex += 1
+            delay = Self.reconnectBackoffSeconds[min(backoffIndex, Self.reconnectBackoffSeconds.count - 1)]
+            if backoffIndex < Self.reconnectBackoffSeconds.count - 1 {
+                backoffIndex += 1
+            }
         }
 
         reconnectTask?.cancel()

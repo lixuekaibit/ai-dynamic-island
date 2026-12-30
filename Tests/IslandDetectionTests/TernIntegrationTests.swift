@@ -279,6 +279,59 @@ final class TernIntegrationTests: XCTestCase {
         XCTAssertTrue(TerminalMetadataParser.parseTernInspectJSON(Data("not-json".utf8)).isEmpty)
     }
 
+    func testParseTernInspectJSONSkipsBlocksWhosePaneRecordExitedOrHibernated() {
+        let json = """
+        {
+          "sessions": [
+            {
+              "id": 2,
+              "name": "Default",
+              "tabs": [
+                {
+                  "id": 20,
+                  "number": 1,
+                  "name": "Main",
+                  "blocks": [
+                    {"id": 200, "title": "fish", "exited": null, "hibernated": false, "live": true},
+                    {"id": 201, "title": "exited-in-panes", "exited": null, "hibernated": false, "live": true},
+                    {"id": 202, "title": "hibernated-in-panes", "exited": null, "hibernated": false, "live": true}
+                  ]
+                }
+              ]
+            }
+          ],
+          "panes": [
+            {"pane": 200, "title": "fish", "working": false, "exited": null, "hibernated": false},
+            {"pane": 201, "title": "exited-in-panes", "working": false, "exited": 0, "hibernated": false},
+            {"pane": 202, "title": "hibernated-in-panes", "working": false, "exited": null, "hibernated": true}
+          ]
+        }
+        """
+
+        let parsed = TerminalMetadataParser.parseTernInspectJSON(Data(json.utf8))
+        XCTAssertEqual(parsed.count, 1)
+        XCTAssertEqual(parsed["200"]?.isSplitPane, false)
+        XCTAssertNil(parsed["201"])
+        XCTAssertNil(parsed["202"])
+    }
+
+    func testTernEnvPrecedenceOverStaleTerminalVariable() {
+        let paneInfo = TerminalSessionInfo.fromEnvironment([
+            "TERMINAL": "ghostty",
+            "TERN_PANE": "55834574899"
+        ])
+        XCTAssertEqual(paneInfo?.terminalApp, "Tern")
+        XCTAssertEqual(paneInfo?.multiplexer, "Tern")
+        XCTAssertEqual(paneInfo?.paneID, "55834574899")
+
+        let socketInfo = TerminalSessionInfo.fromEnvironment([
+            "TERMINAL": "ghostty",
+            "TERN_PANE_SOCKET": "/tmp/tern-pane.sock"
+        ])
+        XCTAssertEqual(socketInfo?.terminalApp, "Tern")
+        XCTAssertEqual(socketInfo?.multiplexer, "Tern")
+    }
+
     func testTernEventParserValidAndInvalidLines() {
         XCTAssertEqual(
             TernEventParser.parseLine(#"{"event":"status_changed","pane":55834574868,"state":"working","outcome":null}"#),
@@ -551,7 +604,8 @@ final class TernIntegrationTests: XCTestCase {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         XCTAssertEqual(recordedArgs, "events --filter status_changed,pane_exited,pane_closed,pane_hibernated")
 
-        // Verify sleep pauses and wake reconnects.
+        // Verify sleep pauses and wake reconnects, updating isScreenAsleep.
+        XCTAssertFalse(monitor.isScreenAsleep)
         let receivedAfterWake = expectation(description: "Received Tern events after wake")
         monitor.onEvent = { event in
             events.append(event)
@@ -560,9 +614,119 @@ final class TernIntegrationTests: XCTestCase {
             }
         }
         center.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        XCTAssertTrue(monitor.isScreenAsleep)
         center.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        XCTAssertFalse(monitor.isScreenAsleep)
         wait(for: [receivedAfterWake], timeout: 3.0)
 
         monitor.stop()
+    }
+
+    @MainActor
+    func testTernEventMonitorPartialLineChunkingAndTrailingEOF() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tern-chunk-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let scriptURL = tempDir.appendingPathComponent("chunked-tern")
+        let script = """
+        #!/bin/sh
+        printf '{"event":"status_changed","pane":101,'
+        sleep 0.08
+        printf '"state":"working","outcome":null}\r\n'
+        printf '{"event":"status_changed","pane":'
+        sleep 0.05
+        printf '102,"state":"waiting_input"'
+        sleep 0.05
+        printf ',"outcome":"approval"}\n'
+        printf '{"event":"pane_closed","pane":103}'
+        """
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+
+        let center = NotificationCenter()
+        let monitor = TernEventMonitor(
+            executableResolver: { scriptURL.path },
+            notificationCenter: center
+        )
+
+        let receivedAll = expectation(description: "Received chunked Tern events including trailing EOF line")
+        var events: [TernEvent] = []
+        monitor.onEvent = { event in
+            events.append(event)
+            if events.count == 3 {
+                receivedAll.fulfill()
+            }
+        }
+
+        monitor.start()
+        wait(for: [receivedAll], timeout: 3.0)
+        monitor.stop()
+
+        XCTAssertEqual(
+            events,
+            [
+                .statusChanged(paneID: "101", state: .working, outcome: nil),
+                .statusChanged(paneID: "102", state: .waitingInput, outcome: "approval"),
+                .paneClosed(paneID: "103")
+            ]
+        )
+    }
+
+    @MainActor
+    func testTernEventMonitorNonExecutableLaunchFailureAndMissingExecutableBackoff() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tern-launch-fail-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let nonExecURL = tempDir.appendingPathComponent("not-executable")
+        try Data("plain text".utf8).write(to: nonExecURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: nonExecURL.path)
+
+        let failMonitor = TernEventMonitor(
+            executableResolver: { nonExecURL.path },
+            notificationCenter: NotificationCenter()
+        )
+        failMonitor.start()
+        let launchSettled = expectation(description: "Non-executable launch failure handled without crash")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            launchSettled.fulfill()
+        }
+        wait(for: [launchSettled], timeout: 1.0)
+        failMonitor.stop()
+
+        final class CounterBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() {
+                lock.lock()
+                value += 1
+                lock.unlock()
+            }
+            func current() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+        let counter = CounterBox()
+        let missingMonitor = TernEventMonitor(
+            executableResolver: {
+                counter.increment()
+                return nil
+            },
+            notificationCenter: NotificationCenter()
+        )
+        missingMonitor.start()
+        let waitedPastFastBackoff = expectation(description: "Missing executable uses slow backoff (>1s)")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+            waitedPastFastBackoff.fulfill()
+        }
+        wait(for: [waitedPastFastBackoff], timeout: 2.5)
+        missingMonitor.stop()
+
+        XCTAssertEqual(counter.current(), 1)
     }
 }

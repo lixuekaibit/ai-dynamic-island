@@ -430,6 +430,150 @@ final class ZeroFalsePositiveRegressionTests: XCTestCase {
         XCTAssertEqual(state.presentationMode, .collapsed)
     }
 
+    func testTernWaitingInputDoesNotCollideWithOtherTerminalPaneIDOne() {
+        var state = IslandState()
+        for (idx, terminalApp) in ["WezTerm", "iTerm2", "Kitty"].enumerated() {
+            state.upsertAgent(
+                AgentInstance(
+                    id: "cli:agy:\(2000 + idx)",
+                    name: "agy CLI",
+                    company: .google,
+                    source: .agyCLI,
+                    status: .running,
+                    subtitle: "\(terminalApp) session",
+                    workspacePath: "/tmp/repo-\(idx)",
+                    processIdentifier: Int32(2000 + idx),
+                    terminalInfo: TerminalSessionInfo(
+                        terminalApp: terminalApp,
+                        multiplexer: nil,
+                        paneID: "1",
+                        isSplitPane: true
+                    ),
+                    lastUpdated: baseDate,
+                    isDeepIntegrated: false
+                ),
+                now: baseDate
+            )
+        }
+
+        XCTAssertNil(
+            state.handleTerminalPaneState(
+                paneID: "1",
+                multiplexer: "Tern",
+                state: "waiting_input",
+                now: baseDate.addingTimeInterval(1)
+            )
+        )
+        XCTAssertTrue(state.extensionNotices.isEmpty)
+        XCTAssertEqual(state.presentationMode, .collapsed)
+
+        // A Tern agent with matching terminalApp and nil multiplexer still matches pane "1".
+        state.upsertAgent(
+            AgentInstance(
+                id: "cli:agy:2999",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "Tern session",
+                workspacePath: "/tmp/repo-tern",
+                processIdentifier: 2999,
+                terminalInfo: TerminalSessionInfo(
+                    terminalApp: "Tern",
+                    multiplexer: nil,
+                    paneID: "1",
+                    isSplitPane: true
+                ),
+                lastUpdated: baseDate,
+                isDeepIntegrated: false
+            ),
+            now: baseDate
+        )
+        let notice = state.handleTerminalPaneState(
+            paneID: "1",
+            multiplexer: "Tern",
+            state: "waiting_input",
+            now: baseDate.addingTimeInterval(2)
+        )
+        XCTAssertEqual(notice?.id, IslandState.paneWaitNoticeID(for: "1"))
+        XCTAssertEqual(notice?.actionPayload, "focus-agent:cli:agy:2999")
+    }
+
+    func testFinishingOneOfTwoConcurrentToolsDoesNotDismissPaneWaitAlert() {
+        var state = IslandState()
+        state.upsertAgent(
+            AgentInstance(
+                id: "agy:conv-concurrent",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "Working",
+                workspacePath: "/tmp/repo",
+                terminalInfo: TerminalSessionInfo(
+                    terminalApp: "Tern",
+                    multiplexer: "Tern",
+                    paneID: "p-concurrent",
+                    isSplitPane: true
+                ),
+                lastUpdated: baseDate,
+                isDeepIntegrated: true,
+                conversationID: "conv-concurrent"
+            ),
+            now: baseDate
+        )
+
+        let toolA = makeStartedEvent(
+            id: "tc-concurrent-a",
+            agentID: "agy:conv-concurrent",
+            toolName: "run_command",
+            preview: "swift build",
+            isCommandTool: true,
+            mayRequireApproval: false,
+            at: baseDate
+        )
+        let toolB = makeStartedEvent(
+            id: "tc-concurrent-b",
+            agentID: "agy:conv-concurrent",
+            toolName: "run_command",
+            preview: "git push origin main",
+            isCommandTool: true,
+            mayRequireApproval: false,
+            at: baseDate.addingTimeInterval(0.1)
+        )
+        state.handleToolActivity(toolA)
+        state.handleToolActivity(toolB)
+
+        let notice = state.handleTerminalPaneState(
+            paneID: "p-concurrent",
+            multiplexer: "Tern",
+            state: "waiting_input",
+            now: baseDate.addingTimeInterval(0.5)
+        )
+        XCTAssertEqual(notice?.id, IslandState.paneWaitNoticeID(for: "p-concurrent"))
+
+        var finishedA = toolA
+        finishedA.phase = .finished
+        finishedA.timestamp = baseDate.addingTimeInterval(1.0)
+        state.handleToolActivity(finishedA)
+        XCTAssertTrue(
+            state.extensionNotices.contains { $0.id == IslandState.paneWaitNoticeID(for: "p-concurrent") },
+            "Pane waiting alert must remain while tool B is still in flight"
+        )
+        if case .extensionAlert(let active) = state.presentationMode {
+            XCTAssertEqual(active.id, IslandState.paneWaitNoticeID(for: "p-concurrent"))
+        } else {
+            XCTFail("Expected pane waiting alert to stay presented while tool B is in flight")
+        }
+
+        var finishedB = toolB
+        finishedB.phase = .finished
+        finishedB.timestamp = baseDate.addingTimeInterval(2.0)
+        state.handleToolActivity(finishedB)
+        XCTAssertTrue(state.extensionNotices.isEmpty)
+        XCTAssertEqual(state.presentationMode, .collapsed)
+    }
+
     // MARK: - 6. Positive authoritative waiting signals
 
     func testPositiveSignalsPopupAndAutoDismissAcrossTernTranscriptAndAskQuestion() {

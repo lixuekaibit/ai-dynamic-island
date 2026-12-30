@@ -468,6 +468,12 @@ public struct TerminalSessionInfo: Hashable, Codable, Sendable {
            let known = normalizedTerminalName(bundleID) {
             return known
         }
+        if nonEmpty(environment["TERN_PANE"]) != nil
+            || nonEmpty(environment["TERN_PANE_SOCKET"]) != nil
+            || nonEmpty(environment["TERN_DAEMON_SOCKET"]) != nil
+            || nonEmpty(environment["TERN_EXE"]) != nil {
+            return "Tern"
+        }
         if let terminalVar = nonEmpty(environment["TERMINAL"]),
            let known = normalizedTerminalName(terminalVar) {
             return known
@@ -486,12 +492,6 @@ public struct TerminalSessionInfo: Hashable, Codable, Sendable {
         }
         if nonEmpty(environment["WARP_SESSION_ID"]) != nil {
             return "Warp"
-        }
-        if nonEmpty(environment["TERN_PANE"]) != nil
-            || nonEmpty(environment["TERN_PANE_SOCKET"]) != nil
-            || nonEmpty(environment["TERN_DAEMON_SOCKET"]) != nil
-            || nonEmpty(environment["TERN_EXE"]) != nil {
-            return "Tern"
         }
         return nil
     }

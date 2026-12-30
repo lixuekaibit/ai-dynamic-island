@@ -1390,13 +1390,15 @@ public final class AppCoordinator: NSObject {
                         preview: preview,
                         now: now
                     )
-                case .active, .unknown:
+                case .active:
                     _ = store.handleTranscriptStepStatus(
                         agentID: agentID,
                         isWaitingForUser: false,
                         isTerminalStep: false,
                         now: now
                     )
+                case .unknown:
+                    break
                 }
             }
         }
