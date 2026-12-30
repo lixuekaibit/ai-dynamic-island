@@ -3322,4 +3322,299 @@ final class IslandStateEngineTests: XCTestCase {
         XCTAssertEqual(state.extensionNotices, [demoNotice])
         XCTAssertEqual(state.presentationMode, .extensionAlert(demoNotice))
     }
+
+    @MainActor
+    func testHandleTerminalPaneStateAndZeroFPGuard() {
+        let store = IslandStore(
+            extensionAutoDismissDuration: .milliseconds(40),
+            approvalAutoParkDuration: nil,
+            approvalExpirationSweepInterval: nil
+        )
+
+        // Pane with no matching AI agent never pops up.
+        XCTAssertNil(
+            store.handleTerminalPaneState(paneID: "nvim-pane", multiplexer: "Tern", state: "waiting_input", now: fixedDate)
+        )
+        XCTAssertTrue(store.extensionNotices.isEmpty)
+        XCTAssertEqual(store.presentationMode, .collapsed)
+
+        // Add Tern fallback root + shared-server deep conversation (terminalInfo == nil).
+        let ternInfo = TerminalSessionInfo(
+            terminalApp: "Tern",
+            terminalID: "tern-win-1",
+            multiplexer: "Tern",
+            multiplexerSession: "win-1",
+            paneID: "p-42",
+            paneTitle: "agy main",
+            isSplitPane: true,
+            programTitle: "Fix zero FP",
+            programState: "working"
+        )
+        store.upsertAgent(
+            AgentInstance(
+                id: "cli:agy:4200",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .active,
+                subtitle: "repo · 终端会话",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 4200,
+                terminalInfo: ternInfo,
+                lastUpdated: fixedDate,
+                isDeepIntegrated: false,
+                isAgentViewSession: true
+            ),
+            now: fixedDate
+        )
+        store.upsertAgent(
+            AgentInstance(
+                id: "agy:conv-42",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "Running",
+                workspacePath: "/tmp/repo",
+                processIdentifier: nil,
+                terminalInfo: nil,
+                lastUpdated: fixedDate.addingTimeInterval(1),
+                isDeepIntegrated: true,
+                conversationID: "conv-42",
+                conversationTitle: "Fix zero FP"
+            ),
+            now: fixedDate.addingTimeInterval(1)
+        )
+        store.handleToolActivity(
+            ToolActivityEvent(
+                toolCallID: "tc-42",
+                agentID: "agy:conv-42",
+                agentName: "agy CLI",
+                company: .google,
+                conversationID: "conv-42",
+                toolName: "run_command",
+                preview: "swift test",
+                phase: .started,
+                isCommandTool: true,
+                mayRequireApproval: false,
+                timestamp: fixedDate.addingTimeInterval(2)
+            )
+        )
+
+        // Subagent on same pane must not dismiss parent's pane alert when it finishes.
+        store.upsertAgent(
+            AgentInstance(
+                id: "agy:sub-42",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "Subagent",
+                workspacePath: "/tmp/repo",
+                processIdentifier: nil,
+                terminalInfo: ternInfo,
+                lastUpdated: fixedDate.addingTimeInterval(2.5),
+                isDeepIntegrated: true,
+                conversationID: "sub-42",
+                parentConversationID: "conv-42"
+            ),
+            now: fixedDate.addingTimeInterval(2.5)
+        )
+
+        let notice = store.handleTerminalPaneState(
+            paneID: "p-42",
+            multiplexer: "Tern",
+            state: "waiting_input",
+            now: fixedDate.addingTimeInterval(3)
+        )
+        XCTAssertEqual(notice?.id, IslandState.paneWaitNoticeID(for: "p-42"))
+        XCTAssertEqual(notice?.actionPayload, "focus-agent:agy:conv-42")
+        XCTAssertEqual(notice?.body, "run_command · swift test")
+        XCTAssertEqual(notice?.persistUntilDismissed, true)
+        XCTAssertEqual(store.allAgents["cli:agy:4200"]?.terminalInfo?.programState, "waiting_input")
+        if case .extensionAlert(let active) = store.presentationMode {
+            XCTAssertEqual(active.id, IslandState.paneWaitNoticeID(for: "p-42"))
+        } else {
+            XCTFail("Expected pane-wait alert to be presented")
+        }
+
+        // Subagent finishing does not clear parent's pane alert.
+        store.handleToolActivity(
+            ToolActivityEvent(
+                toolCallID: "tc-sub-42",
+                agentID: "agy:sub-42",
+                agentName: "agy CLI",
+                company: .google,
+                conversationID: "sub-42",
+                toolName: "read_file",
+                preview: "/tmp/repo/a.swift",
+                phase: .finished,
+                isCommandTool: false,
+                timestamp: fixedDate.addingTimeInterval(3.5)
+            )
+        )
+        XCTAssertEqual(store.extensionNotices.first?.id, IslandState.paneWaitNoticeID(for: "p-42"))
+
+        // Parent's PostToolUse dismisses the pane alert and collapses the island.
+        store.handleToolActivity(
+            ToolActivityEvent(
+                toolCallID: "tc-42",
+                agentID: "agy:conv-42",
+                agentName: "agy CLI",
+                company: .google,
+                conversationID: "conv-42",
+                toolName: "run_command",
+                preview: "swift test",
+                phase: .finished,
+                isCommandTool: true,
+                mayRequireApproval: false,
+                timestamp: fixedDate.addingTimeInterval(4)
+            )
+        )
+        XCTAssertTrue(store.extensionNotices.isEmpty)
+        XCTAssertEqual(store.presentationMode, .collapsed)
+
+        // Blocked alias also pops up, then closed clears and resets programState to idle.
+        _ = store.handleTerminalPaneState(paneID: "p-42", multiplexer: "Tern", state: "blocked", detailOverride: "Awaiting confirmation", now: fixedDate.addingTimeInterval(5))
+        XCTAssertEqual(store.extensionNotices.first?.body, "Awaiting confirmation")
+        _ = store.handleTerminalPaneState(paneID: "p-42", multiplexer: "Tern", state: "closed", now: fixedDate.addingTimeInterval(6))
+        XCTAssertTrue(store.extensionNotices.isEmpty)
+        XCTAssertEqual(store.allAgents["cli:agy:4200"]?.terminalInfo?.programState, "idle")
+    }
+
+    func testResolvedAgentForFocusInheritsParentTernBucketTerminalInfo() {
+        var state = IslandState()
+        let ternInfo = TerminalSessionInfo(
+            terminalApp: "Tern",
+            terminalID: "tern-win-9",
+            multiplexer: "Tern",
+            multiplexerSession: "win-9",
+            paneID: "p-9",
+            paneTitle: "agy tern",
+            isSplitPane: true,
+            programTitle: "Shared Server Chat",
+            programState: "working"
+        )
+        state.upsertAgent(
+            AgentInstance(
+                id: "cli:agy:900",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .active,
+                subtitle: "repo",
+                workspacePath: "/tmp/repo",
+                processIdentifier: 900,
+                terminalInfo: ternInfo,
+                lastUpdated: fixedDate,
+                isDeepIntegrated: false,
+                isAgentViewSession: true
+            ),
+            now: fixedDate
+        )
+        let sharedDeep = AgentInstance(
+            id: "agy:shared-9",
+            name: "agy CLI",
+            company: .google,
+            source: .agyCLI,
+            status: .running,
+            subtitle: "Working",
+            workspacePath: "/tmp/repo",
+            processIdentifier: nil,
+            terminalInfo: nil,
+            lastUpdated: fixedDate.addingTimeInterval(1),
+            isDeepIntegrated: true,
+            conversationID: "shared-9",
+            conversationTitle: "Shared Server Chat"
+        )
+        state.upsertAgent(sharedDeep, now: fixedDate.addingTimeInterval(1))
+
+        let resolved = state.resolvedAgentForFocus(sharedDeep)
+        XCTAssertEqual(resolved.terminalInfo?.terminalApp, "Tern")
+        XCTAssertEqual(resolved.terminalInfo?.multiplexer, "Tern")
+        XCTAssertEqual(resolved.terminalInfo?.paneID, "p-9")
+        XCTAssertEqual(state.resolvedAgentForFocus(agentID: "agy:shared-9")?.terminalInfo?.paneID, "p-9")
+    }
+
+    @MainActor
+    func testHandleTranscriptStepStatusWaitingAndTerminalCleanup() {
+        let store = IslandStore(
+            extensionAutoDismissDuration: .seconds(10),
+            approvalAutoParkDuration: nil,
+            approvalExpirationSweepInterval: nil
+        )
+
+        // Unknown agent with no in-flight tools never pops up.
+        XCTAssertNil(
+            store.handleTranscriptStepStatus(
+                agentID: "agy:ghost",
+                isWaitingForUser: true,
+                isTerminalStep: false,
+                toolName: "run_command",
+                preview: "ls",
+                now: fixedDate
+            )
+        )
+        XCTAssertTrue(store.extensionNotices.isEmpty)
+
+        store.upsertAgent(
+            AgentInstance(
+                id: "agy:tx-1",
+                name: "agy CLI",
+                company: .google,
+                source: .agyCLI,
+                status: .running,
+                subtitle: "Running",
+                workspacePath: "/tmp/repo",
+                lastUpdated: fixedDate,
+                isDeepIntegrated: true,
+                conversationID: "tx-1"
+            ),
+            now: fixedDate
+        )
+        store.handleToolActivity(
+            ToolActivityEvent(
+                toolCallID: "tc-tx-1",
+                agentID: "agy:tx-1",
+                agentName: "agy CLI",
+                company: .google,
+                conversationID: "tx-1",
+                toolName: "edit_file",
+                preview: "/tmp/repo/File.swift",
+                phase: .started,
+                isCommandTool: false,
+                mayRequireApproval: true,
+                timestamp: fixedDate
+            )
+        )
+
+        let waitingNotice = store.handleTranscriptStepStatus(
+            agentID: "agy:tx-1",
+            isWaitingForUser: true,
+            isTerminalStep: false,
+            toolName: "edit_file",
+            preview: "/tmp/repo/File.swift",
+            now: fixedDate.addingTimeInterval(1)
+        )
+        XCTAssertEqual(waitingNotice?.id, IslandState.transcriptWaitNoticeID(for: "agy:tx-1"))
+        XCTAssertEqual(waitingNotice?.body, "edit_file · /tmp/repo/File.swift")
+        if case .extensionAlert(let active) = store.presentationMode {
+            XCTAssertEqual(active.id, IslandState.transcriptWaitNoticeID(for: "agy:tx-1"))
+        } else {
+            XCTFail("Expected transcript-wait alert")
+        }
+
+        // Terminal step clears in-flight tools and dismisses the waiting alert.
+        XCTAssertNil(
+            store.handleTranscriptStepStatus(
+                agentID: "agy:tx-1",
+                isWaitingForUser: false,
+                isTerminalStep: true,
+                now: fixedDate.addingTimeInterval(2)
+            )
+        )
+        XCTAssertTrue(store.inFlightTools.isEmpty)
+        XCTAssertTrue(store.extensionNotices.isEmpty)
+        XCTAssertEqual(store.presentationMode, .collapsed)
+    }
 }

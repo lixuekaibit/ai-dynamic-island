@@ -1373,6 +1373,68 @@ public struct IslandState: Equatable, Sendable {
         "terminal-wait:\(toolCallID)"
     }
 
+    public static func paneWaitNoticeID(for paneID: String) -> String {
+        "terminal-wait:pane:\(paneID)"
+    }
+
+    public static func transcriptWaitNoticeID(for agentID: String) -> String {
+        "terminal-wait:transcript:\(agentID)"
+    }
+
+    public func resolvedAgentForFocus(_ agent: AgentInstance) -> AgentInstance {
+        if TerminalSessionInfo.nonEmpty(agent.terminalInfo?.paneID) != nil {
+            return agent
+        }
+        guard let bucketTerm = resolvedBucket(for: agent)?.agent.terminalInfo else {
+            return agent
+        }
+        var enriched = agent
+        enriched.terminalInfo = agent.terminalInfo?.enriched(with: bucketTerm) ?? bucketTerm
+        return enriched
+    }
+
+    public func resolvedAgentForFocus(agentID: String) -> AgentInstance? {
+        guard let agent = allAgents[agentID] else {
+            return nil
+        }
+        return resolvedAgentForFocus(agent)
+    }
+
+    private func resolvedBucket(for agentID: String) -> AgentTreeNode? {
+        if let agent = allAgents[agentID] {
+            return resolvedBucket(for: agent)
+        }
+        return visibleAgentTree.first { node in
+            node.id == agentID
+                || node.agent.id == agentID
+                || node.conversations.contains { conv in
+                    conv.id == agentID
+                        || (conv.conversationID.map { "agy:\($0)" == agentID } ?? false)
+                        || conv.subagents.contains { $0.id == agentID }
+                }
+        }
+    }
+
+    private func resolvedBucket(for agent: AgentInstance) -> AgentTreeNode? {
+        let convID = Self.resolvedConversationID(for: agent)
+        return visibleAgentTree.first { node in
+            if node.id == agent.id || node.agent.id == agent.id {
+                return true
+            }
+            return node.conversations.contains { conv in
+                if conv.id == agent.id {
+                    return true
+                }
+                if let convID, conv.conversationID == convID {
+                    return true
+                }
+                return conv.subagents.contains { sub in
+                    sub.id == agent.id || (convID != nil && sub.conversationID == convID)
+                }
+            }
+        }
+    }
+
     public var currentApprovalIndex: Int? {
         switch presentationMode {
         case .approval(let active), .alertPeek(let active):
@@ -1429,6 +1491,8 @@ public struct IslandState: Equatable, Sendable {
                 merged.isAgentViewSession = true
             }
         }
+        let isTransitionToStopped = merged.status == .completed || merged.status == .error || merged.status == .idle
+        let preTransitionBucket = isTransitionToStopped ? resolvedBucket(for: merged.id) : nil
         allAgents[merged.id] = merged
 
         let resolvedConvID = Self.resolvedConversationID(for: merged)
@@ -1454,8 +1518,8 @@ public struct IslandState: Equatable, Sendable {
             }
         }
 
-        if merged.status == .completed || merged.status == .error || merged.status == .idle {
-            clearInFlightTools(forAgentID: merged.id)
+        if isTransitionToStopped {
+            clearInFlightTools(forAgentID: merged.id, fallbackBucket: preTransitionBucket)
             cleanupHierarchyOnStop(for: merged, resolvedConvID: resolvedConvID)
             if merged.isSubagent {
                 return
@@ -1505,8 +1569,9 @@ public struct IslandState: Equatable, Sendable {
     }
 
     public mutating func removeAgent(id: String) {
-        guard let removed = allAgents.removeValue(forKey: id) else { return }
+        guard let removed = allAgents[id] else { return }
         clearInFlightTools(forAgentID: id)
+        allAgents.removeValue(forKey: id)
         if let convID = Self.resolvedConversationID(for: removed) {
             discoveredSubagentsByParentID.removeValue(forKey: convID)
         }
@@ -2256,7 +2321,7 @@ public struct IslandState: Equatable, Sendable {
 
         switch event.phase {
         case .started:
-            if !event.mayRequireApproval || ApprovalRiskClassifier.isNonInteractiveSafeTool(event.toolName) {
+            if ApprovalRiskClassifier.isNonInteractiveSafeTool(event.toolName) {
                 return
             }
             // Protect against out-of-order socket delivery where PostToolUse beats PreToolUse.
@@ -2287,6 +2352,8 @@ public struct IslandState: Equatable, Sendable {
             }
             inFlightTools.removeValue(forKey: trimmedID)
             dismissExtensionNotice(id: Self.terminalWaitNoticeID(for: trimmedID))
+            dismissExtensionNotice(id: Self.transcriptWaitNoticeID(for: event.agentID))
+            dismissPaneWaitNoticeIfOwned(by: event.agentID)
         }
     }
 
@@ -2322,34 +2389,15 @@ public struct IslandState: Equatable, Sendable {
 
         for id in sortedIDs {
             guard var record = inFlightTools[id] else { continue }
-            if !record.mayRequireApproval || ApprovalRiskClassifier.isNonInteractiveSafeTool(record.toolName) {
+            guard record.mayRequireApproval,
+                  ApprovalRiskClassifier.isInteractiveUserPromptTool(record.toolName) else {
                 continue
             }
-            if liveApprovalIDs.contains(record.toolCallID) {
+            if liveApprovalIDs.contains(record.toolCallID) || record.hasNotifiedStall {
                 continue
             }
-
-            if record.isCommandTool {
-                if record.observedChildProcess {
-                    continue
-                }
-                if recordHasNewChildProcess(record) {
-                    record.observedChildProcess = true
-                    inFlightTools[id] = record
-                    if record.hasNotifiedStall {
-                        dismissExtensionNotice(id: Self.terminalWaitNoticeID(for: record.toolCallID))
-                    }
-                    continue
-                }
-                if record.hasNotifiedStall {
-                    continue
-                }
-                guard now.timeIntervalSince(record.startedAt) >= commandThreshold else { continue }
-            } else {
-                if record.hasNotifiedStall {
-                    continue
-                }
-                guard now.timeIntervalSince(record.startedAt) >= nonCommandThreshold else { continue }
+            guard now.timeIntervalSince(record.startedAt) >= nonCommandThreshold else {
+                continue
             }
 
             record.hasNotifiedStall = true
@@ -2381,11 +2429,330 @@ public struct IslandState: Equatable, Sendable {
         return generatedNotices
     }
 
+    @discardableResult
+    public mutating func handleTerminalPaneState(
+        paneID: String,
+        multiplexer: String = "Tern",
+        state rawState: String,
+        outcome: String? = nil,
+        detailOverride: String? = nil,
+        now: Date = Date()
+    ) -> ExtensionNotice? {
+        guard let cleanPaneID = TerminalSessionInfo.nonEmpty(paneID) else {
+            return nil
+        }
+        let normalizedState = rawState.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedMux = TerminalSessionInfo.nonEmpty(multiplexer)?.lowercased()
+
+        func matchesPane(_ info: TerminalSessionInfo?) -> Bool {
+            guard let info,
+                  let candidatePane = TerminalSessionInfo.nonEmpty(info.paneID),
+                  candidatePane == cleanPaneID else {
+                return false
+            }
+            if let normalizedMux,
+               let candidateMux = TerminalSessionInfo.nonEmpty(info.multiplexer)?.lowercased() {
+                return candidateMux == normalizedMux
+            }
+            return true
+        }
+
+        var matchedAgentIDs = Set<String>()
+        var matchingProgramTitles: [String] = []
+        for (id, agent) in allAgents where agent.status.isLiveRunning && matchesPane(agent.terminalInfo) {
+            matchedAgentIDs.insert(id)
+            if let title = TerminalSessionInfo.nonEmpty(agent.terminalInfo?.programTitle) {
+                matchingProgramTitles.append(title)
+            }
+        }
+
+        var matchingConvIDs = Set<String>()
+        for node in visibleAgentTree where matchesPane(node.agent.terminalInfo) {
+            if let title = TerminalSessionInfo.nonEmpty(node.agent.terminalInfo?.programTitle) {
+                matchingProgramTitles.append(title)
+            }
+            if allAgents[node.id]?.status.isLiveRunning == true {
+                matchedAgentIDs.insert(node.id)
+            }
+            if allAgents[node.agent.id]?.status.isLiveRunning == true {
+                matchedAgentIDs.insert(node.agent.id)
+            }
+            for conv in node.conversations {
+                if let convID = TerminalSessionInfo.nonEmpty(conv.conversationID) {
+                    matchingConvIDs.insert(convID)
+                }
+                if allAgents[conv.id]?.status.isLiveRunning == true {
+                    matchedAgentIDs.insert(conv.id)
+                }
+                for sub in conv.subagents {
+                    if let subConvID = TerminalSessionInfo.nonEmpty(sub.conversationID) {
+                        matchingConvIDs.insert(subConvID)
+                    }
+                    if allAgents[sub.id]?.status.isLiveRunning == true {
+                        matchedAgentIDs.insert(sub.id)
+                    }
+                }
+            }
+        }
+        if !matchingConvIDs.isEmpty {
+            for (id, agent) in allAgents where agent.status.isLiveRunning && agent.isDeepIntegrated {
+                if let convID = Self.resolvedConversationID(for: agent),
+                   matchingConvIDs.contains(convID) {
+                    matchedAgentIDs.insert(id)
+                }
+            }
+        }
+
+        // ZERO-FP GUARD: Never emit notices for non-AI panes (e.g. nvim, notebook.panel, plain shell).
+        guard !matchedAgentIDs.isEmpty else {
+            dismissExtensionNotice(id: Self.paneWaitNoticeID(for: cleanPaneID))
+            return nil
+        }
+
+        let mappedProgramState: String?
+        switch normalizedState {
+        case "waiting_input", "blocked":
+            mappedProgramState = "waiting_input"
+        case "working":
+            mappedProgramState = "working"
+        case "idle", "done", "error", "exited", "closed":
+            mappedProgramState = "idle"
+        default:
+            mappedProgramState = nil
+        }
+
+        if let mappedProgramState {
+            for id in matchedAgentIDs {
+                if allAgents[id]?.terminalInfo != nil {
+                    allAgents[id]?.terminalInfo?.programState = mappedProgramState
+                }
+            }
+        }
+
+        switch normalizedState {
+        case "waiting_input", "blocked":
+            let activeToolAgentIDs = Set(
+                inFlightTools.values
+                    .filter { matchedAgentIDs.contains($0.agentID) }
+                    .map(\.agentID)
+            )
+            let matchedAgents = matchedAgentIDs.compactMap { allAgents[$0] }
+            let sortedCandidates = matchedAgents.sorted { lhs, rhs in
+                let lhsRank = Self.paneAgentSelectionRank(lhs, hasInFlightTool: activeToolAgentIDs.contains(lhs.id))
+                let rhsRank = Self.paneAgentSelectionRank(rhs, hasInFlightTool: activeToolAgentIDs.contains(rhs.id))
+                if lhsRank != rhsRank {
+                    return lhsRank < rhsRank
+                }
+                if lhs.lastUpdated != rhs.lastUpdated {
+                    return lhs.lastUpdated > rhs.lastUpdated
+                }
+                return lhs.id < rhs.id
+            }
+            guard let bestAgent = sortedCandidates.first else {
+                return nil
+            }
+
+            let latestTool = inFlightTools.values
+                .filter { $0.agentID == bestAgent.id }
+                .sorted { lhs, rhs in
+                    if lhs.startedAt != rhs.startedAt {
+                        return lhs.startedAt > rhs.startedAt
+                    }
+                    return lhs.toolCallID < rhs.toolCallID
+                }
+                .first
+                ?? inFlightTools.values
+                .filter { matchedAgentIDs.contains($0.agentID) }
+                .sorted { lhs, rhs in
+                    if lhs.startedAt != rhs.startedAt {
+                        return lhs.startedAt > rhs.startedAt
+                    }
+                    return lhs.toolCallID < rhs.toolCallID
+                }
+                .first
+
+            let body: String
+            if let override = TerminalSessionInfo.nonEmpty(detailOverride) {
+                body = override
+            } else if let latestTool {
+                body = Self.formatToolPreview(toolName: latestTool.toolName, preview: latestTool.preview)
+            } else if let convTitle = TerminalSessionInfo.nonEmpty(bestAgent.conversationTitle) {
+                body = convTitle
+            } else if let programTitle = TerminalSessionInfo.nonEmpty(bestAgent.terminalInfo?.programTitle)
+                ?? matchingProgramTitles.first {
+                body = programTitle
+            } else if let subtitle = TerminalSessionInfo.nonEmpty(bestAgent.subtitle) {
+                body = subtitle
+            } else {
+                body = "终端等待确认"
+            }
+
+            let notice = ExtensionNotice(
+                id: Self.paneWaitNoticeID(for: cleanPaneID),
+                source: bestAgent.name,
+                title: "\(bestAgent.name) 等待终端确认",
+                body: body,
+                badgeText: "终端待确认",
+                company: bestAgent.company,
+                priority: .urgent,
+                style: .warning,
+                autoExpand: true,
+                persistUntilDismissed: true,
+                createdAt: now,
+                actionLabel: "聚焦终端",
+                actionPayload: "focus-agent:\(bestAgent.id)"
+            )
+            _ = pushExtensionNotice(notice)
+            return notice
+
+        case "working", "idle", "done", "error", "exited", "closed":
+            dismissExtensionNotice(id: Self.paneWaitNoticeID(for: cleanPaneID))
+            for id in matchedAgentIDs {
+                dismissExtensionNotice(id: Self.transcriptWaitNoticeID(for: id))
+            }
+            return nil
+
+        default:
+            return nil
+        }
+    }
+
+    @discardableResult
+    public mutating func handleTranscriptStepStatus(
+        agentID: String,
+        isWaitingForUser: Bool,
+        isTerminalStep: Bool,
+        toolName: String? = nil,
+        preview: String? = nil,
+        now: Date = Date()
+    ) -> ExtensionNotice? {
+        if isTerminalStep {
+            clearInFlightTools(forAgentID: agentID)
+            dismissExtensionNotice(id: Self.transcriptWaitNoticeID(for: agentID))
+            return nil
+        }
+
+        if isWaitingForUser {
+            let agent = allAgents[agentID]
+            let latestTool = inFlightTools.values
+                .filter { $0.agentID == agentID }
+                .sorted { lhs, rhs in
+                    if lhs.startedAt != rhs.startedAt {
+                        return lhs.startedAt > rhs.startedAt
+                    }
+                    return lhs.toolCallID < rhs.toolCallID
+                }
+                .first
+
+            guard agent != nil || latestTool != nil else {
+                return nil
+            }
+
+            let agentName = agent?.name ?? latestTool?.agentName ?? "agy CLI"
+            let company = agent?.company ?? latestTool?.company ?? .google
+            let cleanTool = TerminalSessionInfo.nonEmpty(toolName)
+            let cleanPreview = TerminalSessionInfo.nonEmpty(preview)
+
+            let body: String
+            if let cleanTool, let cleanPreview {
+                body = Self.formatToolPreview(toolName: cleanTool, preview: cleanPreview)
+            } else if let cleanTool {
+                body = cleanTool
+            } else if let cleanPreview {
+                body = cleanPreview
+            } else if let latestTool {
+                body = Self.formatToolPreview(toolName: latestTool.toolName, preview: latestTool.preview)
+            } else if let convTitle = TerminalSessionInfo.nonEmpty(agent?.conversationTitle) {
+                body = convTitle
+            } else if let subtitle = TerminalSessionInfo.nonEmpty(agent?.subtitle) {
+                body = subtitle
+            } else {
+                body = "终端等待确认"
+            }
+
+            let notice = ExtensionNotice(
+                id: Self.transcriptWaitNoticeID(for: agentID),
+                source: agentName,
+                title: "\(agentName) 等待终端确认",
+                body: body,
+                badgeText: "终端待确认",
+                company: company,
+                priority: .urgent,
+                style: .warning,
+                autoExpand: true,
+                persistUntilDismissed: true,
+                createdAt: now,
+                actionLabel: "聚焦终端",
+                actionPayload: "focus-agent:\(agentID)"
+            )
+            _ = pushExtensionNotice(notice)
+            return notice
+        }
+
+        dismissExtensionNotice(id: Self.transcriptWaitNoticeID(for: agentID))
+        return nil
+    }
+
+    private static func paneAgentSelectionRank(_ agent: AgentInstance, hasInFlightTool: Bool) -> Int {
+        if agent.isDeepIntegrated && hasInFlightTool {
+            return 0
+        }
+        if agent.isDeepIntegrated {
+            return 1
+        }
+        if hasInFlightTool {
+            return 2
+        }
+        return 3
+    }
+
+    private static func formatToolPreview(toolName: String, preview: String) -> String {
+        let trimmedPreview = preview.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedPreview.isEmpty || trimmedPreview == toolName {
+            return toolName
+        }
+        return "\(toolName) · \(trimmedPreview)"
+    }
+
     public mutating func clearSavedApprovalRules() {
         policyEngine = ApprovalPolicyEngine()
     }
 
-    private mutating func clearInFlightTools(forAgentID agentID: String) {
+    private mutating func dismissPaneWaitNoticeIfOwned(
+        by agentID: String,
+        fallbackBucket: AgentTreeNode? = nil
+    ) {
+        let directAgent = allAgents[agentID]
+        if let directPaneID = TerminalSessionInfo.nonEmpty(directAgent?.terminalInfo?.paneID) {
+            let noticeID = Self.paneWaitNoticeID(for: directPaneID)
+            if directAgent?.isSubagent == true {
+                if let notice = extensionNotices.first(where: { $0.id == noticeID }),
+                   notice.actionPayload == "focus-agent:\(agentID)" {
+                    dismissExtensionNotice(id: noticeID)
+                }
+            } else {
+                dismissExtensionNotice(id: noticeID)
+            }
+            return
+        }
+        guard let bucket = fallbackBucket ?? resolvedBucket(for: agentID),
+              let paneID = TerminalSessionInfo.nonEmpty(bucket.agent.terminalInfo?.paneID) else {
+            return
+        }
+        let noticeID = Self.paneWaitNoticeID(for: paneID)
+        guard let notice = extensionNotices.first(where: { $0.id == noticeID }) else {
+            return
+        }
+        if notice.actionPayload == "focus-agent:\(agentID)"
+            || (directAgent?.isSubagent != true && notice.actionPayload == "focus-agent:\(bucket.id)") {
+            dismissExtensionNotice(id: noticeID)
+        }
+    }
+
+    private mutating func clearInFlightTools(
+        forAgentID agentID: String,
+        fallbackBucket: AgentTreeNode? = nil
+    ) {
         let matchingIDs = inFlightTools.values
             .filter { $0.agentID == agentID }
             .map(\.toolCallID)
@@ -2393,6 +2760,8 @@ public struct IslandState: Equatable, Sendable {
             inFlightTools.removeValue(forKey: toolCallID)
             dismissExtensionNotice(id: Self.terminalWaitNoticeID(for: toolCallID))
         }
+        dismissExtensionNotice(id: Self.transcriptWaitNoticeID(for: agentID))
+        dismissPaneWaitNoticeIfOwned(by: agentID, fallbackBucket: fallbackBucket)
     }
 
     public func makePersistedSnapshot(now: Date = Date()) -> PersistedPendingTasksSnapshot {
@@ -3238,6 +3607,14 @@ public final class IslandStore {
         )
     }
 
+    public func resolvedAgentForFocus(_ agent: AgentInstance) -> AgentInstance {
+        state.resolvedAgentForFocus(agent)
+    }
+
+    public func resolvedAgentForFocus(agentID: String) -> AgentInstance? {
+        state.resolvedAgentForFocus(agentID: agentID)
+    }
+
     public func handleToolActivity(
         _ event: ToolActivityEvent,
         baselineChildPIDs: Set<Int32> = []
@@ -3246,22 +3623,128 @@ public final class IslandStore {
         let prevRetained = state.retainedApprovals
         let prevNotices = state.extensionNotices
 
-        let wasShowingTarget: Bool
-        if event.phase == .finished,
-           case .extensionAlert(let active) = state.presentationMode,
-           active.id == IslandState.terminalWaitNoticeID(for: event.toolCallID) {
-            wasShowingTarget = true
-            cancelExtensionAlertTask()
+        let previousAlertID: String?
+        if case .extensionAlert(let active) = state.presentationMode {
+            previousAlertID = active.id
         } else {
-            wasShowingTarget = false
+            previousAlertID = nil
         }
 
         state.handleToolActivity(event, baselineChildPIDs: baselineChildPIDs)
+
+        let currentAlertID: String?
+        if case .extensionAlert(let active) = state.presentationMode {
+            currentAlertID = active.id
+        } else {
+            currentAlertID = nil
+        }
+
         persistIfChanged(prevQueue: prevQueue, prevRetained: prevRetained, prevNotices: prevNotices)
-        if wasShowingTarget {
+        if previousAlertID != nil && currentAlertID == nil {
+            cancelExtensionAlertTask()
             isExtensionAlertHovered = false
             syncApprovalAutoParkTimer()
         }
+    }
+
+    @discardableResult
+    public func handleTerminalPaneState(
+        paneID: String,
+        multiplexer: String = "Tern",
+        state rawState: String,
+        outcome: String? = nil,
+        detailOverride: String? = nil,
+        now: Date = Date()
+    ) -> ExtensionNotice? {
+        let prevQueue = state.approvalQueue
+        let prevRetained = state.retainedApprovals
+        let prevNotices = state.extensionNotices
+
+        let previousAlertID: String?
+        if case .extensionAlert(let active) = state.presentationMode {
+            previousAlertID = active.id
+        } else {
+            previousAlertID = nil
+        }
+
+        let notice = state.handleTerminalPaneState(
+            paneID: paneID,
+            multiplexer: multiplexer,
+            state: rawState,
+            outcome: outcome,
+            detailOverride: detailOverride,
+            now: now
+        )
+
+        let currentAlertID: String?
+        if case .extensionAlert(let active) = state.presentationMode {
+            currentAlertID = active.id
+        } else {
+            currentAlertID = nil
+        }
+
+        if previousAlertID != nil && currentAlertID == nil {
+            cancelExtensionAlertTask()
+            isExtensionAlertHovered = false
+            syncApprovalAutoParkTimer()
+        }
+
+        persistIfChanged(prevQueue: prevQueue, prevRetained: prevRetained, prevNotices: prevNotices, now: now)
+        if case .extensionAlert(let presented) = state.presentationMode,
+           presented.id != previousAlertID {
+            handleNewExtensionAlertPresented(presented)
+        }
+        return notice
+    }
+
+    @discardableResult
+    public func handleTranscriptStepStatus(
+        agentID: String,
+        isWaitingForUser: Bool,
+        isTerminalStep: Bool,
+        toolName: String? = nil,
+        preview: String? = nil,
+        now: Date = Date()
+    ) -> ExtensionNotice? {
+        let prevQueue = state.approvalQueue
+        let prevRetained = state.retainedApprovals
+        let prevNotices = state.extensionNotices
+
+        let previousAlertID: String?
+        if case .extensionAlert(let active) = state.presentationMode {
+            previousAlertID = active.id
+        } else {
+            previousAlertID = nil
+        }
+
+        let notice = state.handleTranscriptStepStatus(
+            agentID: agentID,
+            isWaitingForUser: isWaitingForUser,
+            isTerminalStep: isTerminalStep,
+            toolName: toolName,
+            preview: preview,
+            now: now
+        )
+
+        let currentAlertID: String?
+        if case .extensionAlert(let active) = state.presentationMode {
+            currentAlertID = active.id
+        } else {
+            currentAlertID = nil
+        }
+
+        if previousAlertID != nil && currentAlertID == nil {
+            cancelExtensionAlertTask()
+            isExtensionAlertHovered = false
+            syncApprovalAutoParkTimer()
+        }
+
+        persistIfChanged(prevQueue: prevQueue, prevRetained: prevRetained, prevNotices: prevNotices, now: now)
+        if case .extensionAlert(let presented) = state.presentationMode,
+           presented.id != previousAlertID {
+            handleNewExtensionAlertPresented(presented)
+        }
+        return notice
     }
 
     @discardableResult

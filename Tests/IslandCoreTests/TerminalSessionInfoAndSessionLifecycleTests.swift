@@ -434,9 +434,16 @@ final class TerminalSessionInfoAndSessionLifecycleTests: XCTestCase {
                 timestamp: fixedDate
             )
         )
-        _ = state.detectStalledTools(now: fixedDate.addingTimeInterval(5), agentHasActiveChildProcess: { _ in false })
+        _ = state.handleTranscriptStepStatus(
+            agentID: "agy:t1",
+            isWaitingForUser: true,
+            isTerminalStep: false,
+            toolName: "run_command",
+            preview: "sleep 10",
+            now: fixedDate.addingTimeInterval(5)
+        )
         XCTAssertEqual(state.inFlightTools.count, 1)
-        XCTAssertEqual(state.extensionNotices.first?.id, IslandState.terminalWaitNoticeID(for: "tool-idle"))
+        XCTAssertEqual(state.extensionNotices.first?.id, IslandState.transcriptWaitNoticeID(for: "agy:t1"))
 
         state.upsertAgent(
             AgentInstance(
@@ -485,12 +492,19 @@ final class TerminalSessionInfoAndSessionLifecycleTests: XCTestCase {
                 timestamp: fixedDate
             )
         )
-        _ = store.detectStalledTools(now: fixedDate.addingTimeInterval(5), agentHasActiveChildProcess: { _ in false })
+        _ = store.handleTranscriptStepStatus(
+            agentID: "agy:int",
+            isWaitingForUser: true,
+            isTerminalStep: false,
+            toolName: "run_command",
+            preview: "long cmd",
+            now: fixedDate.addingTimeInterval(5)
+        )
         guard case .extensionAlert(let waitAlert) = store.presentationMode else {
             XCTFail("Expected terminal wait extension alert")
             return
         }
-        XCTAssertEqual(waitAlert.id, IslandState.terminalWaitNoticeID(for: "tool-int"))
+        XCTAssertEqual(waitAlert.id, IslandState.transcriptWaitNoticeID(for: "agy:int"))
 
         let interruptedAt = fixedDate.addingTimeInterval(8)
         XCTAssertTrue(store.markAgentInterrupted(id: "agy:int", now: interruptedAt))
@@ -842,8 +856,15 @@ final class TerminalSessionInfoAndSessionLifecycleTests: XCTestCase {
                 timestamp: fixedDate
             )
         )
-        _ = state.detectStalledTools(now: now, agentHasActiveChildProcess: { _ in false })
-        XCTAssertEqual(state.extensionNotices.first?.id, IslandState.terminalWaitNoticeID(for: "tool-32966"))
+        _ = state.handleTranscriptStepStatus(
+            agentID: "agy:32966",
+            isWaitingForUser: true,
+            isTerminalStep: false,
+            toolName: "run_command",
+            preview: "echo hi",
+            now: now
+        )
+        XCTAssertEqual(state.extensionNotices.first?.id, IslandState.transcriptWaitNoticeID(for: "agy:32966"))
 
         // Deep session for exited PID 77777 is protected while it has a pending approval.
         state.upsertAgent(
