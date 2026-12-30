@@ -590,7 +590,9 @@ public struct AgyPermissionSettings: Equatable, Sendable {
         var commandTargets: [String] = []
         for rawRule in rules {
             guard let parsed = parseRule(rawRule) else { continue }
-            if parsed.action == "command" || (parsed.action == "unsandboxed" && context.bypassSandbox) {
+            let appliesUnsandboxed = parsed.action == "unsandboxed"
+                && (listKind == .allow || context.bypassSandbox)
+            if parsed.action == "command" || appliesUnsandboxed {
                 commandTargets.append(parsed.target)
             } else if parsed.action == "unsandboxed" {
                 continue
@@ -701,7 +703,7 @@ public struct AgyPermissionSettings: Equatable, Sendable {
 
         case "unsandboxed":
             guard ApprovalRiskClassifier.isCommandTool(context.normalizedTool),
-                  context.bypassSandbox else {
+                  listKind == .allow || context.bypassSandbox else {
                 return false
             }
             return Self.matchesCommandTarget(parsed.target, command: context.normalizedCommand, allowPrefixMatch: true)
@@ -1222,11 +1224,13 @@ public struct AgyPermissionSettings: Equatable, Sendable {
         let permissions = dict["permissions"] as? [String: Any]
         let userPermissions = userSettings?["permissions"] as? [String: Any]
 
-        // Collect rule lists from top-level fallback, globalPermissionGrants, userSettings.permissions, and permissions.
+        // Collect rule lists from top-level fallback, globalPermissionGrants, permissionGrants, userSettings.permissions, and permissions.
         appendRuleLists(from: dict, allow: &allow, ask: &ask, deny: &deny)
-        appendGlobalPermissionGrants(dict["globalPermissionGrants"], allow: &allow, ask: &ask, deny: &deny)
+        appendPermissionGrants(dict["globalPermissionGrants"], allow: &allow, ask: &ask, deny: &deny)
+        appendPermissionGrants(dict["permissionGrants"], allow: &allow, ask: &ask, deny: &deny)
         if let userSettings {
-            appendGlobalPermissionGrants(userSettings["globalPermissionGrants"], allow: &allow, ask: &ask, deny: &deny)
+            appendPermissionGrants(userSettings["globalPermissionGrants"], allow: &allow, ask: &ask, deny: &deny)
+            appendPermissionGrants(userSettings["permissionGrants"], allow: &allow, ask: &ask, deny: &deny)
         }
         if let userPermissions {
             appendRuleLists(from: userPermissions, allow: &allow, ask: &ask, deny: &deny)
@@ -1299,7 +1303,7 @@ public struct AgyPermissionSettings: Equatable, Sendable {
         }
     }
 
-    private static func appendGlobalPermissionGrants(
+    private static func appendPermissionGrants(
         _ rawValue: Any?,
         allow: inout [String],
         ask: inout [String],
@@ -1309,6 +1313,11 @@ public struct AgyPermissionSettings: Equatable, Sendable {
             appendUnique(list, into: &allow)
         } else if let dict = rawValue as? [String: Any] {
             appendRuleLists(from: dict, allow: &allow, ask: &ask, deny: &deny)
+            if let nestedList = dict["permissionGrants"] as? [String] {
+                appendUnique(nestedList, into: &allow)
+            } else if let nestedDict = dict["permissionGrants"] as? [String: Any] {
+                appendRuleLists(from: nestedDict, allow: &allow, ask: &ask, deny: &deny)
+            }
         }
     }
 
